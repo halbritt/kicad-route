@@ -2413,6 +2413,14 @@ fn solve_with_adapter_units(
         }
         tx.engine.surface_search_share =
             Some(batch_limit.saturating_sub(*expanded) / joins.max(units.len()) as u64);
+        if adapter.as_single_ended().is_some() {
+            crate::search::seed_ordered_banks(tx.engine, &units, batch_limit, expanded).map_err(
+                |mut error| {
+                    error.expanded_states = *expanded;
+                    error
+                },
+            )?;
+        }
         if distributed > 1 && adapter.accepts_planar_branches() {
             crate::search::route_shared_footprint_branches(
                 tx.engine,

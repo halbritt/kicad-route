@@ -101,6 +101,11 @@ routing, net classes, supported custom rules, fills, keepouts, negotiation
 and pair tuning. The measurements there give the board, rules and revision
 for each result.
 
+In a two-layer single-ended batch, the router can seed ordered rows of
+surface pads that connect to plated headers. Seed paths use normal clearance
+checks, count against the shared search limits, and can be ripped up by
+negotiation. Ordinary search handles the remaining connections.
+
 On reversible multilayer joins, the router uses fixed tracks and solid
 rectangular keepouts to estimate how far a trace must travel around an
 obstacle. A layer-specific obstruction can be crossed by changing layers.
