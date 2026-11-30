@@ -631,13 +631,13 @@ fn standalone_clearance_query_charges_input_and_generated_lookups() {
     assert_eq!(e3.work_used(), 20);
 
     // Part D: Pruned non-root treap subtree (seq=3 at [20..25, 33], right child of root seq=2).
-    // Foreign net=4: Bounds(1) + pad_spatial(1 leaf + 6 entries + 2 hits = 9)
-    // + generated_spatial(seq=2: 1, seq=1: 1 + 1 slot = 2, seq=3 pruned: 1) = 14.
+    // Foreign net=4: Bounds(1) + pad_spatial(1 leaf + 3 entries + 2 hits = 6)
+    // + generated_spatial(seq=2: 1, seq=1: 1 + 1 slot = 2, seq=3 pruned: 1) = 11.
     assert!(e3.legal_edge(4, [0, 30], [5, 30]).unwrap());
-    assert_eq!(e3.work_used(), 14);
-    // Same-net net=1: pad[0..2] skipped inside LeafEntry (1 + 6 = 7), seq=1 skipped via (slot, net) (1 + 1 + 1 = 3) => 11.
-    assert!(e3.legal_edge(1, [0, 30], [5, 30]).unwrap());
     assert_eq!(e3.work_used(), 11);
+    // Same-net net=1: two same-net pads skipped, one entry past the end (1 + 3 = 4), plus bounds and three treap nodes => 8.
+    assert!(e3.legal_edge(1, [0, 30], [5, 30]).unwrap());
+    assert_eq!(e3.work_used(), 8);
 }
 
 #[test]
@@ -685,16 +685,16 @@ fn static_spatial_internal_and_leaf_nodes_charge_before_pruning() {
         }
     }
     // Left-leaf-only query [0, 30] -> [10, 30]:
-    // Bounds(1) + Internal root(1) + Left Leaf(1) + 16 LeafEntry(16) + 1 hit(1) + pruned Right Leaf(1) = 21.
-    for limit in 0..=21 {
+    // Bounds(1) + Internal root(1) + Left Leaf(1) + 2 LeafEntry(2) + 1 hit(1) + pruned Right Leaf(1) = 7.
+    for limit in 0..=7 {
         input.limits.max_work = limit;
         let e = Engine::new(input.clone()).unwrap();
         let res = e.legal_edge(1, [0, 30], [10, 30]);
-        if limit < 21 {
+        if limit < 7 {
             assert_eq!(res.unwrap_err().status, Status::WorkExhausted);
         } else {
             assert!(res.unwrap());
-            assert_eq!(e.work_used(), 21);
+            assert_eq!(e.work_used(), 7);
         }
     }
 }
@@ -1025,15 +1025,15 @@ fn generated_uniform_net_and_net0_work_accounting() {
     // Testing the six-edge first join and three-edge second join against
     // their source and target islands charges 19 and 12 units, respectively.
     const FIRST_LANDING_WORK: u64 = 19;
-    const MULTI_GEN_ROUTE_WORK: u64 = 1414 + 2 + 3 + 4 + 5 + FIRST_LANDING_WORK + 12;
+    const MULTI_GEN_ROUTE_WORK: u64 = 1324 + 2 + 3 + 4 + 5 + FIRST_LANDING_WORK + 12;
     let mut probe = Engine::new(multi.clone()).unwrap();
     probe.route(1, 1000).unwrap();
     assert_eq!(probe.work_used(), MULTI_GEN_ROUTE_WORK);
     assert_eq!(probe.copper().generated().count(), 5);
     // After inserting the first four tracks, three separate spatial queries
     // bulk-charge three remaining nodes. Stop one or two nodes into each.
-    for prior_limit in [960u64, 961, 973, 974, 981, 982] {
-        let limit = prior_limit + FIRST_LANDING_WORK;
+    // The first three such bulk charges start at work counts 892, 903, and 911.
+    for limit in [893u64, 894, 904, 905, 912, 913] {
         multi.limits.max_work = limit;
         let mut em = Engine::new(multi.clone()).unwrap();
         let err = em.route(1, 1000).unwrap_err();
