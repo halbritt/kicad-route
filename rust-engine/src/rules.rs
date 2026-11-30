@@ -474,22 +474,24 @@ impl PatternMatcher {
                 "netclass pattern exceeds maximum length",
             ));
         }
-        // KiCad's CTX_NETCLASS tries both an anchored wxRegEx and an anchored
-        // wildcard. A bare leading '*' is a valid glob and an invalid regex.
+        // CTX_NETCLASS keeps the wildcard matcher when wxRegEx cannot compile
+        // the other arm. A quantifier immediately after the start anchor has
+        // no operand, regardless of the remaining pattern.
         let anchored = format!(
             "{}{}{}",
             if pattern.starts_with('^') { "" } else { "^" },
             pattern,
             if pattern.ends_with('$') { "" } else { "$" },
         );
+        let leading_quantifier = pattern
+            .strip_prefix('^')
+            .unwrap_or(pattern)
+            .starts_with(['*', '+', '?']);
+        let simple_glob = pattern.contains(['*', '?'])
+            && !pattern.contains(['^', '$', '\\', '+', '[', ']', '(', ')', '{', '}', '|']);
         let regex = match compile_nfa(&anchored) {
             Ok(nfa) => Some(nfa),
-            Err(err)
-                if err.status == Status::Invalid
-                    && pattern.contains(['*', '?'])
-                    && !pattern
-                        .contains(['^', '$', '\\', '+', '[', ']', '(', ')', '{', '}', '|']) =>
-            {
+            Err(err) if err.status == Status::Invalid && (leading_quantifier || simple_glob) => {
                 None
             }
             Err(mut err) => {
@@ -740,6 +742,8 @@ impl<'a> RegexParser<'a> {
                 ranges: Vec::new(),
                 shorthands: vec![ch as u8],
             })),
+            // wxRegEx's PCRE2_ALT_BSUX mode treats uppercase \U as a literal U.
+            'U' => Ok(RegexAst::Char(CharMatcher::Literal('U'))),
             'n' => Ok(RegexAst::Char(CharMatcher::Literal('\n'))),
             'r' => Ok(RegexAst::Char(CharMatcher::Literal('\r'))),
             't' => Ok(RegexAst::Char(CharMatcher::Literal('\t'))),
@@ -4898,6 +4902,25 @@ mod tests {
             PatternMatcher::compile(r"(a)\1").unwrap_err().status,
             Status::Unsupported
         );
+    }
+
+    #[test]
+    fn absolute_rail_and_escaped_pin_function_patterns_match_native_kicad() {
+        // CTX_NETCLASS in KiCad 10.0.8 tries each compiled matcher independently.
+        let power = PatternMatcher::compile("+3.3V").unwrap();
+        assert!(power.matches("+3.3V"));
+        assert!(!power.matches("+3a3V"));
+        let glob = PatternMatcher::compile("*[bank]+?").unwrap();
+        assert!(glob.matches("port[bank]+1"));
+        assert!(!glob.matches("porta+1"));
+
+        let mux = PatternMatcher::compile(r"/GPIO\UART").unwrap();
+        assert!(mux.matches(r"/GPIO\UART"));
+        assert!(mux.matches("/GPIOUART"));
+        assert!(!mux.matches("/GPIOART"));
+        let unicode_digits = PatternMatcher::compile(r"\U00000041").unwrap();
+        assert!(unicode_digits.matches("U00000041"));
+        assert!(!unicode_digits.matches("A"));
     }
 
     #[test]

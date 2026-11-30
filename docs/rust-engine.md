@@ -194,7 +194,10 @@ diameter uses the native `hole_size` constraint.
 
 For project netclass patterns, Rust tries KiCad's anchored regular expression
 and anchored wildcard. For example, `SIG?` assigns the class to `SIG` via
-the regular expression and to `SIGA` via the wildcard. Rust checks named
+the regular expression and to `SIGA` via the wildcard. A leading `+`, as
+in `+3.3V`, leaves only the wildcard arm, which matches the rail literally.
+In a pin function such as `GPIO\UART`, the wildcard matches the backslash
+and the regular expression also matches `GPIOUART`. Rust checks named
 constituents against the native assignments in the board snapshot. A
 disagreement stops routing and names the net and its patterns. Net selection
 on the command line keeps its own syntax. [KiCad 10.0.8 pattern matcher](https://gitlab.com/kicad/code/kicad/-/blob/10.0.8/common/eda_pattern_match.cpp)
