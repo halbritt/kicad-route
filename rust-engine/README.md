@@ -19,6 +19,12 @@ cargo run --locked --manifest-path rust-engine/Cargo.toml -- INPUT.json OUTPUT.j
 mise run host:exec -- --timeout 5m -- cargo test --locked --offline --manifest-path rust-engine/Cargo.toml
 ```
 
+After routing, the engine can shorten a right-angle bend on a single-layer
+path between two pad lands. It checks the replacement diagonal against all
+neighboring copper before editing the generated tracks. Existing copper,
+vias, branches and coupled routes keep their geometry. The native bridge
+then applies the board's refill and validation checks.
+
 ## Route a KiCad board
 
 From the repository root, build the native executable and give it a source board

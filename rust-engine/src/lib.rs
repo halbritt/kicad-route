@@ -4,6 +4,7 @@ mod barrier_bound;
 mod budget;
 mod bus;
 mod components;
+mod corners;
 pub mod diff_pair;
 pub mod geometry;
 mod layer_policy;
@@ -3444,6 +3445,15 @@ impl Engine {
         self.delay_profile_layers.clear();
         let res = self.operation(|tx| {
             let diff_state = diff_pair::plan_diff_pairs(tx.engine)?;
+            // A caller may already have routed some nets in its transaction.
+            // Their generated copper belongs to that earlier operation.
+            let mut fixed_for_cleanup = diff_state.protected_nets.clone();
+            fixed_for_cleanup.extend(&diff_state.routed_pair_nets);
+            for track in tx.engine.copper.generated() {
+                tx.engine.work.charge(1)?;
+                fixed_for_cleanup.insert(track.net);
+            }
+
             tx.engine.delay_profile_layers =
                 diff_pair::delay_profile_layers(tx.engine, &diff_state);
             let mut expanded = 0u64;
@@ -3518,6 +3528,7 @@ impl Engine {
                     ));
                 }
             }
+            corners::tighten(tx.engine, fixed_for_cleanup)?;
             length_rules::check(tx.engine, expanded)?;
             Ok((expanded, pairs))
         });
