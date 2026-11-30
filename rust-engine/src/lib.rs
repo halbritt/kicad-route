@@ -1,5 +1,6 @@
 pub mod identity;
 pub use identity::{input_request_sha256, request_sha256};
+pub mod bank_escape;
 mod barrier_bound;
 mod budget;
 mod bus;
@@ -3100,7 +3101,11 @@ impl Engine {
         self.insert_edges(net, path.edges)
     }
 
-    fn insert_edges(&mut self, net: u32, edges: Vec<search::PathEdge>) -> Result<(), Failure> {
+    pub(crate) fn insert_edges(
+        &mut self,
+        net: u32,
+        edges: Vec<search::PathEdge>,
+    ) -> Result<(), Failure> {
         let mut raw_tracks: Vec<Track> = Vec::new();
         let mut pending_vias: Vec<(search::PlacedViaKey, Via)> = Vec::new();
         let mut prior_vias: Vec<search::PlacedViaKey> = Vec::new();
