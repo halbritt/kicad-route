@@ -2231,6 +2231,7 @@ def export_snapshot(path: Path, rules: dict | None = None, max_expansions: int =
         pcbnew.ZONE_FILLER(board).Fill(zone_vec)
 
     rule_areas = []
+    anonymous_area_counts = {}
     zones = []
     for zone in all_zones:
         zlayers = [pcbnew.LayerName(l) for l in cu_layers if zone.GetLayerSet().Contains(l)]
@@ -2258,6 +2259,14 @@ def export_snapshot(path: Path, rules: dict | None = None, max_expansions: int =
                 ra['no_footprints'] = True
             if zone.GetDoNotAllowZoneFills():
                 ra['no_zone_fills'] = True
+            if ra['id'] == '00000000-0000-0000-0000-000000000000':
+                # Legacy boards allow multiple keepouts without a timestamp. They
+                # are read-only constraints, so identify each exported shape without
+                # assigning a new UUID to any item on the native board.
+                shape = json.dumps(ra, sort_keys=True, separators=(',', ':'))
+                occurrence = anonymous_area_counts.get(shape, 0)
+                anonymous_area_counts[shape] = occurrence + 1
+                ra['id'] = str(uuid.uuid5(uuid.NAMESPACE_URL, f'kicad-route/rule-area/{occurrence}/{shape}'))
             rule_areas.append(ra)
         else:
             layer_fills = _zone_layer_fills(zone, cu_layers)

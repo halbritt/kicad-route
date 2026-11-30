@@ -2743,6 +2743,31 @@ def _add_rect_outline(poly_set, x0, y0, x1, y1):
         poly_set.Append(x, y)
 
 
+def test_legacy_keepouts_without_timestamps_keep_distinct_repeatable_ids(native_board):
+    board = pcbnew.LoadBoard(str(native_board))
+    native_ids = []
+    for x in (6_000_000, 6_000_000, 12_000_000):
+        area = pcbnew.ZONE(board)
+        area.SetLayer(pcbnew.F_Cu)
+        area.SetIsRuleArea(True)
+        area.SetDoNotAllowVias(True)
+        native_ids.append(bridge.item_id(area))
+        _add_rect_outline(area.Outline(), x, 8_000_000, x + 1_000_000, 10_000_000)
+        board.Add(area)
+    assert pcbnew.SaveBoard(str(native_board), board)
+    source = native_board.read_text()
+    for native_id in native_ids:
+        assert source.count(native_id) == 1
+        source = source.replace(native_id, '00000000-0000-0000-0000-000000000000')
+    native_board.write_text(source)
+    original = native_board.read_bytes()
+    areas = bridge.export_board(native_board, RULES)['rule_areas']
+    assert len(areas) == len({area['id'] for area in areas}) == 3
+    assert all(area['no_vias'] and area['layers'] == ['F.Cu'] for area in areas)
+    assert areas == bridge.export_board(native_board, RULES)['rule_areas']
+    assert native_board.read_bytes() == original
+
+
 def test_m3_3_native_board_rule_areas_export_and_unsupported_controls(
         native_board, guarded_cli, tmp_path):
     run, _ = guarded_cli
