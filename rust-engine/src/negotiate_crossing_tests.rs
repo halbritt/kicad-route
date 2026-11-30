@@ -144,7 +144,11 @@ fn failed_exchange_restores_victim_ids_prices_and_paid_expansions() {
                     let mut counts = BTreeMap::new();
                     let mut no_cap = BTreeSet::new();
                     let charged = (expanded, tx.engine.work.used());
-                    let (resolved, blocker) = try_local_ripup_round(
+                    let RoundReport {
+                        resolved,
+                        top_blocker: blocker,
+                        ..
+                    } = try_local_ripup_round(
                         tx,
                         &mut adapter,
                         &net_to_unit,
@@ -164,6 +168,7 @@ fn failed_exchange_restores_victim_ids_prices_and_paid_expansions() {
                         &BTreeMap::new(),
                         &mut no_cap,
                         &mut 0,
+                        ChainPolicy::default(),
                     )
                     .unwrap();
                     assert!(!resolved);
@@ -296,7 +301,7 @@ fn a_partial_branch_on_an_unscheduled_net_can_wait_for_its_turn() {
             let mut frontier = BlockedFrontier::new();
             frontier.push_edge(0, [50, 40], [50, 60]);
             let mut stats = NegotiationStats::default();
-            let (ok, _) = try_local_ripup_round(
+            let RoundReport { resolved: ok, .. } = try_local_ripup_round(
                 tx,
                 &mut adapter,
                 &BTreeMap::from([(1, requester), (2, pending)]),
@@ -316,11 +321,298 @@ fn a_partial_branch_on_an_unscheduled_net_can_wait_for_its_turn() {
                 &BTreeMap::from([(1, 2), (2, 3)]),
                 &mut BTreeSet::new(),
                 &mut 0,
+                ChainPolicy::default(),
             )?;
             assert!(ok && adapter.is_unit_complete(tx.engine, requester)?);
             assert!(!adapter.is_unit_complete(tx.engine, pending)?);
             assert_eq!(stats.victim_recoveries, 0);
             Ok::<_, Failure>(())
+        })
+        .unwrap();
+}
+
+/// One layer: a fixed wall leaves an upper and a lower corridor. `CUT` crosses
+/// the upper corridor between its own pads, so it cannot return once the
+/// requester takes that corridor. `ARCH` bridges the lower corridor and can
+/// return beneath the requester. The frontier ranks `CUT` first.
+fn two_corridor_exchange() -> (Engine, BlockedFrontier) {
+    let mut input = tests::test_input();
+    input.bounds.max = [100, 60];
+    input.nets = ["", "REQ", "CUT", "ARCH"]
+        .into_iter()
+        .enumerate()
+        .map(|(id, name)| Net {
+            id: id as u32,
+            name: name.into(),
+        })
+        .collect();
+    let template = input.pads[0].clone();
+    input.pads = [(1, [10, 30]), (1, [90, 30]), (2, [50, 2]), (2, [50, 26])]
+        .into_iter()
+        .chain([(3, [40, 55]), (3, [60, 55])])
+        .enumerate()
+        .map(|(n, (net, at))| {
+            let mut pad = template.clone();
+            pad.id = format!("10000000-0000-4000-8000-{:012x}", n + 1);
+            pad.net = net;
+            pad.at = at;
+            pad
+        })
+        .collect();
+    input.tracks.push(crate::model::Track {
+        id: "10000000-0000-4000-8000-000000000100".into(),
+        net: 0,
+        start: [30, 30],
+        end: [70, 30],
+        width_nm: 2,
+        locked: true,
+        layer: "F.Cu".into(),
+    });
+    let mut engine = Engine::new(input).unwrap();
+    let track = |start, end| PathEdge::Track {
+        start,
+        end,
+        layer: 0,
+    };
+    engine
+        .transaction(|tx| -> Result<(), Failure> {
+            tx.engine.insert_edges(2, vec![track([50, 2], [50, 26])])?;
+            tx.engine.insert_edges(
+                3,
+                vec![
+                    track([40, 55], [40, 40]),
+                    track([40, 40], [60, 40]),
+                    track([60, 40], [60, 55]),
+                ],
+            )
+        })
+        .unwrap();
+    let mut frontier = BlockedFrontier::new();
+    frontier.push_edge(0, [40, 10], [60, 10]);
+    frontier.push_edge(0, [40, 20], [60, 20]);
+    frontier.push_edge(0, [50, 35], [50, 45]);
+    (engine, frontier)
+}
+
+#[test]
+fn a_distinct_chain_replaces_a_rolled_back_exchange_within_shared_work() {
+    let (requester, cut, arch) = (
+        RouteUnitId::SingleNet(1),
+        RouteUnitId::SingleNet(2),
+        RouteUnitId::SingleNet(3),
+    );
+    let net_to_unit = BTreeMap::from([(1, requester), (2, cut), (3, arch)]);
+    for alternatives in [false, true] {
+        let (mut engine, frontier) = two_corridor_exchange();
+        let mut adapter = SingleEndedAdapter::all();
+        engine
+            .transaction(|tx| -> Result<(), Failure> {
+                let specs: BTreeMap<_, _> = adapter
+                    .units(tx.engine)?
+                    .into_iter()
+                    .map(|u| (u.id, u))
+                    .collect();
+                let ranked = analyze_blockers_with_lookup(
+                    tx.engine,
+                    &specs[&requester],
+                    &frontier,
+                    &|n| net_to_unit.get(&n).copied(),
+                    &specs,
+                    &BTreeMap::new(),
+                )?;
+                assert_eq!(
+                    ranked.iter().map(|b| b.unit).collect::<Vec<_>>(),
+                    [cut, arch]
+                );
+                let original: Vec<_> = tx.engine.copper.generated().cloned().collect();
+                let mut stats = NegotiationStats::default();
+                let mut history = CongestionHistory::new();
+                let mut counts = BTreeMap::new();
+                let mut failed_first = BTreeMap::new();
+                let mut expanded = 0;
+                let resolved = if alternatives {
+                    ripup_with_alternatives(
+                        tx,
+                        &mut adapter,
+                        &net_to_unit,
+                        &specs,
+                        &specs[&requester],
+                        &frontier,
+                        None,
+                        &mut history,
+                        &mut counts,
+                        &mut stats,
+                        10_000,
+                        &mut expanded,
+                        None,
+                        false,
+                        None,
+                        None,
+                        &BTreeMap::new(),
+                        &mut BTreeSet::new(),
+                        &mut 0,
+                        &mut failed_first,
+                        0,
+                    )?
+                    .0
+                } else {
+                    try_local_ripup_round(
+                        tx,
+                        &mut adapter,
+                        &net_to_unit,
+                        &specs,
+                        &specs[&requester],
+                        &frontier,
+                        None,
+                        &mut history,
+                        &mut counts,
+                        &mut stats,
+                        10_000,
+                        &mut expanded,
+                        None,
+                        false,
+                        None,
+                        None,
+                        &BTreeMap::new(),
+                        &mut BTreeSet::new(),
+                        &mut 0,
+                        ChainPolicy::default(),
+                    )?
+                    .resolved
+                };
+                assert_eq!(resolved, alternatives);
+                if !alternatives {
+                    // The single chain rips CUT, which cannot return; it restores everything.
+                    assert_eq!(stats.rounds_rolled_back, 1);
+                    assert_eq!(
+                        tx.engine.copper.generated().cloned().collect::<Vec<_>>(),
+                        original
+                    );
+                    return Ok(());
+                }
+                assert_eq!(
+                    (
+                        stats.rounds_rolled_back,
+                        stats.alternative_chains,
+                        stats.alternative_chains_committed
+                    ),
+                    (1, 1, 1)
+                );
+                assert_eq!(
+                    failed_first,
+                    BTreeMap::from([(requester, BTreeSet::from([cut]))])
+                );
+                assert_eq!(counts, BTreeMap::from([(arch, 1)]));
+                for unit in [requester, cut, arch] {
+                    assert!(adapter.is_unit_complete(tx.engine, unit)?);
+                }
+                // CUT keeps its exact copper; only ARCH moved.
+                let cut_copper = |tracks: Vec<crate::model::Track>| -> Vec<_> {
+                    tracks.into_iter().filter(|t| t.net == 2).collect()
+                };
+                let now: Vec<_> = tx.engine.copper.generated().cloned().collect();
+                assert_eq!(cut_copper(now), cut_copper(original));
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn an_alternative_chain_rolls_back_at_its_shared_limit_and_avoids_failed_victims() {
+    let (requester, cut, arch) = (
+        RouteUnitId::SingleNet(1),
+        RouteUnitId::SingleNet(2),
+        RouteUnitId::SingleNet(3),
+    );
+    let net_to_unit = BTreeMap::from([(1, requester), (2, cut), (3, arch)]);
+    let (mut engine, frontier) = two_corridor_exchange();
+    let mut adapter = SingleEndedAdapter::all();
+    engine
+        .transaction(|tx| -> Result<(), Failure> {
+            let specs: BTreeMap<_, _> = adapter
+                .units(tx.engine)?
+                .into_iter()
+                .map(|u| (u.id, u))
+                .collect();
+            let original: Vec<_> = tx.engine.copper.generated().cloned().collect();
+            let mut stats = NegotiationStats::default();
+            let mut expanded = 0;
+            let mut round = |tx: &mut Transaction<'_>,
+                             expanded: &mut u64,
+                             stats: &mut NegotiationStats,
+                             chain: ChainPolicy<'_>| {
+                try_local_ripup_round(
+                    tx,
+                    &mut adapter,
+                    &net_to_unit,
+                    &specs,
+                    &specs[&requester],
+                    &frontier,
+                    None,
+                    &mut CongestionHistory::new(),
+                    &mut BTreeMap::new(),
+                    stats,
+                    10_000,
+                    expanded,
+                    None,
+                    false,
+                    None,
+                    None,
+                    &BTreeMap::new(),
+                    &mut BTreeSet::new(),
+                    &mut 0,
+                    chain,
+                )
+            };
+            // With both blockers excluded there is no distinct chain to try.
+            let both = BTreeSet::from([cut, arch]);
+            let none = round(
+                tx,
+                &mut expanded,
+                &mut stats,
+                ChainPolicy {
+                    avoid: Some(&both),
+                    ..ChainPolicy::default()
+                },
+            )?;
+            assert!(!none.resolved && none.first_victim.is_none());
+            assert_eq!((stats.rounds_attempted, expanded), (0, 0));
+            // A one-expansion limit cannot finish the ARCH chain. Reaching it rolls
+            // the chain back instead of ending the whole operation.
+            let avoid = BTreeSet::from([cut]);
+            let limited = round(
+                tx,
+                &mut expanded,
+                &mut stats,
+                ChainPolicy {
+                    round_limit: Some(1),
+                    avoid: Some(&avoid),
+                    failed_first: None,
+                },
+            )?;
+            assert!(!limited.resolved);
+            assert_eq!(limited.first_victim, Some(arch));
+            assert_eq!(expanded, 1);
+            assert_eq!(stats.rounds_rolled_back, 1);
+            assert_eq!(
+                tx.engine.copper.generated().cloned().collect::<Vec<_>>(),
+                original
+            );
+            // A remembered failure is tried last, not forbidden.
+            let failed = BTreeSet::from([cut]);
+            let ranked = round(
+                tx,
+                &mut expanded,
+                &mut stats,
+                ChainPolicy {
+                    failed_first: Some(&failed),
+                    ..ChainPolicy::default()
+                },
+            )?;
+            assert!(ranked.resolved);
+            assert_eq!(ranked.first_victim, Some(arch));
+            Ok(())
         })
         .unwrap();
 }

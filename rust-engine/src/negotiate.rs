@@ -28,6 +28,7 @@ const MAX_CO_VICTIMS: usize = 4;
 const MAX_RIPS_PER_ROUND: usize = 32;
 const MAX_GLOBAL_PASSES: usize = 6;
 const TRIAL_EXPANSION_CAP: u64 = 40_000;
+const MAX_ALTERNATIVE_CHAINS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RouteUnitId {
@@ -59,6 +60,9 @@ pub struct NegotiationStats {
     pub global_passes: u64,
     pub units_ripped: u64,
     pub victim_recoveries: u64,
+    /// Rip-up chains tried after an earlier chain for the same requester rolled back.
+    pub alternative_chains: u64,
+    pub alternative_chains_committed: u64,
     pub history_cells_peak: usize,
     pub history_evictions: u64,
     pub frontier_probes: u64,
@@ -1875,6 +1879,48 @@ fn unwrap_round_tx_err(err: TransactionError<RoundOutcome>) -> Failure {
     }
 }
 
+/// Victim selection and effort for one local rip-up chain.
+///
+/// An alternative chain clears none of the units that an already failed chain
+/// cleared for the same requester, so the requester takes a different topology.
+/// Displaced victims are repaired as usual. The whole alternative shares one
+/// expansion limit. First victims that failed before are tried after untried
+/// ones.
+#[derive(Clone, Copy, Default)]
+struct ChainPolicy<'a> {
+    round_limit: Option<u64>,
+    avoid: Option<&'a BTreeSet<RouteUnitId>>,
+    failed_first: Option<&'a BTreeSet<RouteUnitId>>,
+}
+
+impl ChainPolicy<'_> {
+    fn first_choice(
+        &self,
+        candidates: &[BlockerScore],
+        requester: RouteUnitId,
+        rip_counts: &BTreeMap<RouteUnitId, u32>,
+    ) -> Option<usize> {
+        let eligible = |b: &BlockerScore| {
+            b.unit != requester
+                && rip_counts.get(&b.unit).copied().unwrap_or(0) < MAX_RIPS_PER_UNIT
+                && !self.avoid.is_some_and(|a| a.contains(&b.unit))
+        };
+        candidates
+            .iter()
+            .position(|b| eligible(b) && !self.failed_first.is_some_and(|f| f.contains(&b.unit)))
+            .or_else(|| candidates.iter().position(eligible))
+    }
+}
+
+#[derive(Default)]
+struct RoundReport {
+    resolved: bool,
+    top_blocker: Option<BlockerScore>,
+    first_victim: Option<RouteUnitId>,
+    /// Units ripped to clear the requester's own path, first victim first.
+    victims: Vec<RouteUnitId>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_local_ripup_round(
     tx: &mut Transaction<'_>,
@@ -1896,7 +1942,13 @@ fn try_local_ripup_round(
     pad_counts: &BTreeMap<u32, usize>,
     no_trial_cap: &mut BTreeSet<RouteUnitId>,
     max_ok_unit_exp: &mut u64,
-) -> Result<(bool, Option<BlockerScore>), Failure> {
+    chain: ChainPolicy<'_>,
+) -> Result<RoundReport, Failure> {
+    // An alternative chain shares the work of the chain it replaces. Reaching
+    // its own limit rolls it back like any other unresolved round.
+    let round_batch = chain
+        .round_limit
+        .map_or(batch_limit, |l| l.min(batch_limit));
     let blockers = match precomputed_blockers {
         Some(b) => b,
         None => analyze_blockers_with_lookup(
@@ -1909,9 +1961,18 @@ fn try_local_ripup_round(
         )?,
     };
     if blockers.is_empty() {
-        return Ok((false, None));
+        return Ok(RoundReport::default());
     }
     let top_blocker = blockers[0].clone();
+    let first_idx = chain.first_choice(&blockers, unit.id, rip_counts);
+    if first_idx.is_none() && chain.avoid.is_some() {
+        // No distinct alternative exists; nothing was attempted or priced.
+        return Ok(RoundReport {
+            top_blocker: Some(top_blocker),
+            ..RoundReport::default()
+        });
+    }
+    let first_victim = first_idx.map(|i| blockers[i].unit);
     stats.rounds_attempted = stats.rounds_attempted.saturating_add(1);
     let mut hist_ckpt = is_trial_attempt.then(|| history.checkpoint());
     history.stamp_frontier_logged(initial_frontier, tx.engine, hist_ckpt.as_mut())?;
@@ -1923,6 +1984,7 @@ fn try_local_ripup_round(
     )?;
 
     let mut local_rip_deltas: BTreeMap<RouteUnitId, u32> = BTreeMap::new();
+    let mut requester_victims: Vec<RouteUnitId> = first_victim.into_iter().collect();
     let mut local_units_ripped = 0u64;
     let mut local_victim_recoveries = 0u64;
 
@@ -1935,25 +1997,26 @@ fn try_local_ripup_round(
             let mut local_no_trial_cap: Vec<RouteUnitId> = Vec::new();
             let mut local_max_exp: u64 = 0;
 
+            // `avoid` limits only what is cleared for the requester. Repairing a
+            // displaced victim may still rip any other eligible unit.
             let pick_victim = |candidates: &[BlockerScore],
                                ripped_in_round: &BTreeSet<RouteUnitId>,
                                rip_counts: &BTreeMap<RouteUnitId, u32>,
-                               local_rip_deltas: &BTreeMap<RouteUnitId, u32>|
+                               local_rip_deltas: &BTreeMap<RouteUnitId, u32>,
+                               for_requester: bool|
              -> Option<usize> {
                 candidates.iter().position(|b| {
                     !ripped_in_round.contains(&b.unit)
+                        && !(for_requester && chain.avoid.is_some_and(|a| a.contains(&b.unit)))
                         && rip_counts.get(&b.unit).copied().unwrap_or(0)
                             + local_rip_deltas.get(&b.unit).copied().unwrap_or(0)
                             < MAX_RIPS_PER_UNIT
                 })
             };
 
-            let Some(first_idx) =
-                pick_victim(&blockers, &ripped_in_round, rip_counts, &local_rip_deltas)
-            else {
+            let Some(first_victim) = first_victim else {
                 return Err(RoundOutcome::Unroutable);
             };
-            let first_victim = blockers[first_idx].unit;
             if let Some(v_spec) = spec_by_id.get(&first_victim) {
                 history
                     .stamp_unit_footprint_logged(v_spec, round_tx.engine, hist_ckpt.as_mut())
@@ -1981,8 +2044,8 @@ fn try_local_ripup_round(
                 // The checkpoint proposes one owner. On the changed copper the
                 // requester has to complete within the effort it already spent.
                 let proof_limit = first_exchange_allowance
-                    .map(|n| (*expanded).saturating_add(n).min(batch_limit));
-                let request_limit = proof_limit.unwrap_or(batch_limit);
+                    .map(|n| (*expanded).saturating_add(n).min(round_batch));
+                let request_limit = proof_limit.unwrap_or(round_batch);
                 match try_unit_with_cap(
                     round_tx.engine,
                     adapter,
@@ -2047,12 +2110,14 @@ fn try_local_ripup_round(
                                 &ripped_in_round,
                                 rip_counts,
                                 &local_rip_deltas,
+                                true,
                             )
                         } else {
                             None
                         };
                         if let Some(idx) = picked {
                             let co_v = next_blockers[idx].unit;
+                            requester_victims.push(co_v);
                             history
                                 .stamp_frontier_logged(
                                     &next_frontier,
@@ -2098,7 +2163,7 @@ fn try_local_ripup_round(
                                 spec_by_id,
                                 unit,
                                 history,
-                                batch_limit,
+                                round_batch,
                                 expanded,
                                 None,
                                 rip_counts,
@@ -2163,7 +2228,7 @@ fn try_local_ripup_round(
                     spec_by_id,
                     v_spec,
                     history,
-                    batch_limit,
+                    round_batch,
                     expanded,
                     v_cap,
                     rip_counts,
@@ -2215,6 +2280,7 @@ fn try_local_ripup_round(
                                 &ripped_in_round,
                                 rip_counts,
                                 &local_rip_deltas,
+                                false,
                             )
                         } else {
                             None
@@ -2266,7 +2332,7 @@ fn try_local_ripup_round(
                                 spec_by_id,
                                 v_spec,
                                 history,
-                                batch_limit,
+                                round_batch,
                                 expanded,
                                 None,
                                 rip_counts,
@@ -2301,6 +2367,17 @@ fn try_local_ripup_round(
     );
 
     stats.units_ripped = stats.units_ripped.saturating_add(local_units_ripped);
+    let res = match res {
+        Err(TransactionError::Operation(RoundOutcome::Fatal(e)))
+            if e.status == Status::BudgetExhausted
+                && round_batch < batch_limit
+                && *expanded >= round_batch =>
+        {
+            Err(TransactionError::Operation(RoundOutcome::Unroutable))
+        }
+        res => res,
+    };
+    let victims = requester_victims;
     match res {
         Ok((local_no_cap, local_max_exp)) => {
             for (k, v) in local_rip_deltas {
@@ -2314,17 +2391,145 @@ fn try_local_ripup_round(
             stats.victim_recoveries = stats
                 .victim_recoveries
                 .saturating_add(local_victim_recoveries);
-            Ok((true, Some(top_blocker)))
+            Ok(RoundReport {
+                resolved: true,
+                top_blocker: Some(top_blocker),
+                first_victim,
+                victims,
+            })
         }
         Err(TransactionError::Operation(RoundOutcome::Unroutable)) => {
             if let Some(ckpt) = hist_ckpt {
                 history.rollback(ckpt);
             }
             stats.rounds_rolled_back = stats.rounds_rolled_back.saturating_add(1);
-            Ok((false, Some(top_blocker)))
+            Ok(RoundReport {
+                resolved: false,
+                top_blocker: Some(top_blocker),
+                first_victim,
+                victims,
+            })
         }
         Err(other) => Err(unwrap_round_tx_err(other)),
     }
+}
+
+/// Runs one rip-up chain and, when it rolls back, bounded alternatives.
+///
+/// Each alternative clears the requester's path through units outside every
+/// chain that already failed for this requester. All alternatives together may spend at most the
+/// larger of the failed chain's expansions and the requester's own failed
+/// search, so trying them never more than doubles this requester's effort.
+/// Rolled-back alternatives restore the prior copper through their round
+/// transaction. Failed first victims are remembered per requester and are tried
+/// after untried victims in later rounds.
+#[allow(clippy::too_many_arguments)]
+fn ripup_with_alternatives(
+    tx: &mut Transaction<'_>,
+    adapter: &mut dyn RouteUnitAdapter,
+    net_to_unit: &BTreeMap<u32, RouteUnitId>,
+    spec_by_id: &BTreeMap<RouteUnitId, UnitSpec>,
+    unit: &UnitSpec,
+    initial_frontier: &BlockedFrontier,
+    precomputed_blockers: Option<Vec<BlockerScore>>,
+    history: &mut CongestionHistory,
+    rip_counts: &mut BTreeMap<RouteUnitId, u32>,
+    stats: &mut NegotiationStats,
+    batch_limit: u64,
+    expanded: &mut u64,
+    trial_cap: Option<u64>,
+    is_trial_attempt: bool,
+    first_exchange_allowance: Option<u64>,
+    initial_order: Option<&BTreeMap<RouteUnitId, usize>>,
+    pad_counts: &BTreeMap<u32, usize>,
+    no_trial_cap: &mut BTreeSet<RouteUnitId>,
+    max_ok_unit_exp: &mut u64,
+    failed_first: &mut BTreeMap<RouteUnitId, BTreeSet<RouteUnitId>>,
+    requester_spent: u64,
+) -> Result<(bool, Option<BlockerScore>), Failure> {
+    let round_start = *expanded;
+    let remembered = failed_first.get(&unit.id).cloned();
+    let first = try_local_ripup_round(
+        tx,
+        adapter,
+        net_to_unit,
+        spec_by_id,
+        unit,
+        initial_frontier,
+        precomputed_blockers,
+        history,
+        rip_counts,
+        stats,
+        batch_limit,
+        expanded,
+        trial_cap,
+        is_trial_attempt,
+        first_exchange_allowance,
+        initial_order,
+        pad_counts,
+        no_trial_cap,
+        max_ok_unit_exp,
+        ChainPolicy {
+            failed_first: remembered.as_ref(),
+            ..ChainPolicy::default()
+        },
+    )?;
+    // A changed-copper proof is a bounded probe, not an exchange to replace.
+    if first.resolved || first_exchange_allowance.is_some() {
+        return Ok((first.resolved, first.top_blocker));
+    }
+    let Some(victim) = first.first_victim else {
+        return Ok((false, first.top_blocker));
+    };
+    failed_first.entry(unit.id).or_default().insert(victim);
+    let allowance = expanded.saturating_sub(round_start).max(requester_spent);
+    let limit = expanded.saturating_add(allowance).min(batch_limit);
+    let mut avoid: BTreeSet<RouteUnitId> = first.victims.into_iter().collect();
+    for _ in 0..MAX_ALTERNATIVE_CHAINS {
+        tx.engine.charge_work(1)?;
+        if *expanded >= limit {
+            break;
+        }
+        let remembered = failed_first.get(&unit.id).cloned();
+        let alternative = try_local_ripup_round(
+            tx,
+            adapter,
+            net_to_unit,
+            spec_by_id,
+            unit,
+            initial_frontier,
+            None,
+            history,
+            rip_counts,
+            stats,
+            batch_limit,
+            expanded,
+            trial_cap,
+            is_trial_attempt,
+            None,
+            initial_order,
+            pad_counts,
+            no_trial_cap,
+            max_ok_unit_exp,
+            ChainPolicy {
+                round_limit: Some(limit),
+                avoid: Some(&avoid),
+                failed_first: remembered.as_ref(),
+            },
+        )?;
+        let Some(victim) = alternative.first_victim else {
+            break;
+        };
+        stats.alternative_chains = stats.alternative_chains.saturating_add(1);
+        if alternative.resolved {
+            stats.alternative_chains_committed =
+                stats.alternative_chains_committed.saturating_add(1);
+            return Ok((true, first.top_blocker));
+        }
+        failed_first.entry(unit.id).or_default().insert(victim);
+        avoid.extend(alternative.victims);
+    }
+    Ok((false, first.top_blocker))
 }
 
 pub fn solve_with_adapter(
@@ -2379,6 +2584,7 @@ fn solve_with_adapter_units(
     let mut history = CongestionHistory::new();
     let mut rip_counts: BTreeMap<RouteUnitId, u32> = BTreeMap::new();
     let mut failed_history_count: BTreeMap<RouteUnitId, u32> = BTreeMap::new();
+    let mut failed_first: BTreeMap<RouteUnitId, BTreeSet<RouteUnitId>> = BTreeMap::new();
     let mut failed_units: Vec<RouteUnitId> = Vec::new();
     let mut stats = NegotiationStats::default();
     let mut routed_rippable_count = 0usize;
@@ -2508,7 +2714,8 @@ fn solve_with_adapter_units(
                 stats.initial_failed += 1;
                 stats.frontier_probes = stats.frontier_probes.saturating_add(frontier.len() as u64);
                 let round_cap = trial_cap_for(batch_limit, max_ok_unit_exp);
-                let (resolved, top_b) = try_local_ripup_round(
+                let requester_spent = expanded.saturating_sub(unit_exp_before);
+                let (resolved, top_b) = ripup_with_alternatives(
                     tx,
                     adapter,
                     &net_to_unit,
@@ -2528,6 +2735,8 @@ fn solve_with_adapter_units(
                     &pad_counts,
                     &mut no_trial_cap,
                     &mut max_ok_unit_exp,
+                    &mut failed_first,
+                    requester_spent,
                 )
                 .map_err(|mut e| {
                     e.expanded_states = *expanded;
@@ -2742,7 +2951,8 @@ fn solve_with_adapter_units(
                         stats.frontier_probes =
                             stats.frontier_probes.saturating_add(frontier.len() as u64);
                         let round_cap = trial_cap_for(batch_limit, max_ok_unit_exp);
-                        match try_local_ripup_round(
+                        let requester_spent = expanded.saturating_sub(unit_exp_before);
+                        match ripup_with_alternatives(
                             pass_tx,
                             adapter,
                             &net_to_unit,
@@ -2762,6 +2972,8 @@ fn solve_with_adapter_units(
                             &pad_counts,
                             &mut no_trial_cap,
                             &mut max_ok_unit_exp,
+                            &mut failed_first,
+                            requester_spent,
                         ) {
                             Ok((true, _)) => {
                                 routed_any_in_pass += 1;
