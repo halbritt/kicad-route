@@ -109,15 +109,13 @@ fn clipped_path(
         engine.work.charge(1)?;
         let a = *result.last().unwrap();
         let [b, c] = [pair[0], pair[1]];
-        if let Some((entry, exit)) = bevel(a, b, c) {
-            if engine.legal_edge_on(net, layer, entry, exit)? {
-                if a != entry {
-                    result.push(entry);
-                }
-                result.push(exit);
-                changed = true;
-                continue;
+        if let Some((entry, exit)) = clear_bevel(engine, net, layer, a, b, c)? {
+            if a != entry {
+                result.push(entry);
             }
+            result.push(exit);
+            changed = true;
+            continue;
         }
         if a != b {
             result.push(b);
@@ -142,20 +140,39 @@ fn clipped_path(
     ))
 }
 
-/// Cut the largest 45-degree corner that fits on both perpendicular axial legs.
-fn bevel(a: Point, b: Point, c: Point) -> Option<(Point, Point)> {
+/// Try the full bevel first, then search shorter grid-spaced cuts around nearby copper.
+fn clear_bevel(
+    engine: &Engine,
+    net: u32,
+    layer: usize,
+    a: Point,
+    b: Point,
+    c: Point,
+) -> Result<Option<(Point, Point)>, Failure> {
     let u = [b[0] - a[0], b[1] - a[1]];
     let v = [c[0] - b[0], c[1] - b[1]];
     if !((u[0] == 0 && u[1] != 0 && v[0] != 0 && v[1] == 0)
         || (u[1] == 0 && u[0] != 0 && v[1] != 0 && v[0] == 0))
     {
-        return None;
+        return Ok(None);
     }
     let trim = (u[0].abs() + u[1].abs()).min(v[0].abs() + v[1].abs());
-    Some((
-        [b[0] - trim * u[0].signum(), b[1] - trim * u[1].signum()],
-        [b[0] + trim * v[0].signum(), b[1] + trim * v[1].signum()],
-    ))
+    let cut = |d| {
+        (
+            [b[0] - d * u[0].signum(), b[1] - d * u[1].signum()],
+            [b[0] + d * v[0].signum(), b[1] + d * v[1].signum()],
+        )
+    };
+    let legal = |d| {
+        let (entry, exit) = cut(d);
+        engine.legal_edge_on(net, layer, entry, exit)
+    };
+    if legal(trim)? {
+        return Ok(Some(cut(trim)));
+    }
+    let grid = engine.input.rules.grid_nm;
+    let steps = crate::search::clear_span((trim - 1) / grid, |n| legal(n * grid))?;
+    Ok((steps > 0).then(|| cut(steps * grid)))
 }
 
 #[cfg(test)]
@@ -169,10 +186,10 @@ mod tests {
         let start = [10, 10];
         let corner = [50, 10];
         let end = [50, 40];
-        for obstacle in [false, true] {
+        for (obstacle, grid) in [(false, 2), (true, 2), (true, 30)] {
             let mut board: Input=serde_json::from_value(json!({
                 "version":1,"source_id":"0".repeat(64),"layer":"F.Cu","bounds":{"min":[0,0],"max":[60,60]},
-                "rules":{"width_nm":2,"grid_nm":2,"clearance_nm":1,"edge_clearance_nm":0},
+                "rules":{"width_nm":2,"grid_nm":grid,"clearance_nm":1,"edge_clearance_nm":0},
                 "nets":[{"id":1,"name":"signal"},{"id":2,"name":"neighbor"}],
                 "pads":[{"id":"10000000-0000-4000-8000-000000000001","net":1,"at":start,"shape":{"kind":"circle","radius_nm":2}},
                         {"id":"10000000-0000-4000-8000-000000000002","net":1,"at":end,"shape":{"kind":"circle","radius_nm":2}}],
@@ -209,8 +226,19 @@ mod tests {
                     assert_eq!(e.copper.generated().cloned().collect::<Vec<_>>(), original);
                     tighten(e, BTreeSet::new())?;
                     let edges: Vec<_> = e.copper.generated().map(|t| (t.start, t.end)).collect();
-                    let bend = if obstacle { corner } else { [20, 10] };
-                    assert_eq!(edges, vec![(start, bend), (bend, end)]);
+                    if obstacle && grid == 30 {
+                        assert_eq!(edges, vec![(start, corner), (corner, end)]);
+                    } else if obstacle {
+                        assert_eq!(edges.len(), 3);
+                        let (entry, exit) = edges[1];
+                        assert_eq!(edges[0], (start, entry));
+                        assert_eq!(edges[2], (exit, end));
+                        assert!(entry[0] > 20 && entry[0] < corner[0]);
+                        assert_eq!(corner[0] - entry[0], exit[1] - corner[1]);
+                        assert!(e.legal_edge_on(1, 0, entry, exit)?);
+                    } else {
+                        assert_eq!(edges, vec![(start, [20, 10]), ([20, 10], end)]);
+                    }
                     assert_eq!(e.components(1)?.len(), 1);
                     Ok(())
                 })

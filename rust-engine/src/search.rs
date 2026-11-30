@@ -4,6 +4,7 @@ mod confined_runs;
 mod contact_bound;
 mod layer_crossing;
 mod monotone_trunk;
+pub(crate) use monotone_trunk::clear_span;
 mod octilinear_exit;
 mod octilinear_terminal;
 mod pad_field;
