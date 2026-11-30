@@ -3,7 +3,8 @@
 use super::conflict::ConflictGraph;
 use crate::model::Failure;
 use crate::Engine;
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SelectParams {
@@ -32,6 +33,29 @@ fn popcount_and(a: &[u64], b: &[u64]) -> u32 {
     s
 }
 
+fn sel_cost(graph: &ConflictGraph, sel: &[usize]) -> (u64, u64) {
+    let mut vias = 0u64;
+    let mut len = 0u64;
+    for &c in sel {
+        let (v, l) = graph.candidates[c].cost_key();
+        vias += u64::from(v);
+        len = len.saturating_add(l);
+    }
+    (vias, len)
+}
+
+fn is_better_sel(graph: &ConflictGraph, cand: &[usize], best: &[usize]) -> bool {
+    if cand.len() != best.len() {
+        return cand.len() > best.len();
+    }
+    let cc = sel_cost(graph, cand);
+    let bc = sel_cost(graph, best);
+    if cc != bc {
+        return cc < bc;
+    }
+    cand < best
+}
+
 fn total_cost(graph: &ConflictGraph, sel: &BTreeMap<usize, usize>) -> (u64, u64) {
     let mut vias = 0u64;
     let mut len = 0u64;
@@ -51,7 +75,12 @@ fn is_better(
     if cand.len() != best.len() {
         return cand.len() > best.len();
     }
-    total_cost(graph, cand) < total_cost(graph, best)
+    let cc = total_cost(graph, cand);
+    let bc = total_cost(graph, best);
+    if cc != bc {
+        return cc < bc;
+    }
+    cand < best
 }
 
 fn build_net_masks(words: usize, domains: &[Vec<usize>]) -> Vec<Vec<u64>> {
@@ -177,7 +206,8 @@ fn beam_search(
         if beam.is_empty() || engine.work.used() >= work_deadline {
             break;
         }
-        let mut next_states: HashMap<Vec<u64>, Vec<usize>> = HashMap::new();
+        // Use deterministic BTreeMap (no RandomState HashMap) and canonical selection tie-breaking.
+        let mut next_states: BTreeMap<Vec<u64>, Vec<usize>> = BTreeMap::new();
         for (rem, sel) in &beam {
             if engine.work.used() >= work_deadline {
                 break;
@@ -220,12 +250,12 @@ fn beam_search(
                 let mut next_sel = Vec::with_capacity(sel.len() + 1);
                 next_sel.extend_from_slice(sel);
                 next_sel.push(c);
-                if next_sel.len() > best_vec.len() {
+                if is_better_sel(graph, &next_sel, &best_vec) {
                     best_vec = next_sel.clone();
                 }
                 let replace = match next_states.get(&next_rem) {
                     None => true,
-                    Some(old) => next_sel.len() > old.len(),
+                    Some(old) => is_better_sel(graph, &next_sel, old),
                 };
                 if replace {
                     next_states.insert(next_rem, next_sel);
@@ -240,7 +270,7 @@ fn beam_search(
                 }
                 let replace = match next_states.get(&skip_rem) {
                     None => true,
-                    Some(old) => sel.len() > old.len(),
+                    Some(old) => is_better_sel(graph, sel, old),
                 };
                 if replace {
                     next_states.insert(skip_rem, sel.clone());
@@ -251,24 +281,66 @@ fn beam_search(
         if next_states.is_empty() {
             break;
         }
-        let mut scored: Vec<((usize, u32, usize), Vec<u64>, Vec<usize>)> = next_states
+        // Strict total survivor order:
+        // 1. optimistic total placed (`sel.len() + alive`), higher is better
+        // 2. bounded domain slack (`sum(cnt.min(12))`), higher is better
+        // 3. concrete placed count (`sel.len()`), higher is better
+        // 4. tightest remaining domain (`min_alive`), higher is better (fewer forced bottlenecks)
+        // 5. total remaining options across unassigned nets (`total_remaining`), higher is better
+        // 6. copper/via cost (`sel_cost`), lower is better
+        // 7. canonical candidate list `sel`, then unique `rem` bitmask (strict total tie-break)
+        let mut scored: Vec<(
+            (
+                Reverse<usize>,
+                Reverse<u32>,
+                Reverse<usize>,
+                Reverse<u32>,
+                Reverse<u32>,
+                (u64, u64),
+            ),
+            Vec<usize>,
+            Vec<u64>,
+        )> = next_states
             .into_iter()
             .map(|(rem, sel)| {
                 let mut alive = 0usize;
                 let mut slack = 0u32;
+                let mut min_alive = u32::MAX;
+                let mut total_remaining = 0u32;
                 for nmask in net_masks {
                     let cnt = popcount_and(&rem, nmask);
                     if cnt > 0 {
                         alive += 1;
                         slack += cnt.min(12);
+                        min_alive = min_alive.min(cnt);
+                        total_remaining = total_remaining.saturating_add(cnt);
                     }
                 }
-                ((sel.len() + alive, slack, sel.len()), rem, sel)
+                if alive == 0 {
+                    min_alive = 0;
+                }
+                let cost = sel_cost(graph, &sel);
+                (
+                    (
+                        Reverse(sel.len() + alive),
+                        Reverse(slack),
+                        Reverse(sel.len()),
+                        Reverse(min_alive),
+                        Reverse(total_remaining),
+                        cost,
+                    ),
+                    sel,
+                    rem,
+                )
             })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         scored.truncate(beam_width);
-        beam = scored.into_iter().map(|(_, rem, sel)| (rem, sel)).collect();
+        beam = scored.into_iter().map(|(_, sel, rem)| (rem, sel)).collect();
     }
 
     let mut out = BTreeMap::new();
