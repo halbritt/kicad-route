@@ -10,6 +10,7 @@ mod pad_field;
 mod pad_forest;
 mod prewired_trees;
 mod terminal_forest;
+pub(crate) mod thermal_stitch;
 pub(crate) use pad_forest::route_shared_footprint_branches;
 mod reverse_sources;
 mod routing_mesh;

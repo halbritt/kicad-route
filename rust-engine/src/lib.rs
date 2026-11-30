@@ -3609,12 +3609,36 @@ pub fn run(input: Input) -> Output {
     result
 }
 fn run_unidentified(input: Input, control: Option<budget::RouteControl>) -> Output {
+    run_with_thermal_contacts(input, control, &Default::default())
+}
+
+fn run_with_thermal_contacts(
+    input: Input,
+    control: Option<budget::RouteControl>,
+    contacts: &std::collections::BTreeSet<(String, String)>,
+) -> Output {
     let source = input.source_id.clone();
     let mut engine = match Engine::new_with_control(input, control) {
         Ok(e) => e,
         Err(e) => return Output::failure(source, e),
     };
-    match engine.route_all_with_pairs() {
+    let routed = if contacts.is_empty() {
+        engine.route_all_with_pairs()
+    } else {
+        let mut tried = 0;
+        engine
+            .operation(|tx| {
+                search::thermal_stitch::stitch(tx.engine, contacts, &mut tried)?;
+                tx.engine.input.max_expansions -= tried;
+                let (expanded, pairs) = tx.engine.route_all_with_pairs()?;
+                Ok((expanded + tried, pairs))
+            })
+            .map_err(|mut e| {
+                e.expanded_states += tried;
+                e
+            })
+    };
+    match routed {
         Ok((expanded, diff_pairs)) => Output {
             diff_pairs,
             bus_groups: engine.bus_groups(),

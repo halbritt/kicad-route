@@ -70,6 +70,11 @@ layer policies and matching rules. The original and first-pass tracks and
 vias are fixed during repair. When a scoped route disconnects an excluded
 net, the command reports the lost connection and leaves the PCB unpublished.
 
+When native refill starves a thermal pad, the repair can bridge its
+single-contact island to a region of the same pour shared by other pads.
+It searches for two through vias and a short track on another permitted
+layer. The repaired board must pass the same native refill and DRC checks.
+
 After linking a board, saved request or operation report, the controller opens
 and syncs its containing directory. A failure after the board link preserves
 the board and its recorded digest and returns exit 8 with

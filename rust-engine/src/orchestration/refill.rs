@@ -8,6 +8,8 @@ pub(super) struct RefilledCopper {
     zones: BTreeMap<String, Vec<ZoneLayerFill>>,
     teardrops: Vec<CopperGraphic>,
     introduced_violations: usize,
+    #[serde(default)]
+    thermal_contacts: std::collections::BTreeSet<(String, String)>,
 }
 
 /// Rejoin components on the measured fill. Previous edits become fixed copper in
@@ -58,7 +60,7 @@ pub(super) fn repair(
     };
     let extra = match remainder {
         Ok(()) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::run_unidentified(input, Some(control))
+            crate::run_with_thermal_contacts(input, Some(control), &copper.thermal_contacts)
         }))
         .map_err(|_| {
             (
@@ -128,6 +130,7 @@ mod tests {
                 zones: BTreeMap::new(),
                 teardrops: vec![],
                 introduced_violations: 0,
+                thermal_contacts: Default::default(),
             };
             let (status, _) = repair(
                 input,

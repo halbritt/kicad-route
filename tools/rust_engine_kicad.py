@@ -3166,6 +3166,26 @@ def _verify_added_copper_sizes(saved, added_ids, pairs, options):
         raise NativeValidationError('saved board is missing added copper')
 
 
+def _write_refill_feedback(board, shift, introduced, opens, destination):
+    violations = [(json.loads(key), count) for key, count in introduced.items()]
+    thermals = [v for v, _ in violations if v['type'] == 'starved_thermal']
+    nonthermal_count = sum(n for v, n in violations if v['type'] != 'starved_thermal')
+    if not opens and (not thermals or nonthermal_count):
+        return
+
+    measured = _refilled_copper(board, shift)
+    measured['introduced_violations'] = nonthermal_count
+    if thermals:
+        zone_ids = set(measured['zones'])
+        pad_ids = {item_id(p) for p in board.GetPads()}
+        contacts = set()
+        for finding in [*thermals, *opens]:
+            ids = {item['uuid'] for item in finding.get('items', []) if 'uuid' in item}
+            contacts.update((zone, pad) for zone in ids & zone_ids for pad in ids & pad_ids)
+        measured['thermal_contacts'] = sorted(contacts)
+    write_request(measured, destination)
+
+
 def _refilled_copper(board, shift):
     """Measure the saved copper using the request's coordinate frame."""
     cu_layers, _ = _cu_stack(board)
@@ -3542,11 +3562,11 @@ def apply_snapshot(source: Path, plan: dict, destination: Path, *, expected_requ
             _verify_saved_connectivity(saved, before_board, before, after, selected_names)
         except NativeOpenConnections:
             if refill_state is not None and has_copper_zones and after['unconnected_items']:
-                measured = _refilled_copper(saved, shift)
-                measured['introduced_violations'] = sum(introduced.values())
-                write_request(measured, refill_state)
+                _write_refill_feedback(saved, shift, introduced, after['unconnected_items'], refill_state)
             raise
         if introduced:
+            if refill_state is not None and has_copper_zones:
+                _write_refill_feedback(saved, shift, introduced, [], refill_state)
             by_type = Counter()
             for finding, count in introduced.items():
                 by_type[json.loads(finding)['type']] += count
