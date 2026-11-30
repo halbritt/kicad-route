@@ -1891,6 +1891,7 @@ fn try_local_ripup_round(
     trial_cap: Option<u64>,
     is_trial_attempt: bool,
     first_exchange_allowance: Option<u64>,
+    initial_order: Option<&BTreeMap<RouteUnitId, usize>>,
     pad_counts: &BTreeMap<u32, usize>,
     no_trial_cap: &mut BTreeSet<RouteUnitId>,
     max_ok_unit_exp: &mut u64,
@@ -2132,6 +2133,13 @@ fn try_local_ripup_round(
                 if let (RouteUnitId::SingleNet(net), Some(range)) = (victim_id, archived) {
                     restored_branches::restore(round_tx.engine, net, range)
                         .map_err(RoundOutcome::Fatal)?;
+                }
+                // Seeding can leave a later net with a few branches before its
+                // first turn. Its normal turn will still verify the complete net.
+                if matches!(victim_id, RouteUnitId::SingleNet(_))
+                    && initial_order.is_some_and(|order| order[&victim_id] > order[&unit.id])
+                {
+                    continue;
                 }
                 round_tx
                     .engine
@@ -2514,6 +2522,7 @@ fn solve_with_adapter_units(
                     round_cap,
                     hit_trial_cap,
                     proof_allowance,
+                    Some(&original_order),
                     &pad_counts,
                     &mut no_trial_cap,
                     &mut max_ok_unit_exp,
@@ -2746,6 +2755,7 @@ fn solve_with_adapter_units(
                             expanded,
                             round_cap,
                             hit_trial_cap,
+                            None,
                             None,
                             &pad_counts,
                             &mut no_trial_cap,

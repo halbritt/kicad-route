@@ -160,6 +160,7 @@ fn failed_exchange_restores_victim_ids_prices_and_paid_expansions() {
                         Some(100),
                         true,
                         Some(1000),
+                        None,
                         &BTreeMap::new(),
                         &mut no_cap,
                         &mut 0,
@@ -250,4 +251,76 @@ fn a_requester_reuses_its_joined_terminals_only_during_local_repair() {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn a_partial_branch_on_an_unscheduled_net_can_wait_for_its_turn() {
+    let mut input = tests::test_input();
+    input.nets.push(Net {
+        id: 2,
+        name: "BUS".into(),
+    });
+    input.pads[0].at = [50, 2];
+    input.pads[1].at = [50, 98];
+    for (i, at) in [[2, 50], [98, 50], [80, 80]].into_iter().enumerate() {
+        let mut pad = input.pads[0].clone();
+        pad.net = 2;
+        pad.id = format!("20000000-0000-4000-8000-{:012x}", i + 3);
+        pad.at = at;
+        input.pads.push(pad);
+    }
+    let mut engine = Engine::new(input).unwrap();
+    let mut adapter = SingleEndedAdapter::all();
+    let (requester, pending) = (RouteUnitId::SingleNet(1), RouteUnitId::SingleNet(2));
+    engine
+        .transaction(|tx| {
+            let (start, end) = ([2, 50], [98, 50]);
+            tx.engine.insert_path(
+                2,
+                Path {
+                    points: vec![start, end],
+                    edges: vec![PathEdge::Track {
+                        start,
+                        end,
+                        layer: 0,
+                    }],
+                    steps: 10,
+                },
+            )?;
+            assert_eq!(tx.engine.components(2)?.len(), 2);
+            let specs: BTreeMap<_, _> = adapter
+                .units(tx.engine)?
+                .into_iter()
+                .map(|u| (u.id, u))
+                .collect();
+            let mut frontier = BlockedFrontier::new();
+            frontier.push_edge(0, [50, 40], [50, 60]);
+            let mut stats = NegotiationStats::default();
+            let (ok, _) = try_local_ripup_round(
+                tx,
+                &mut adapter,
+                &BTreeMap::from([(1, requester), (2, pending)]),
+                &specs,
+                &specs[&requester],
+                &frontier,
+                None,
+                &mut CongestionHistory::new(),
+                &mut BTreeMap::new(),
+                &mut stats,
+                10_000,
+                &mut 0,
+                None,
+                false,
+                None,
+                Some(&BTreeMap::from([(requester, 0), (pending, 1)])),
+                &BTreeMap::from([(1, 2), (2, 3)]),
+                &mut BTreeSet::new(),
+                &mut 0,
+            )?;
+            assert!(ok && adapter.is_unit_complete(tx.engine, requester)?);
+            assert!(!adapter.is_unit_complete(tx.engine, pending)?);
+            assert_eq!(stats.victim_recoveries, 0);
+            Ok::<_, Failure>(())
+        })
+        .unwrap();
 }
