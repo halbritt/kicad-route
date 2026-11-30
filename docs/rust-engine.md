@@ -43,6 +43,12 @@ attempts. Replaying a route requires its original limits. A completed run's
 `expanded_states` records how much work that run spent on expansions.
 Supplying that count as a new limit can change the route or exhaust the budget.
 
+For an isolated undrilled surface pad, the router checks whether a filled
+foreign copper polygon encloses the entire land on its only copper layer.
+When it proves enclosure, it reports the pad and graphic identifiers before
+searching. The check skips polygons with holes, pads already connected to
+other copper, and nets with pours that might connect during refill.
+
 The Rust board-level controller joins connected components on each net, chooses
 a deterministic net order, and can rip up generated copper to reroute competing
 nets. When two single-ended nets with at least four pads use the same footprint

@@ -12,6 +12,7 @@ use std::{
     ops::ControlFlow,
 };
 
+mod covered_terminal;
 mod restored_branches;
 
 const BASE_CONTEST_INC: u64 = 4;
@@ -2339,6 +2340,7 @@ pub fn solve_with_adapter(
         ));
     }
     let mut units = adapter.units(tx.engine)?;
+    covered_terminal::check(tx.engine, &units)?;
     if let Some(options) = tx.engine.input.routing_options.as_ref().and_then(|o| o.bus) {
         tx.engine.bus_plan = crate::bus::BusPlan::build(
             &mut units,
