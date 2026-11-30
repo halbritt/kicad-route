@@ -172,6 +172,8 @@ pub struct BoardDesignSettings {
     pub netclass_assignments: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pad_to_die_length_nm: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pad_mask_expansion_nm: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_height_for_length_calcs: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

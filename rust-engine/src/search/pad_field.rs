@@ -83,7 +83,6 @@ fn edge_of_clearance(
             .work
             .charge(2 * engine.effective_rules.dru_rules.len() as u64)?;
         let pad_layers = std::slice::from_ref(&layers[layer]);
-        let rules = engine.input.rules;
         let copper_gap = engine
             .effective_rules
             .pair_clearance_on_layer(
@@ -92,10 +91,7 @@ fn edge_of_clearance(
                 &layers[layer],
                 pad.local_clearance_nm,
             )
-            .max(
-                rules.solder_mask_expansion_nm.max(0)
-                    + rules.solder_mask_to_copper_clearance_nm.max(0),
-            );
+            .max(engine.input.pad_mask_clearance(pad, &layers[layer]));
         let hole_gap = engine.effective_rules.pair_hole_clearance(
             net,
             DruItemKind::Via,

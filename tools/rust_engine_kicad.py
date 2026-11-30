@@ -806,8 +806,8 @@ def _custom_pad_shape(pad, layer):
                          f'found {merged.OutlineCount()} outlines)')
     if merged.OutlineCount() == 0:
         raise UnsupportedBoard(f'{label}: empty custom copper is not represented')
-    if pad.GetAttribute() != pcbnew.PAD_ATTRIB_SMD:
-        raise UnsupportedBoard(f'{label}: only SMD custom pad copper is represented')
+    if pad.GetAttribute() not in (pcbnew.PAD_ATTRIB_SMD, pcbnew.PAD_ATTRIB_CONN):
+        raise UnsupportedBoard(f'{label}: only single-sided surface custom pads are represented')
     mask = {pcbnew.F_Cu: pcbnew.F_Mask, pcbnew.B_Cu: pcbnew.B_Mask}.get(layer)
     if mask is None or not pad.GetLayerSet().Contains(mask):
         raise UnsupportedBoard(f'{label}: a solder-mask opening on the copper face is required')
@@ -879,7 +879,7 @@ def pad_shape(pad, cu_layers=None):
     layer_set = pad.GetLayerSet()
     has_f_mask = layer_set.Contains(pcbnew.F_Mask)
     has_b_mask = layer_set.Contains(pcbnew.B_Mask)
-    if attrib == pcbnew.PAD_ATTRIB_SMD:
+    if attrib in (pcbnew.PAD_ATTRIB_SMD, pcbnew.PAD_ATTRIB_CONN):
         if any(point(getter()) != [0, 0] for getter in (
                 pad.GetDrillSize, pad.GetSecondaryDrillSize, pad.GetTertiaryDrillSize)):
             raise UnsupportedBoard('drilled pads are not represented')
@@ -1537,18 +1537,18 @@ def _extract_npth_mask_apertures(pad, settings):
     drill = point(pad.GetDrillSize())
     if (
         size == drill
-        and settings.m_SolderMaskExpansion == 0
+        and all(pad.GetSolderMaskExpansion(layer) <= 0 for layer in mask_layers)
         and settings.m_SolderMaskToCopperClearance == 0
     ):
         return []
     if point(pad.GetOffset()) != [0, 0] or pad.GetOrientationDegrees() % 90 != 0:
         raise UnsupportedBoard('NPTH solder-mask apertures with offset or non-orthogonal rotation are not represented')
     kind = pad.GetShape()
-    if kind not in (pcbnew.PAD_SHAPE_CIRCLE, pcbnew.PAD_SHAPE_RECT):
+    if kind not in (pcbnew.PAD_SHAPE_CIRCLE, pcbnew.PAD_SHAPE_RECT, pcbnew.PAD_SHAPE_OVAL):
         raise UnsupportedBoard('NPTH solder-mask apertures with non-trivial shape are not represented')
     if kind == pcbnew.PAD_SHAPE_CIRCLE and (size[0] != size[1] or size[0] % 2 != 0):
         raise UnsupportedBoard('NPTH solder-mask apertures with non-trivial shape are not represented')
-    if kind == pcbnew.PAD_SHAPE_RECT and (size[0] % 2 != 0 or size[1] % 2 != 0):
+    if kind in (pcbnew.PAD_SHAPE_RECT, pcbnew.PAD_SHAPE_OVAL) and any(d % 2 for d in size):
         raise UnsupportedBoard('NPTH solder-mask apertures with non-trivial shape are not represented')
     base_uuid = uuid.UUID(item_id(pad))
     cx, cy = point(pad.GetPosition())
@@ -1557,6 +1557,14 @@ def _extract_npth_mask_apertures(pad, settings):
         lname = 'F.Mask' if ml == pcbnew.F_Mask else 'B.Mask'
         if kind == pcbnew.PAD_SHAPE_CIRCLE:
             shape_obj = {'kind': 'circle', 'center': [cx, cy], 'radius_nm': size[0] // 2, 'width_nm': 0, 'filled': True}
+        elif kind == pcbnew.PAD_SHAPE_OVAL:
+            sx, sy = size if pad.GetOrientationDegrees() % 180 == 0 else reversed(size)
+            width = min(sx, sy)
+            dx, dy = (sx - width) // 2, (sy - width) // 2
+            if dx == dy == 0:
+                shape_obj = {'kind': 'circle', 'center': [cx, cy], 'radius_nm': width // 2, 'width_nm': 0, 'filled': True}
+            else:
+                shape_obj = {'kind': 'segment', 'start': [cx - dx, cy - dy], 'end': [cx + dx, cy + dy], 'width_nm': width}
         else:
             hx, hy = (size[0] // 2, size[1] // 2) if pad.GetOrientationDegrees() % 180 == 0 else (size[1] // 2, size[0] // 2)
             shape_obj = {
@@ -1648,8 +1656,6 @@ def load_supported(path: Path, *, project_path: Path | None = None):
         fp_clr = footprint.GetLocalClearance()
         if fp_clr is not None and fp_clr < 0:
             raise UnsupportedBoard('negative footprint clearance overrides are not represented')
-        if footprint.GetLocalSolderMaskMargin() is not None:
-            raise UnsupportedBoard('footprint solder-mask margins are not represented')
         for zone in footprint.Zones():
             if not zone.GetIsRuleArea():
                 raise UnsupportedBoard('footprint copper zones are not represented')
@@ -1687,8 +1693,6 @@ def load_supported(path: Path, *, project_path: Path | None = None):
             pad_clr = pad.GetLocalClearance()
             if pad_clr is not None and pad_clr < 0:
                 raise UnsupportedBoard('negative pad clearance overrides are not represented')
-            if pad.GetLocalSolderMaskMargin() is not None:
-                raise UnsupportedBoard('pad solder-mask margins are not represented')
             if pad.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH and not footprint.AllowSolderMaskBridges():
                 _extract_npth_mask_apertures(pad, settings)
     for track in board.GetTracks():
@@ -2100,6 +2104,7 @@ def export_snapshot(path: Path, rules: dict | None = None, max_expansions: int =
     has_copper_zones = any(not z.GetIsRuleArea() and not z.IsTeardropArea() for z in all_zones)
     pads = []
     pad_to_die_length_nm = {}
+    pad_mask_expansions = {}
     holes = []
     components = []
     source_bytes = read_bounded(path)
@@ -2120,6 +2125,12 @@ def export_snapshot(path: Path, rules: dict | None = None, max_expansions: int =
             shape = pad_shape(pad, cu_layers)
             if shape is None:
                 continue
+            # KiCad resolves the pad override first, then its footprint, then the board.
+            if pad.GetLocalSolderMaskMargin() is not None or footprint.GetLocalSolderMaskMargin() is not None:
+                faces = [layer for layer in (pcbnew.F_Mask, pcbnew.B_Mask) if pad.GetLayerSet().Contains(layer)]
+                if faces:
+                    expansion = max(pad.GetSolderMaskExpansion(layer) for layer in faces)
+                    pad_mask_expansions[item_id(pad)] = int(expansion)
             pad_layers = [pcbnew.LayerName(l) for l in pad.GetLayerSet().Seq() if l in cu_set]
             pad_net = int(pad.GetNetCode())
             entry = {'id': item_id(pad), 'net': pad_net,
@@ -2501,6 +2512,8 @@ def export_snapshot(path: Path, rules: dict | None = None, max_expansions: int =
     min_resolved_spokes = pro_min_spokes if pro_min_spokes is not None else int(getattr(settings, 'm_MinResolvedSpokes', 2))
     bds['min_resolved_spokes'] = min_resolved_spokes
     bds['max_error_nm'] = max(0, int(getattr(settings, 'm_MaxError', 5000)))
+    if pad_mask_expansions:
+        bds['pad_mask_expansion_nm'] = pad_mask_expansions
     if pad_to_die_length_nm:
         bds['pad_to_die_length_nm'] = pad_to_die_length_nm
     result['board_design_settings'] = bds

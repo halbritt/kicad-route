@@ -1100,6 +1100,22 @@ pub fn canonical_uuid(id: &str) -> bool {
         && id.bytes().any(|b| b != b'0' && b != b'-')
 }
 impl Input {
+    pub(crate) fn pad_mask_expansion(&self, pad: &Pad) -> i64 {
+        self.board_design_settings
+            .as_ref()
+            .and_then(|settings| settings.pad_mask_expansion_nm.get(&pad.id).copied())
+            .unwrap_or(self.rules.solder_mask_expansion_nm)
+            .max(0)
+    }
+
+    pub(crate) fn pad_mask_clearance(&self, pad: &Pad, layer: &str) -> i64 {
+        if matches!(layer, "F.Cu" | "B.Cu") {
+            self.pad_mask_expansion(pad) + self.rules.solder_mask_to_copper_clearance_nm
+        } else {
+            0
+        }
+    }
+
     pub fn active_layers(&self) -> Vec<String> {
         if self.layers.is_empty() {
             vec![self.layer.clone()]
@@ -1421,6 +1437,14 @@ impl Input {
             }
         }
         if let Some(settings) = &self.board_design_settings {
+            compound_work.charge(settings.pad_mask_expansion_nm.len() as u64)?;
+            for (id, margin) in &settings.pad_mask_expansion_nm {
+                if !(-MAX_NM..=MAX_NM).contains(margin) || !ids.contains(id) {
+                    return Err(invalid(
+                        "local mask expansion must be in range and belong to a board pad",
+                    ));
+                }
+            }
             compound_work.charge(settings.pad_to_die_length_nm.len() as u64)?;
             for (id, length) in &settings.pad_to_die_length_nm {
                 if *length < 0 || !ids.contains(id) {

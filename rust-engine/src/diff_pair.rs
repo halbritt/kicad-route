@@ -2948,7 +2948,7 @@ fn legal_edge_with_width(
     }
 
     let mask_pad_clr = if layer_name == "F.Cu" || layer_name == "B.Cu" {
-        r.solder_mask_expansion_nm.max(0) + r.solder_mask_to_copper_clearance_nm.max(0)
+        engine.max_pad_mask_clearance_nm
     } else {
         0
     };
@@ -2975,7 +2975,7 @@ fn legal_edge_with_width(
                     layer_name,
                     pad.local_clearance_nm,
                 )
-                .max(mask_pad_clr);
+                .max(engine.input.pad_mask_clearance(pad, layer_name));
             let hit = match *core {
                 PadCore::Box { lo, hi, radius } => geometry::track_near_core(
                     a,

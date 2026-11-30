@@ -41,6 +41,7 @@ pub struct Engine {
     layer_policy: layer_policy::ResolvedLayerPolicy,
     effective_rules: EffectiveRules,
     max_pad_local_clearance_nm: i64,
+    max_pad_mask_clearance_nm: i64,
     pad_banks: barrier_bound::PadBanks,
     max_zone_local_clearance_nm: i64,
     copper: CopperStore,
@@ -207,14 +208,10 @@ fn compute_static_mask_occupancy(
             };
         }
     };
-    let pad_bridge_clr = input
-        .rules
-        .solder_mask_expansion_nm
-        .max(0)
-        .saturating_add(input.rules.solder_mask_min_width_nm.max(0));
     let mut pad_mask = m.clone();
-    pad_mask.expansion_nm = m.expansion_nm.max(0).saturating_add(pad_bridge_clr);
     for pad in &input.pads {
+        let pad_bridge_clr = input.pad_mask_expansion(pad) + input.rules.solder_mask_min_width_nm;
+        pad_mask.expansion_nm = m.expansion_nm.max(0).saturating_add(pad_bridge_clr);
         let on_layer = if pad.layers.is_empty() {
             cu_layer == input.layer
         } else {
@@ -452,6 +449,13 @@ impl Engine {
             .filter_map(|p| p.local_clearance_nm)
             .max()
             .unwrap_or(0);
+        let max_pad_mask_clearance_nm = input
+            .board_design_settings
+            .as_ref()
+            .and_then(|b| b.pad_mask_expansion_nm.values().max().copied())
+            .unwrap_or(0)
+            .max(input.rules.solder_mask_expansion_nm)
+            + input.rules.solder_mask_to_copper_clearance_nm;
         let pad_banks = barrier_bound::PadBanks::new(
             &input,
             &layer_names,
@@ -970,6 +974,7 @@ impl Engine {
             layer_policy,
             effective_rules,
             max_pad_local_clearance_nm,
+            max_pad_mask_clearance_nm,
             pad_banks,
             max_zone_local_clearance_nm,
             copper,
@@ -1342,7 +1347,7 @@ impl Engine {
         }
 
         let mask_pad_clr = if layer_name == "F.Cu" || layer_name == "B.Cu" {
-            r.solder_mask_expansion_nm.max(0) + r.solder_mask_to_copper_clearance_nm.max(0)
+            self.max_pad_mask_clearance_nm
         } else {
             0
         };
@@ -1369,7 +1374,7 @@ impl Engine {
                         layer_name,
                         pad.local_clearance_nm,
                     )
-                    .max(mask_pad_clr);
+                    .max(self.input.pad_mask_clearance(pad, layer_name));
                 let hit = match *core {
                     PadCore::Box { lo, hi, radius } => geometry::track_near_core(
                         a,
@@ -2243,8 +2248,7 @@ impl Engine {
                 }
             }
         }
-        let mask_pad_clr =
-            r.solder_mask_expansion_nm.max(0) + r.solder_mask_to_copper_clearance_nm.max(0);
+        let mask_pad_clr = self.max_pad_mask_clearance_nm;
         let any_outer_layer = (start_idx..=end_idx)
             .any(|idx| matches!(self.layer_names[idx].as_str(), "F.Cu" | "B.Cu"));
         let max_copper_query_clr = self
@@ -2258,11 +2262,6 @@ impl Engine {
         for l_idx in start_idx..=end_idx {
             let layer_name = &self.layer_names[l_idx];
             let layer_slice = std::slice::from_ref(layer_name);
-            let layer_mask_pad_clr = if layer_name == "F.Cu" || layer_name == "B.Cu" {
-                mask_pad_clr
-            } else {
-                0
-            };
             let ko_swept = SweptAabb::swept(at, at, diam, 0);
             let ko_flow = self.keepout_spatial[l_idx].visit_matching(
                 ko_swept,
@@ -2485,7 +2484,7 @@ impl Engine {
                             layer_name,
                             pad.local_clearance_nm,
                         )
-                        .max(layer_mask_pad_clr);
+                        .max(self.input.pad_mask_clearance(pad, layer_name));
                     let p_layers = self.pad_layers_owned(pad);
                     let hole_clr = self.effective_rules.pair_hole_clearance(
                         net,

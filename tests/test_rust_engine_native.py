@@ -892,17 +892,12 @@ def test_native_adapter_exports_pad_and_footprint_local_clearance(native_board):
 
 
 @pytest.mark.parametrize('feature', [
-    'copper_field', 'copper_textbox', 'footprint_edge', 'footprint_placement_zone', 'footprint_copper_zone', 'net_tie', 'pad_mask', 'footprint_mask',
+    'copper_field', 'copper_textbox', 'footprint_edge', 'footprint_placement_zone', 'footprint_copper_zone', 'net_tie',
 ])
 def test_native_adapter_rejects_unrepresented_native_geometry_and_rules(native_board, expected_request, feature):
     board = pcbnew.LoadBoard(str(native_board))
     footprint = next(iter(board.GetFootprints()))
-    pad = next(iter(footprint.Pads()))
-    if feature == 'pad_mask':
-        pad.SetLocalSolderMaskMargin(2000000)
-    elif feature == 'footprint_mask':
-        footprint.SetLocalSolderMaskMargin(2000000)
-    elif feature == 'copper_field':
+    if feature == 'copper_field':
         footprint.Reference().SetLayer(pcbnew.F_Cu)
         footprint.Reference().SetVisible(True)
     elif feature == 'copper_textbox':
@@ -4099,6 +4094,32 @@ def test_solder_mask_expansion_zero_to_copper_detour_and_drc(tmp_path, guarded_c
     assert drc['unconnected_items'] == [] and drc['violations'] == [], drc
 
 
+@pytest.mark.parametrize('pad_margin,expected', [(None, 900_000), (450_000, 450_000), (0, 0)])
+def test_local_mask_margin_precedence_and_native_route(tmp_path, guarded_cli, pad_margin, expected):
+    run, _ = guarded_cli
+    engine = _built_rust_engine(run)
+    src = _make_mask_probe_board(tmp_path / 'local.kicad_pcb', mask_min_width=0, mask_to_copper=0)
+    board = pcbnew.LoadBoard(str(src))
+    obstacle = next(fp for fp in board.GetFootprints() if fp.GetReference() == 'J3')
+    obstacle.SetPosition(pcbnew.VECTOR2I(10_000_000, 10_950_000))
+    obstacle.SetLocalSolderMaskMargin(900_000)
+    pad = next(iter(obstacle.Pads()))
+    if pad_margin is not None:
+        pad.SetLocalSolderMaskMargin(pad_margin)
+    assert pcbnew.SaveBoard(str(src), board)
+    snap = bridge.export_snapshot(src)
+    assert snap['board_design_settings']['pad_mask_expansion_nm'] == {bridge.item_id(pad): expected}
+    out = tmp_path / 'routed.kicad_pcb'
+    res = run([str(engine), 'route-native', str(src), str(out)], check=False)
+    assert res.returncode == 0, (res.stdout, res.stderr)
+    loaded = pcbnew.LoadBoard(str(out))
+    final = next(fp for fp in loaded.GetFootprints() if fp.GetReference() == 'J3')
+    assert final.GetLocalSolderMaskMargin() == 900_000
+    assert next(iter(final.Pads())).GetLocalSolderMaskMargin() == pad_margin
+    drc = run_native_drc(out, sidecar_source=src).raw
+    assert drc['unconnected_items'] == [] and drc['violations'] == [], drc
+
+
 def test_solder_mask_allow_bridges_in_fps_and_unrepresented_mask_gaps_fail_closed(tmp_path, guarded_cli):
     run, _ = guarded_cli
     engine = _built_rust_engine(run)
@@ -4160,9 +4181,8 @@ def test_solder_mask_allow_bridges_in_fps_and_unrepresented_mask_gaps_fail_close
     next(fp for fp in b3.GetFootprints() if fp.GetReference() == 'J3').Pads()[0].SetLocalSolderMaskMargin(0)
     ms_local_src = tmp_path / 'pad_zero_sm_margin.kicad_pcb'
     assert pcbnew.SaveBoard(str(ms_local_src), b3)
-    _assert_fail_closed_export_apply_and_cli(
-        run, engine, ms_local_src, rules, rules_path, tmp_path, 'pad_zero_sm_margin', 'solder-mask margins',
-    )
+    zero_snapshot = bridge.export_snapshot(ms_local_src, rules=rules)
+    assert list(zero_snapshot['board_design_settings']['pad_mask_expansion_nm'].values()) == [0]
 
     # 3. Untented via / m_TentViasFront=False / mismatched pad mask layer / degenerate 3-collinear gr_poly fail closed.
     b4 = pcbnew.LoadBoard(str(base_src))

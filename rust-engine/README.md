@@ -228,6 +228,15 @@ An obstacle or a branch can take the route outside the preferred lane.
 The Rust detector uses geometry, so nearby unrelated signals with matching
 banks can qualify and wide fan-outs can be missed.
 
+The native bridge reads pad and footprint solder-mask margins with KiCad's
+override precedence. Outer-layer track and via clearance uses the expansion
+of the affected pad. For a contracted mask opening the search conservatively
+uses the pad's copper outline. Native validation reads back the saved board
+with the original mask settings. Circular, rectangular and orthogonal oval
+NPTH openings with supported dimensions are represented explicitly when they
+extend beyond the hole. Undrilled single-sided connector pads use the same
+copper geometry as surface-mount pads.
+
 The engine represents a copper or solder-mask arc by its start point, a point on
 the sweep and its end point. For clearance it widens the chord strokes by a
 bound on their deviation from the circle. For connectivity it narrows them by

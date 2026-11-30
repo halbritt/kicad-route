@@ -143,6 +143,7 @@ fn base_diff_input(net_names: &[&str]) -> Input {
             netclasses,
             netclass_assignments: assignments,
             pad_to_die_length_nm: Default::default(),
+            pad_mask_expansion_nm: Default::default(),
             use_height_for_length_calcs: Some(false),
             board_thickness_nm: None,
             outer_solder_mask_thickness_nm: None,
