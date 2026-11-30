@@ -1330,8 +1330,9 @@ mod tests {
         assert_eq!(gen_pruned_hits, 1);
         assert_eq!(gen_pruned_only.used(), 3);
 
-        // input_spatial (1 leaf + 3 entries + 1 hit = 5) + generated_spatial (3 nodes + 1 hit = 4) = 9.
-        let pruned_total: u64 = 9;
+        // input_spatial stops at the first entry past the query (1 leaf + 2 entries + 1 hit = 4).
+        // generated_spatial visits 3 nodes and 1 hit, for a total of 8.
+        let pruned_total: u64 = 8;
         for limit in 0..=pruned_total {
             let budget = WorkBudget::new(Limits {
                 max_work: limit,
@@ -1346,7 +1347,7 @@ mod tests {
             if limit < pruned_total {
                 assert_eq!(res.unwrap_err().status, Status::WorkExhausted);
                 assert_eq!(budget.used(), limit);
-                if limit < 8 {
+                if limit < 7 {
                     assert!(visited < 2);
                 }
             } else {
@@ -1357,9 +1358,9 @@ mod tests {
         }
 
         // Uniform net=1 generated treap (4 <= TREAP_UNIFORM_SKIP_CAP): root seq=2
-        // overlaps pruned_swept and bulk-charges all 4 nodes (5 input + 4 treap = 9)
-        // with step-by-step WorkExhausted fallback across 0..=9.
-        let uniform_total: u64 = 9;
+        // overlaps pruned_swept and bulk-charges all 4 nodes (4 input + 4 treap = 8)
+        // with step-by-step WorkExhausted fallback across 0..=8.
+        let uniform_total: u64 = 8;
         for limit in 0..=uniform_total {
             let same_net_budget = WorkBudget::new(Limits {
                 max_work: limit,
@@ -1385,7 +1386,7 @@ mod tests {
         }
 
         // Mixed-net treap: replacing seq=4 (x=600) with net=2 clears subtree_uniform_net
-        // at root seq=2, so seq=4 is still pruned before visiting seq=3 (5 input + 3 treap = 8).
+        // at root seq=2, so seq=4 is still pruned before visiting seq=3 (4 input + 3 treap = 7).
         let mut mixed_store = CopperStore::new(store.input().to_vec(), BTreeSet::new(), &source, 3);
         let mix_w = WorkBudget::new(Limits::default());
         let _smix = mix_w.scope();
@@ -1393,7 +1394,7 @@ mod tests {
             mixed_store.insert(dummy_track(net, x), &mix_w).unwrap();
         }
         drop(_smix);
-        let mixed_total: u64 = 8;
+        let mixed_total: u64 = 7;
         for limit in 0..=mixed_total {
             let mixed_budget = WorkBudget::new(Limits {
                 max_work: limit,

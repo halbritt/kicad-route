@@ -462,6 +462,11 @@ impl<P: Copy + Eq> StaticSpatialIndex<P> {
                             {
                                 // Charge before inspecting entry.net or entry.copper.
                                 work.charge(1)?;
+                                // Leaf entries are ordered by their minimum x coordinate.
+                                // Every later entry lies beyond the query once this one does.
+                                if entry.copper.min[0] > q.max[0] {
+                                    break;
+                                }
                                 if net_filter.is_none_or(|net| entry.net == 0 || entry.net != net)
                                     && entry.copper.overlaps(q)
                                     && visitor(entry.ordinal, payload)?.is_break()
@@ -1883,6 +1888,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn static_leaf_stops_after_the_last_possible_x_contact() {
+        let index = StaticSpatialIndex::new((0..16).rev().map(|i| {
+            let x = i64::from(i) * 10;
+            (i, i + 1, CopperAabb::from_bounds(([x, 0], [x + 10, 5])), i)
+        }));
+        let work = WorkBudget::new(Limits::default());
+        let _scope = work.scope();
+        let query = SweptAabb::from_copper(CopperAabb::from_bounds(([10, 0], [10, 5])));
+        let mut hits = Vec::new();
+        let result = index
+            .visit_matching(query, None, &work, |idx, _| {
+                hits.push(idx);
+                Ok(ControlFlow::Continue(()))
+            })
+            .unwrap();
+        assert!(result.is_continue());
+        assert_eq!(hits, [0, 1]);
+        assert_eq!(work.used(), 4); // Leaf, two touching entries and first disjoint entry.
     }
 
     #[test]
