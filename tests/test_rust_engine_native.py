@@ -478,7 +478,7 @@ def test_multiterminal_shared_budget_failure_cannot_publish_partial_board(
     limited_request = native_board.with_name('multi-limited.json')
     limited_plan = native_board.with_name('multi-limited-plan.json')
     bridge.write_request(data, limited_request)
-    engine = ROOT / 'rust-engine/target/debug/kicad-route-engine'
+    engine = _built_rust_engine(run)
     failed = run([str(engine), str(limited_request), str(limited_plan)], check=False)
     assert failed.returncode == exit_code, failed.stderr
     result = json.loads(limited_plan.read_bytes())
@@ -523,7 +523,7 @@ def test_multiterminal_native_apply_rejects_ignored_terminal(native_board, guard
         bridge.apply_plan(native_board, plan, rejected, expected_request=request.read_bytes())
     assert not rejected.exists() and not list(native_board.parent.glob('.ignored-terminal-output-*'))
     complete_plan = native_board.with_name('all-terminals-plan.json')
-    run([str(ROOT / 'rust-engine/target/debug/kicad-route-engine'), str(request), str(complete_plan)])
+    run([str(_built_rust_engine(run)), str(request), str(complete_plan)])
     accepted = native_board.with_name('all-terminals-output.kicad_pcb')
     bridge.apply_plan(native_board, json.loads(complete_plan.read_bytes()), accepted,
                       expected_request=request.read_bytes())
@@ -1587,7 +1587,7 @@ def test_failed_publication_cannot_apply_old_result_as_new_request(native_board,
     changed = json.loads(expected_request.read_bytes())
     changed['rules']['width_nm'] = 500000
     bridge.write_request(changed, request_b)
-    engine = ROOT / 'rust-engine/target/debug/kicad-route-engine'
+    engine = _built_rust_engine(run)
     fresh_path = native_board.with_name('fresh-b.json')
     run([str(engine), str(request_b), str(fresh_path)])
     plan_b = json.loads(fresh_path.read_bytes())
@@ -1870,9 +1870,14 @@ def test_multiterminal_t_corridor_partial_overlap_trims_cleanly(native_board, gu
 
 
 def _built_rust_engine(run):
-    run(['cargo', 'build', '--locked', '--offline', '--manifest-path',
-         str(ROOT / 'rust-engine/Cargo.toml')])
-    return ROOT / 'rust-engine/target/debug/kicad-route-engine'
+    built = run(['cargo', 'build', '--locked', '--offline', '--message-format=json',
+                 '--bin', 'kicad-route-engine', '--manifest-path', str(ROOT / 'rust-engine/Cargo.toml')])
+    for line in built.stdout.splitlines():
+        artifact = json.loads(line)
+        if artifact['reason'] == 'compiler-artifact' and artifact.get('executable'):
+            if artifact['target']['name'] == 'kicad-route-engine':
+                return Path(artifact['executable'])
+    raise AssertionError('cargo build did not report the kicad-route-engine executable')
 
 
 def test_route_native_requires_an_operation_for_pair_tuning_controls(tmp_path, guarded_cli):
