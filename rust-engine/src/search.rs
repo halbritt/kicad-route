@@ -2259,7 +2259,7 @@ fn extend_path_into_target_pad(
     Ok(())
 }
 
-/// Count the clear axial departures from a surface terminal which cannot
+/// Count constrained axial or diagonal departures from a surface terminal which cannot
 /// change layers in its pad. A value of 3 means no evidence of a bottleneck;
 /// this estimate only influences order, never legality or reachability.
 pub(crate) fn pad_escape_rank(engine: &Engine, pad: &crate::model::Pad) -> Result<u8, Failure> {
@@ -2279,21 +2279,32 @@ pub(crate) fn pad_escape_rank(engine: &Engine, pad: &crate::model::Pad) -> Resul
     }
     let (lo, hi) = pad.copper_bounds();
     let mut directions = 0;
-    for axis in 0..2 {
-        for edge in [lo[axis], hi[axis]] {
-            // Probe the first grid point outside the pad, so a step still
-            // inside a wide land cannot count as an escape.
+    // Probe to the first grid point outside the pad bounds. A rotated
+    // fine-pitch pad may have only diagonal departures.
+    for rays in [
+        [[-1, 0], [1, 0], [0, -1], [0, 1]],
+        [[-1, -1], [-1, 1], [1, -1], [1, 1]],
+    ] {
+        for dir in rays {
             engine.work.charge(1)?;
-            let steps = center[axis].abs_diff(edge) / grid as u64 + 1;
-            let mut end = center;
-            let sign = if edge == lo[axis] { -1 } else { 1 };
-            end[axis] += sign * steps as i64 * grid;
+            let steps = (0..2)
+                .filter(|&axis| dir[axis] != 0)
+                .map(|axis| {
+                    let edge = if dir[axis] < 0 { lo[axis] } else { hi[axis] };
+                    center[axis].abs_diff(edge) / grid as u64 + 1
+                })
+                .min()
+                .expect("nonzero departure") as i64;
+            let end = std::array::from_fn(|axis| center[axis] + dir[axis] * steps * grid);
             if engine.legal_edge_on(pad.net, l_idx, center, end)? {
                 directions += 1;
                 if directions == 3 {
                     return Ok(3);
                 }
             }
+        }
+        if directions > 0 {
+            break;
         }
     }
     if directions == 0 {

@@ -6904,3 +6904,35 @@ fn a_via_beside_a_passing_trace_needs_a_junction() {
         Some([44, 58])
     );
 }
+
+#[test]
+fn rotated_surface_land_with_only_diagonal_exits_is_constrained() {
+    let mut input: Input = serde_json::from_value(serde_json::json!({
+        "version": 1, "source_id": "a".repeat(64), "layer": "F.Cu",
+        "layers": ["F.Cu","B.Cu"], "bounds": {"min":[0,0],"max":[4000,4000]},
+        "rules": {"grid_nm":100,"width_nm":40,"clearance_nm":20,"edge_clearance_nm":10},
+        "nets": [{"id":1,"name":"signal"},{"id":2,"name":"guard"}],
+        "rule_areas": [{"id": id(9), "layers":["F.Cu","B.Cu"],
+            "outer":[[1500,1500],[2500,1500],[2500,2500],[1500,2500]],
+            "no_tracks":false,"no_vias":true}],
+        "pads": [], "tracks": [], "max_expansions":1000
+    }))
+    .unwrap();
+    input.pads.push(pad(
+        1,
+        1,
+        [2000, 2000],
+        Shape::ConvexPolygon {
+            vertices: vec![[1650, 1700], [1700, 1650], [2350, 2300], [2300, 2350]],
+            radius_nm: 20,
+        },
+    ));
+    // Two flanking rows leave a 45 degree corridor through the pad.
+    input.tracks = vec![
+        track(2, 2, [1000, 1300], [2700, 3000], 80),
+        track(3, 2, [1300, 1000], [3000, 2700], 80),
+    ];
+    let engine = Engine::new(input).unwrap();
+    let _scope = engine.work.scope();
+    assert_eq!(pad_escape_rank(&engine, &engine.input.pads[0]).unwrap(), 2);
+}

@@ -577,7 +577,8 @@ The original single-layer search used unit step costs, a fixed net-ID order
 and no rip-up. Current multilayer negotiation can change the routing order
 and rip up generated copper. When several single-ended nets still require
 routing, a surface pad with only one or two clear axial departures and no
-legal via at its center gets priority. An existing pad exit can supply another
+legal via at its center gets priority. Where all axial exits are blocked, the
+router checks the four 45-degree departures. An existing pad exit can supply another
 start, as can a same-net zone or graphic on that face. The router retains the
 combined zone and artwork bounds for each net and layer, including refillable
 zone outlines. Pads outside those bounds still compete for their own exits.
