@@ -245,3 +245,27 @@ def test_small_tradeoffs_cannot_compound_across_accepted_changes(lab, monkeypatc
     Path(cfg["cases"][0]["board"]).with_suffix(".kicad_dru").write_text("new test conditions")
     three = rsi.once(*lab, baseline_only=True)
     assert three["anchor"] == three["baseline"] and three["anchor"] != two["anchor"]
+
+
+def test_proposal_preserves_embedded_tests(lab):
+    cfg, _, _ = lab
+    repo = Path(cfg["repo"])
+    code = ("fn value() -> u8 { 1 }\n\n#[cfg(test)]\nmod tests {\n"
+            "    #[test]\n    fn check_value() { assert_eq!(super::value(), 1); }\n}\n"
+            "fn other() -> u8 { 3 }\n")
+    path = repo / SOURCE
+    path.write_text(code)
+    rsi.git(repo, "add", SOURCE)
+    rsi.git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "embedded tests")
+    for edited in (code.replace("(), 1", "(), 2"), code.replace("#[cfg(test)]", "#[cfg(any())]\n#[cfg(test)]")):
+        path.write_text(edited)
+        delta = rsi.git(repo, "diff") + "\n"
+        rsi.git(repo, "restore", SOURCE)
+        with pytest.raises(rsi.Rejected, match="changes embedded Rust tests"):
+            rsi.apply_proposal(repo, delta)
+        rsi.git(repo, "restore", "--staged", "--worktree", SOURCE)
+    path.write_text(code.replace("u8 { 3 }", "u8 { 4 }"))
+    delta = rsi.git(repo, "diff") + "\n"
+    rsi.git(repo, "restore", SOURCE)
+    assert rsi.apply_proposal(repo, delta) == [SOURCE]

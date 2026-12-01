@@ -102,13 +102,35 @@ def test_candidate(tree, config, out):
     with (out / "cargo-test.log").open("w") as log:
         result = subprocess.run(["timeout", "--kill-after=10s", "20m", *command],
                                 cwd=work, stdout=log, stderr=subprocess.STDOUT)
-    if result.returncode in (124, 125, 126, 127, 137):
+    if result.returncode not in (0, 101):
         raise RuntimeError(f"cargo test could not finish (exit {result.returncode}), see cargo-test.log")
     return result.returncode == 0
 
 
 class Rejected(ValueError):
     pass
+
+
+TEST_ATTRIBUTE = re.compile(r"(?m)^([ \t]*)#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|test|bench)\s*\]")
+
+
+def test_items(source):
+    """Keep test-only Rust items byte-identical in the engine's rustfmt layout."""
+    items = []
+    pos = 0
+    while attribute := TEST_ATTRIBUTE.search(source, pos):
+        indent = attribute[1]
+        # An item ends with its own closing brace or a same-indent declaration
+        # such as 'mod tests;'. Unrecognized layout protects the remaining file.
+        end = re.search(r"(?m)^" + indent + r"(?:\}[^\n]*|[^#\s][^\n]*[;}])[ \t]*$",
+                        source[attribute.end():])
+        pos = attribute.end() + end.end() if end else len(source)
+        start = attribute.start()
+        # Adjacent outer attributes can disable an otherwise unchanged test.
+        while start and re.search(r"#\s*\[.*\]$", line := source[:start - 1].rsplit("\n", 1)[-1]):
+            start -= len(line) + 1
+        items.append(source[start:pos])
+    return items
 
 
 def apply_proposal(tree, patch):
@@ -124,10 +146,14 @@ def apply_proposal(tree, patch):
         old_mode, new_mode = header[1:].split()[:2]
         path = Path(filename)
         if (not path.is_relative_to("rust-engine/src") or path.suffix != ".rs"
-                or "tests" in path.parts or path.name in ("test.rs", "tests.rs")
-                or path.stem.startswith("test_") or path.stem.endswith(("_test", "_tests"))
+                or set(path.parts) & {"tests", "benches"} or path.stem in ("test", "tests", "bench", "benches")
+                or path.stem.startswith(("test_", "bench_")) or path.stem.endswith(("_test", "_tests", "_bench", "_benches"))
                 or {old_mode, new_mode} - {"000000", "100644"}):
             raise Rejected(f"proposal changes a file outside Rust production engine sources: {filename}")
+        before = git(tree, "show", "HEAD:" + filename) if old_mode != "000000" else ""
+        after = git(tree, "show", ":" + filename) if new_mode != "000000" else ""
+        if test_items(before) != test_items(after):
+            raise Rejected(f"proposal changes embedded Rust tests in {filename}")
         paths.append(filename)
     return paths
 
@@ -183,7 +209,7 @@ def development_summary(metrics, names):
     # large lists of repeated findings. Supply measured quantities and causes.
     fields = ("status", "complete", "passes", "reason", "opens", "introduced_errors",
               "introduced_by_type", "geometry_ok", "vias", "track_length_mm", "track_segments",
-              "work", "expansions", "elapsed_ms", "wall_s", "phase", "counters")
+              "work", "expansions", "elapsed_ms", "wall_s", "phase", "counters", "performance_cpu_s")
     return {name: {k: metrics[name][k] for k in fields if k in metrics[name]} for name in sorted(names)}
 
 
