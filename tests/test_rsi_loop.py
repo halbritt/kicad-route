@@ -1,0 +1,247 @@
+import fcntl
+import importlib.util
+import json
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+
+spec = importlib.util.spec_from_file_location("rsi", Path(__file__).resolve().parents[1] / "lab/rsi.py")
+rsi = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rsi)
+
+SOURCE = "rust-engine/src/lib.rs"
+
+
+def patch(before=1, after=2, path=SOURCE):
+    return (f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n"
+            f"-fn effort() -> usize {{ {before} }}\n+fn effort() -> usize {{ {after} }}\n")
+
+
+class Evaluator:
+    def __init__(self):
+        self.measurements = []
+        self.compare = Mock(return_value=(True, "dev work fell"))
+
+    def evaluation_inputs(self, config):
+        identities = {}
+        for case in config["cases"]:
+            board = Path(case["board"])
+            identities[case["name"]] = [board.read_text(), board.with_suffix(".kicad_dru").read_text()]
+        return {"cases": config["cases"], "files": identities}
+
+    def evaluate(self, tree, config, out):
+        out.mkdir()
+        self.measurements.append((rsi.git(tree, "rev-parse", "HEAD"), out))
+        return {c["name"]: {"work": (tree / SOURCE).read_text(), "case": c["name"]} for c in config["cases"]}
+
+
+@pytest.fixture
+def lab(tmp_path):
+    repo = tmp_path / "repo"
+    rsi.git(tmp_path, "init", "-q", "-b", "main", repo)
+    (repo / SOURCE).parent.mkdir(parents=True)
+    (repo / SOURCE).write_text("fn effort() -> usize { 1 }\n")
+    (repo / "other.rs").write_bytes((repo / SOURCE).read_bytes())
+    rsi.git(repo, "add", ".")
+    rsi.git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "seed")
+    cases = []
+    for name, role in (("example", "development"), ("private", "holdout")):
+        board = tmp_path / (name + ".kicad_pcb")
+        board.write_text(name)
+        board.with_suffix(".kicad_dru").write_text("original rules")
+        cases.append({"name": name, "role": role, "board": str(board)})
+    config = {"repo": str(repo), "state_dir": str(tmp_path / "campaign"),
+              "build_cache": str(tmp_path / "build"), "bench_dir": str(tmp_path),
+              "cases": cases, "min_free_gib": 0}
+    return config, Evaluator(), Mock()
+
+
+def test_accept_and_iterate_on_incumbent(lab, monkeypatch):
+    cfg, evaluator, proposer = lab
+    tests = Mock(return_value=True)
+    monkeypatch.setattr(rsi, "test_candidate", tests)
+    proposer.propose.side_effect = [patch(), patch(2, 3)]
+    one = rsi.once(*lab)
+    assert one["status"] == "accepted"
+    seed = rsi.git(cfg["repo"], "rev-parse", "HEAD")
+    assert seed == one["base"]
+    # The product can move on independently; the next proposal still sees version 2.
+    rsi.git(cfg["repo"], "-c", "user.name=Test", "-c", "user.email=test@localhost",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "new trunk")
+    product_tip = rsi.git(cfg["repo"], "rev-parse", "HEAD")
+    two = rsi.once(*lab)
+    assert seed != product_tip
+    assert rsi.git(cfg["repo"], "rev-parse", "HEAD") == product_tip
+    assert two["base"] == one["candidate"] and two["status"] == "accepted"
+    root = Path(cfg["state_dir"])
+    assert rsi.git(root / "revisions.git", "rev-parse", "rsi/campaign") == two["candidate"]
+    assert [revision for revision, _ in evaluator.measurements] == [seed, one["candidate"], two["candidate"]]
+    assert tests.call_count == 2 and evaluator.compare.call_count == 5
+    _, config, dev, history, _ = proposer.propose.call_args.args
+    assert set(dev) == {"example"} and dev["example"]["work"].endswith("{ 2 }\n")
+    assert "private" not in json.dumps([config, dev, history])
+    assert config["iteration"] == 2
+    assert history[0]["feedback"] == "dev work fell" and history[0]["paths"] == [SOURCE]
+    assert "Cycle 2 accepted" in rsi.status(cfg)
+    assert list((Path(cfg["build_cache"]) / "rsi-scratch").iterdir()) == []
+
+
+def test_no_proposal_and_rule_change(lab):
+    cfg, evaluator, proposer = lab
+    assert rsi.once(*lab, baseline_only=True)["status"] == "baseline"
+    proposer.propose.assert_not_called()
+    proposer.propose.return_value = None
+    assert rsi.once(*lab)["status"] == "no-change"
+    assert len(evaluator.measurements) == 1
+    Path(cfg["cases"][1]["board"]).with_suffix(".kicad_dru").write_text("new rules")
+    assert rsi.once(*lab)["status"] == "no-change"
+    assert len(evaluator.measurements) == 2
+
+
+def test_comparison_rejection_and_duplicate(lab, monkeypatch):
+    cfg, evaluator, proposer = lab
+    proposer.propose.return_value = patch()
+    monkeypatch.setattr(rsi, "test_candidate", lambda *a: True)
+    evaluator.compare.side_effect = lambda base, candidate, cases: (
+        (False, "private: more vias") if "private" in candidate else (True, "example: fewer vias"))
+    one = rsi.once(*lab)
+    two = rsi.once(*lab)
+    assert one["status"] == "rejected" and two["status"] == "no-change"
+    assert "already measured in cycle 1" in two["reason"]
+    assert len(evaluator.measurements) == 2
+    assert rsi.read(Path(cfg["state_dir"]) / "state.json")["incumbent"] == one["base"]
+    assert "private" not in json.dumps(proposer.propose.call_args.args[1:4])
+
+
+def test_tests_and_patch_scope_gate_evaluation(lab, monkeypatch):
+    _, evaluator, proposer = lab
+    tests = Mock(return_value=False)
+    monkeypatch.setattr(rsi, "test_candidate", tests)
+    proposer.propose.side_effect = [patch(path="other.rs"), patch()]
+    assert "outside Rust production" in rsi.once(*lab)["reason"]
+    assert tests.call_count == 0
+    result = rsi.once(*lab)
+    assert result["status"] == "rejected" and "Rust engine tests failed" in result["reason"]
+    assert len(evaluator.measurements) == 1 and tests.call_count == 1
+    evaluator.compare.assert_not_called()
+
+
+@pytest.mark.parametrize("after_ref", [False, True])
+def test_resume_interrupted_promotion(lab, monkeypatch, after_ref):
+    cfg, evaluator, proposer = lab
+    proposer.propose.return_value = patch()
+    monkeypatch.setattr(rsi, "test_candidate", lambda *a: True)
+    promote = rsi.promote
+
+    def interrupt(root, state, row):
+        if after_ref:
+            rsi.git(root / "revisions.git", "update-ref", state["ref"], row["candidate"], row["base"])
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(rsi, "promote", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        rsi.once(*lab)
+    assert "Active or interrupted cycle 1" in rsi.status(cfg)
+    monkeypatch.setattr(rsi, "promote", promote)
+    result = rsi.once(*lab)
+    assert result["status"] == "accepted" and result["iteration"] == 1
+    assert proposer.propose.call_count == 1 and len(evaluator.measurements) == 2
+    assert rsi.git(Path(cfg["state_dir"]) / "revisions.git", "rev-parse", "rsi/campaign") == result["candidate"]
+    assert rsi.once(*lab, baseline_only=True)["status"] == "baseline"
+    assert len(evaluator.measurements) == 2
+
+
+def test_interrupted_before_decision_retains_evidence(lab, monkeypatch):
+    cfg, evaluator, proposer = lab
+    proposer.propose.return_value = patch()
+    monkeypatch.setattr(rsi, "test_candidate", Mock(side_effect=KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        rsi.once(*lab)
+    result = rsi.once(*lab)
+    assert result["status"] == "errored" and result["iteration"] == 1
+    assert len(evaluator.measurements) == 1 and proposer.propose.call_count == 1
+    assert (Path(cfg["state_dir"]) / "runs/00000001/proposal.patch").read_text() == patch()
+    assert rsi.read(Path(cfg["state_dir"]) / "state.json")["incumbent"] == result["base"]
+
+
+def test_input_change_while_evaluating_is_error(lab):
+    cfg, evaluator, proposer = lab
+    evaluate = evaluator.evaluate
+
+    def change(*args):
+        metrics = evaluate(*args)
+        Path(cfg["cases"][0]["board"]).write_text("edited")
+        return metrics
+
+    evaluator.evaluate = change
+    result = rsi.once(*lab)
+    assert result["status"] == "errored" and "changed during measurement" in result["reason"]
+    assert rsi.read(Path(cfg["state_dir"]) / "state.json")["baseline"] is None
+    proposer.propose.assert_not_called()
+
+
+def test_busy_lock_and_low_disk(lab):
+    cfg, evaluator, proposer = lab
+    root = Path(cfg["state_dir"])
+    root.mkdir()
+    with (root / "controller.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert rsi.once(*lab)["status"] == "busy"
+    cfg["min_free_gib"] = 1_000_000
+    with pytest.raises(RuntimeError, match="below min_free_gib"):
+        rsi.once(*lab)
+    assert not (root / "state.json").exists() and not evaluator.measurements
+
+
+def test_recovery_refuses_promotion_after_rule_change(lab, monkeypatch):
+    cfg, evaluator, proposer = lab
+    proposer.propose.return_value = patch()
+    monkeypatch.setattr(rsi, "test_candidate", lambda *a: True)
+    monkeypatch.setattr(rsi, "promote", Mock(side_effect=KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        rsi.once(*lab)
+    Path(cfg["cases"][0]["board"]).with_suffix(".kicad_dru").write_text("changed rules")
+    result = rsi.once(*lab)
+    assert result["status"] == "errored" and "changed before promotion" in result["reason"]
+    assert rsi.git(Path(cfg["state_dir"]) / "revisions.git", "rev-parse", "rsi/campaign") == result["base"]
+
+
+def test_idle_hypothesis_returned_as_feedback(lab):
+    def abstain(tree, options, dev, history, out):
+        rsi.write(out / "hypothesis.json", {"hypothesis": "The small cases provide no scaling evidence."})
+        return None
+
+    cfg, _, proposer = lab
+    proposer.propose.side_effect = abstain
+    assert rsi.once(*lab)["status"] == "no-change"
+    assert rsi.once(*lab)["status"] == "no-change"
+    _, options, dev, history, _ = proposer.propose.call_args.args
+    assert options["iteration"] == 2 and history[0]["hypothesis"].endswith("scaling evidence.")
+    assert history[0]["feedback"] == "No patch proposed" and "private" not in json.dumps([dev, history])
+
+
+def test_small_tradeoffs_cannot_compound_across_accepted_changes(lab, monkeypatch):
+    cfg, evaluator, proposer = lab
+    # Each revision improves development opens but costs 6% more holdout work.
+    measurements = iter([(3, 100), (2, 106), (1, 112), (2, 106)])
+    evaluator.evaluate = lambda *args: dict(zip(("example", "private"),
+                                                ({"work": n} for n in next(measurements)), strict=True))
+    def compare(base, candidate, cases, *, require_gain=True):
+        if "private" in candidate and candidate["private"]["work"] > 1.10 * base["private"]["work"]:
+            return False, "private work regressed"
+        return candidate["example"]["work"] < base["example"]["work"] or not require_gain, "fewer opens"
+
+    evaluator.compare = compare
+    monkeypatch.setattr(rsi, "test_candidate", lambda *a: True)
+    proposer.propose.side_effect = [patch(), patch(2, 3)]
+    one = rsi.once(*lab)
+    two = rsi.once(*lab)
+    assert one["status"] == "accepted" and two["status"] == "rejected"
+    assert "against initial measurements" in two["reason"] and two["anchor"] == one["baseline"]
+    assert "private" not in two["feedback"]
+    Path(cfg["cases"][0]["board"]).with_suffix(".kicad_dru").write_text("new test conditions")
+    three = rsi.once(*lab, baseline_only=True)
+    assert three["anchor"] == three["baseline"] and three["anchor"] != two["anchor"]

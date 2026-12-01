@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Run one measured router improvement cycle, or show the durable campaign state."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def write(path, data):
+    """Publish a complete file before changing any pointer that refers to it."""
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+        try:
+            json.dump(data, f, indent=2, sort_keys=True, allow_nan=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def git(tree, *args, stdin=None):
+    result = subprocess.run(["git", "-C", str(tree), *map(str, args)], input=stdin,
+                            capture_output=True, text=True, timeout=180)
+    if result.returncode:
+        raise RuntimeError(f"git {args[0]}: {result.stderr.strip()}")
+    return result.stdout.rstrip("\n")
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def campaign(config):
+    for key in ("repo", "state_dir", "build_cache", "bench_dir"):
+        if not Path(config[key]).is_absolute():
+            raise ValueError(f"{key} requires an absolute path")
+    cases = config["cases"]
+    if {c["role"] for c in cases} != {"development", "holdout"}:
+        raise ValueError("cases require both development and holdout roles")
+    if len({c["name"] for c in cases}) != len(cases):
+        raise ValueError("case names must be unique")
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", c["name"]) for c in cases):
+        raise ValueError("case names must be simple file names")
+    state = Path(config["state_dir"]).resolve()
+    name = config.get("campaign", state.name)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+        raise ValueError("campaign requires a simple Git branch name")
+    return state, "refs/heads/rsi/" + name
+
+
+def initialize(root, repo, ref):
+    path = root / "state.json"
+    if not path.exists():
+        write(path, {"repo": str(repo), "ref": ref, "seed": git(repo, "rev-parse", "--verify",
+                                                                "refs/heads/main^{commit}"),
+                     "incumbent": None, "baseline": None, "anchor": None, "active": None, "last": 0})
+    state = read(path)
+    if (state["repo"], state["ref"]) != (str(repo), ref):
+        raise ValueError("this state directory belongs to another repository or campaign")
+    if state["incumbent"] is None:
+        store = root / "revisions.git"
+        git(root, "init", "--bare", store)
+        git(store, "config", "core.fsync", "committed")
+        git(store, "fetch", "--no-tags", repo, state["seed"])
+        if not git(store, "for-each-ref", "--format=%(objectname)", ref):
+            git(store, "update-ref", ref, state["seed"], "0" * len(state["seed"]))
+        if git(store, "rev-parse", ref) != state["seed"]:
+            raise RuntimeError("campaign branch changed during initialization")
+        state["incumbent"] = state["seed"]
+        write(path, state)
+    return state
+
+
+def test_candidate(tree, config, out):
+    from rsi_isolate import candidate_env
+
+    target = Path(config["build_cache"]) / "rsi-cargo-test"
+    target.mkdir(parents=True, exist_ok=True)
+    work = out / "test-work"
+    work.mkdir()
+    command = candidate_env(["cargo", "test", "--locked", "--offline", "--target-dir", str(target),
+                             "--manifest-path", str(tree / "rust-engine/Cargo.toml")],
+                            tree=tree, workdir=work, cache=target)
+    with (out / "cargo-test.log").open("w") as log:
+        result = subprocess.run(["timeout", "--kill-after=10s", "20m", *command],
+                                cwd=work, stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode in (124, 125, 126, 127, 137):
+        raise RuntimeError(f"cargo test could not finish (exit {result.returncode}), see cargo-test.log")
+    return result.returncode == 0
+
+
+class Rejected(ValueError):
+    pass
+
+
+def apply_proposal(tree, patch):
+    try:
+        git(tree, "apply", "--index", "--whitespace=nowarn", "-", stdin=patch)
+    except RuntimeError as error:
+        raise Rejected(str(error)) from error
+    # Check both sides of a rename, object type, and mode from the actual Git index.
+    raw = git(tree, "diff", "--cached", "--raw", "--no-renames", "-z")
+    entries = raw.rstrip("\0").split("\0") if raw else []
+    paths = []
+    for header, filename in zip(entries[::2], entries[1::2]):
+        old_mode, new_mode = header[1:].split()[:2]
+        path = Path(filename)
+        if (not path.is_relative_to("rust-engine/src") or path.suffix != ".rs"
+                or "tests" in path.parts or path.name in ("test.rs", "tests.rs")
+                or path.stem.startswith("test_") or path.stem.endswith(("_test", "_tests"))
+                or {old_mode, new_mode} - {"000000", "100644"}):
+            raise Rejected(f"proposal changes a file outside Rust production engine sources: {filename}")
+        paths.append(filename)
+    return paths
+
+
+def finish(root, state, row, status, reason):
+    row.update(status=status, reason=reason, finished=datetime.now(timezone.utc).isoformat())
+    write(run_dir(root, row["iteration"]) / "result.json", row)
+    state.update(active=None, last=row["iteration"])
+    write(root / "state.json", state)
+    return row
+
+
+def run_dir(root, iteration):
+    return root / "runs" / f"{iteration:08d}"
+
+
+def promote(root, state, row):
+    """Replayable commit crossing the boundary between the Git ref and JSON state."""
+    store = root / "revisions.git"
+    current = git(store, "rev-parse", state["ref"])
+    if current == row["base"]:
+        git(store, "update-ref", state["ref"], row["candidate"], row["base"])
+    elif current != row["candidate"]:
+        raise RuntimeError("campaign ref diverged during promotion; inspect state and revisions.git")
+    state.update(incumbent=row["candidate"], baseline=row["candidate_baseline"])
+    return finish(root, state, row, "accepted", row["reason"])
+
+
+def recover(root, state, config, evaluator):
+    out = run_dir(root, state["active"])
+    out.mkdir(parents=True, exist_ok=True)
+    result = out / "result.json"
+    row = read(result) if result.exists() else {"iteration": state["active"]}
+    if row.get("status") in ("promoting", "accepted"):
+        current = git(root / "revisions.git", "rev-parse", state["ref"])
+        if current == row["base"] and digest(evaluator.evaluation_inputs(config)) != row["inputs"]:
+            return finish(root, state, row, "errored", "evaluation inputs changed before promotion recovery")
+        return promote(root, state, row)
+    if row.get("finished"):
+        state.update(active=None, last=row["iteration"])
+        write(root / "state.json", state)
+        return row
+    return finish(root, state, row, "errored", "previous invocation stopped before completing this cycle")
+
+
+def past(root, iteration):
+    for i in range(iteration - 1, 0, -1):
+        yield read(run_dir(root, i) / "result.json")
+
+
+def development_summary(metrics, names):
+    # Reports may contain absolute local paths, individual board item IDs, and
+    # large lists of repeated findings. Supply measured quantities and causes.
+    fields = ("status", "complete", "passes", "reason", "opens", "introduced_errors",
+              "introduced_by_type", "geometry_ok", "vias", "track_length_mm", "track_segments",
+              "work", "expansions", "elapsed_ms", "wall_s", "phase", "counters")
+    return {name: {k: metrics[name][k] for k in fields if k in metrics[name]} for name in sorted(names)}
+
+
+def for_proposer(root, iteration, names):
+    history = []
+    for row in past(root, iteration):
+        if not set(row.get("development", [])).issubset(names):
+            continue
+        if "feedback" not in row:
+            continue
+        item = {k: row[k] for k in ("iteration", "patch_sha256", "paths", "hypothesis") if k in row}
+        item["feedback"] = row["feedback"]
+        measured = run_dir(root, row["iteration"]) / "candidate.json"
+        if measured.exists():
+            item["development"] = development_summary(read(measured)["metrics"], row["development"])
+        history.append(item)
+        if len(history) == 12:
+            break
+    return list(reversed(history))
+
+
+def measured(evaluator, tree, config, out, label, revision, inputs):
+    destination = out / label
+    metrics = evaluator.evaluate(tree, config, destination)
+    if set(metrics) != {c["name"] for c in config["cases"]}:
+        raise RuntimeError("evaluation did not return every configured case exactly once")
+    if digest(evaluator.evaluation_inputs(config)) != inputs:
+        raise RuntimeError("evaluation inputs changed during measurement")
+    if git(tree, "rev-parse", "HEAD") != revision or git(tree, "diff", "--name-only", "HEAD"):
+        raise RuntimeError("measurement changed the router revision or source")
+    result = {"revision": revision, "inputs": inputs, "metrics": metrics}
+    write(out / (label + ".json"), result)
+    return metrics
+
+
+def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
+    number = state["last"] + 1
+    state["active"] = number
+    write(root / "state.json", state)
+    out = run_dir(root, number)
+    out.mkdir(parents=True)
+    base = state["incumbent"]
+    row = {"iteration": number, "status": "running", "base": base,
+           "started": datetime.now(timezone.utc).isoformat()}
+    write(out / "result.json", row)
+    store = root / "revisions.git"
+    try:
+        identities = evaluator.evaluation_inputs(config)
+        inputs = digest(identities)
+        write(out / "inputs.json", identities)
+        row.update(inputs=inputs, development=[c["name"] for c in config["cases"]
+                                               if c["role"] == "development"])
+        git(root, "clone", "--quiet", "--no-checkout", "--local", store, tree)
+        git(tree, "checkout", "--quiet", "--detach", base)
+        cached = read(root / state["baseline"]) if state["baseline"] else {}
+        if (cached.get("revision"), cached.get("inputs")) != (base, inputs):
+            baseline = measured(evaluator, tree, config, out, "baseline", base, inputs)
+            state["baseline"] = str((out / "baseline.json").relative_to(root))
+            state["anchor"] = state["baseline"]
+            write(root / "state.json", state)
+        else:
+            baseline = cached["metrics"]
+        row["baseline"] = state["baseline"]
+        row["anchor"] = state["anchor"]
+        if baseline_only:
+            return finish(root, state, row, "baseline", "incumbent measured")
+        development = development_summary(baseline, row["development"])
+        options = {k: config[k] for k in ("codex_profile", "proposal_timeout_seconds") if k in config}
+        options["iteration"] = number
+        proposal_dir = out / "proposal"
+        proposal_dir.mkdir()
+        patch = proposer.propose(tree, options, development,
+                                 for_proposer(root, number, set(development)), proposal_dir)
+        hypothesis = proposal_dir / "hypothesis.json"
+        if hypothesis.is_file():
+            row["hypothesis"] = read(hypothesis)["hypothesis"]
+        if git(tree, "status", "--porcelain") or git(tree, "rev-parse", "HEAD") != base:
+            raise RuntimeError("proposal generator changed the incumbent checkout")
+        if patch is None or not patch.strip():
+            row["feedback"] = "No patch proposed"
+            return finish(root, state, row, "no-change", "proposer supplied no patch")
+        (out / "proposal.patch").write_text(patch)
+        row["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()
+        row["feedback"] = "Patch did not apply within the Rust engine implementation"
+        row["paths"] = apply_proposal(tree, patch)
+        if not row["paths"]:
+            row["feedback"] = "Patch left the source unchanged"
+            return finish(root, state, row, "no-change", "proposal leaves the source unchanged")
+        row["tree"] = git(tree, "write-tree")
+        for previous in past(root, number):
+            if (previous.get("tree") == row["tree"] and previous.get("base") == base
+                    and previous.get("inputs") == inputs and previous["status"] in ("accepted", "rejected")):
+                row["feedback"] = f'already measured in cycle {previous["iteration"]}'
+                return finish(root, state, row, "no-change", row["feedback"])
+        git(tree, "-c", "user.name=Router lab", "-c", "user.email=router-lab@localhost",
+            "-c", "commit.gpgsign=false", "commit", "-q", "-m", f"Router improvement cycle {number}")
+        del row["feedback"]
+        row["candidate"] = git(tree, "rev-parse", "HEAD")
+        write(out / "result.json", row)
+        if not test_candidate(tree, config, out):
+            row["feedback"] = "Rust engine tests failed"
+            raise Rejected("Rust engine tests failed; see cargo-test.log")
+        candidate = measured(evaluator, tree, config, out, "candidate", row["candidate"], inputs)
+        development_cases = [c for c in config["cases"] if c["role"] == "development"]
+        _, row["feedback"] = evaluator.compare(
+            {k: baseline[k] for k in development}, {k: candidate[k] for k in development}, development_cases)
+        better, reason = evaluator.compare(baseline, candidate, config["cases"])
+        if not better:
+            raise Rejected(reason)
+        if state["baseline"] != state["anchor"]:
+            anchor = read(root / state["anchor"])
+            if anchor["inputs"] != inputs:
+                raise RuntimeError("anchor and incumbent used different evaluation inputs")
+            protected, anchor_reason = evaluator.compare(anchor["metrics"], candidate, config["cases"],
+                                                         require_gain=False)
+            if not protected:
+                raise Rejected(f"against initial measurements: {anchor_reason}")
+        git(store, "fetch", "--no-tags", tree, f'+{row["candidate"]}:refs/rsi/last-measured-gain')
+        row.update(status="promoting", reason=reason,
+                   candidate_baseline=str((out / "candidate.json").relative_to(root)))
+        write(out / "result.json", row)
+    except Rejected as error:
+        return finish(root, state, row, "rejected", str(error))
+    except Exception as error:
+        return finish(root, state, row, "errored", f"{type(error).__name__}: {error}")
+    # Once the intent is durable, an interrupted ref update must go through recovery.
+    return promote(root, state, row)
+
+
+def once(config, evaluator, proposer, baseline_only=False):
+    root, ref = campaign(config)
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "controller.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"status": "busy", "reason": "another cycle is running"}
+        # Private ordinary clone, no registrations in 'git worktree list'. A killed
+        # process leaves at most one clone which its own next invocation reclaims.
+        cache = Path(config["build_cache"]) / "rsi-scratch"
+        cache.mkdir(parents=True, exist_ok=True)
+        tree = cache / digest(str(root))
+        if tree.exists():
+            shutil.rmtree(tree)
+        if (root / "state.json").exists():
+            state = initialize(root, Path(config["repo"]).resolve(), ref)
+            if state["active"] is not None:
+                return recover(root, state, config, evaluator)
+        reserve = config.get("min_free_gib", 10)
+        if type(reserve) not in (int, float) or not 0 <= reserve <= 1_000_000:
+            raise ValueError("min_free_gib must be a finite nonnegative number")
+        for location in (root, cache):
+            free = shutil.disk_usage(location).free / 2**30
+            if free < reserve:
+                raise RuntimeError(f"{location} has {free:.2f} GiB free, below min_free_gib {reserve}")
+        state = initialize(root, Path(config["repo"]).resolve(), ref)
+        if git(root / "revisions.git", "rev-parse", ref) != state["incumbent"]:
+            raise RuntimeError("campaign ref differs from its recorded incumbent; inspect revisions.git")
+        try:
+            return cycle(root, state, config, evaluator, proposer, tree, baseline_only)
+        finally:
+            if tree.exists():
+                shutil.rmtree(tree)
+
+
+def status(config):
+    root, ref = campaign(config)
+    if not (root / "state.json").is_file():
+        return f"Campaign {ref} has not started."
+    state = read(root / "state.json")
+    lines = [f'Campaign {state["ref"]} in {root / "revisions.git"}',
+             f'Incumbent {state["incumbent"]} (seed {state["seed"]})']
+    if state["active"]:
+        lines.append(f'Active or interrupted cycle {state["active"]}')
+    elif state["incumbent"] and git(root / "revisions.git", "rev-parse", state["ref"]) != state["incumbent"]:
+        lines.append("Campaign ref has changed outside the controller")
+    if state["baseline"]:
+        lines.append(f'Baseline {root / state["baseline"]}')
+        lines.append(f'Initial measurements for these inputs {root / state["anchor"]}')
+    if state["last"]:
+        out = run_dir(root, state["last"])
+        last = read(out / "result.json")
+        lines.extend([f'Cycle {last["iteration"]} {last["status"]}: {last["reason"]}', f'Evidence {out}'])
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("once").add_argument("--baseline-only", action="store_true")
+    commands.add_parser("status")
+    args = parser.parse_args()
+    try:
+        config = read(args.config)
+        if args.command == "status":
+            print(status(config))
+            return 0
+        import rsi_eval
+        import rsi_propose
+        result = once(config, rsi_eval, rsi_propose, args.baseline_only)
+        print(f'{result.get("iteration", "-")} {result["status"]}: {result["reason"]}')
+        return 1 if result["status"] == "errored" else 0
+    except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        print(f"rsi: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
