@@ -8,7 +8,6 @@ import json
 import math
 import os
 import re
-import resource
 import shutil
 import statistics
 import subprocess
@@ -42,6 +41,21 @@ CONTROLLED_FLAGS = {
 FILE_FLAGS = {"--rules", "--limits"}
 SIDECARS = (".kicad_pro", ".kicad_dru")
 DRC_CONSOLE_ERROR = re.compile(r"(?im)^(?:\d{2}:\d{2}:\d{2}:\s*)?(?:fatal\s+)?error\b")
+# Measure from a parent inside the PID namespace because the outer Bubblewrap
+# supervisor's child usage does not include its namespaced descendants.
+CHILD_CPU_TIMER = """
+import resource
+import subprocess
+import sys
+
+with open(sys.argv[1], 'xb') as log:
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    child = subprocess.run(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+cpu_s = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+print(f'{cpu_s:.9f}', flush=True)
+raise SystemExit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+"""
 
 
 def _sha(path):
@@ -346,9 +360,11 @@ def _native_result(operation, record, board, request_path, routed, engine_sha, o
     }
 
 
-def _child_cpu_s():
-    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return usage.ru_utime + usage.ru_stime
+def _read_cpu_s(log):
+    elapsed = float(log.read_text().strip())
+    if not math.isfinite(elapsed) or elapsed <= 0:
+        raise ValueError(f"invalid native child CPU measurement: {log}")
+    return elapsed
 
 
 def _repeated_grade(primary, repeated):
@@ -413,23 +429,24 @@ def evaluate(tree: Path, config: dict, out: Path) -> dict:
         routed = routed_dir / source.name
         operation, request_path = (native / "operation.json", native / "request.json")
         route_timeout = identity["route_timeout_ms"]
-        argv = candidate_env(
-            [engine, "route-native", source, routed, "--operation-result", operation,
-             "--save-request", request_path, "--native-bridge", bridge, "--python", "/usr/bin/python3",
-             "--timeout-ms", str(route_timeout), *args],
-            tree=tree, workdir=native,
-        )
-        # The evaluator runs serially. Account only for the route child and
-        # its descendants, before launching independent grading processes.
-        cpu_start = _child_cpu_s() if measure_cpu else None
-        route = bench.run(argv, case_out / "route.log", cwd=native, timeout=route_timeout / 1000 + 30)
+        command = [engine, "route-native", source, routed, "--operation-result", operation,
+                   "--save-request", request_path, "--native-bridge", bridge, "--python", "/usr/bin/python3",
+                   "--timeout-ms", str(route_timeout), *args]
+        log = case_out / "route.log"
         if measure_cpu:
-            route["cpu_s"] = _child_cpu_s() - cpu_start
-        _write(case_out / "process.json", route)
-        for path, sha in frozen.items():
-            if path.parent.is_symlink() or not _regular(path) or _sha(path) != sha:
-                raise RuntimeError(f"{case['name']}: staged input changed during evaluation: {path.name}")
-        metrics = _native_result(operation, route, source, request_path, routed, engine_sha, options)
+            command = ["/usr/bin/python3", "-I", "-c", CHILD_CPU_TIMER, native / "engine.log", *command]
+            log = case_out / "cpu.log"
+        argv = candidate_env(command, tree=tree, workdir=native, executable=engine)
+        route = bench.run(argv, log, cwd=native, timeout=route_timeout / 1000 + 30)
+        try:
+            for path, sha in frozen.items():
+                if path.parent.is_symlink() or not _regular(path) or _sha(path) != sha:
+                    raise RuntimeError(f"{case['name']}: staged input changed during evaluation: {path.name}")
+            metrics = _native_result(operation, route, source, request_path, routed, engine_sha, options)
+            if measure_cpu:
+                route["cpu_s"] = _read_cpu_s(log)
+        finally:
+            _write(case_out / "process.json", route)
         if metrics["complete"]:
             metrics.update(_grade_output(routed, source, bench, case_out / "output-grade",
                                          timeout_s, before_report, before_geometry))
