@@ -17,6 +17,7 @@ def test_candidate_writes_only_scratch_and_target(tmp_path, monkeypatch):
     monkeypatch.setenv("RSI_TEST_PRIVATE", "outside")
     script = """
 import os, sys
+from pathlib import Path
 src, hidden = map(Path, sys.argv[1:])
 assert not hidden.exists() and 'RSI_TEST_PRIVATE' not in os.environ
 assert src.read_text() == 'kept'
