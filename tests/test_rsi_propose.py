@@ -197,3 +197,13 @@ def test_source_context_rotates_complete_modules_by_iteration_even_with_same_his
     second = worker._prompt(source, {}, [], iteration=16)
     assert search in first and orchestration not in first
     assert orchestration in second and search not in second
+
+
+def test_prompt_matches_enabled_promotion_objectives():
+    source = {_PATH: "fn sample() {}"}
+    default = worker._prompt(source, {}, [], 1)
+    assert "physical board result" in default
+    assert "CPU improvement also qualifies" not in default
+    enabled = worker._prompt(source, {}, [], 1, ["timed_case"])
+    assert "CPU improvement also qualifies" in enabled
+    assert "timed_case" in enabled

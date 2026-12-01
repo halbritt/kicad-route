@@ -279,6 +279,8 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         development = development_summary(baseline, row["development"])
         options = {k: config[k] for k in ("codex_profile", "proposal_timeout_seconds") if k in config}
         options["iteration"] = number
+        options["timed_development"] = [name for name in sorted(development)
+                                        if baseline[name].get("performance_cpu_s")]
         proposal_dir = out / "proposal"
         proposal_dir.mkdir()
         patch = proposer.propose(tree, options, development,
