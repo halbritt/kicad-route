@@ -61,6 +61,19 @@ def test_promotion_requires_measurement_on_development_board():
     assert "track_length_mm increased from 10.0 to 10.2" in why
 
 
+def test_anchor_check_protects_against_cumulative_regression():
+    anchor = scores()
+    incumbent = deepcopy(anchor)
+    incumbent["development"].update(work=90, track_length_mm=10.2)
+    candidate = deepcopy(incumbent)
+    candidate["development"].update(work=80, track_length_mm=10.4)
+    assert evaluator.compare(incumbent, candidate, CASES)[0]
+    accepted, why = evaluator.compare(anchor, candidate, CASES, require_gain=False)
+    assert not accepted
+    assert "track_length_mm increased materially" in why
+    assert evaluator.compare(anchor, anchor, CASES, require_gain=False) == (True, "protected measurements hold")
+
+
 def test_failed_cases_cannot_earn_efficiency_gains_but_clean_completion_counts():
     candidate = scores()
     base = deepcopy(candidate)

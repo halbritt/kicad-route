@@ -128,6 +128,7 @@ def evaluation_inputs(config: dict) -> dict:
     return {
         "cases": [_case_inputs(case, timeout_ms)[1] for case in cases],
         "evaluator_sha256": _sha(Path(__file__)),
+        "isolate_sha256": _sha(Path(__file__).with_name("rsi_isolate.py")),
         "bench_sha256": _sha(_absolute(config["bench_dir"]) / "bench.py"),
         "tool_versions": {
             "cargo": _command(["cargo", "--version"]),
@@ -269,9 +270,13 @@ def _revision(tree):
     return _command(["git", "rev-parse", "--verify", "HEAD"], cwd=tree)
 
 
+def _regular(path):
+    return not path.is_symlink() and path.is_file()
+
+
 def _native_result(operation, record, board, request_path, routed, engine_sha, options):
     label = str(operation.parent)
-    if record["timed_out"] or not operation.is_file():
+    if record["timed_out"] or not _regular(operation):
         raise RuntimeError(f"{label}: no structured native result (see {record['log']})")
     op = _json(operation)
     status = op.get("status")
@@ -288,7 +293,8 @@ def _native_result(operation, record, board, request_path, routed, engine_sha, o
     summary = op.get("routing")
     complete = status == "complete"
     published = op["publication"]["published"]
-    if published is not complete or routed.is_file() != complete:
+    if (published is not complete or routed.parent.is_symlink() or routed.is_symlink()
+            or routed.exists() != complete or (complete and not routed.is_file())):
         raise RuntimeError(f"{label}: inconsistent native board publication")
     if complete and op["publication"]["output_sha256"] != _sha(routed):
         raise RuntimeError(f"{label}: native output board differs from its operation result")
@@ -303,8 +309,9 @@ def _native_result(operation, record, board, request_path, routed, engine_sha, o
             request_bytes = embedded.encode()
             if hashlib.sha256(request_bytes).hexdigest() != request_sha:
                 raise RuntimeError(f"{label}: embedded request differs from its operation result")
-            request_path.write_bytes(request_bytes)
-        if request_sha != _sha(request_path):
+            with request_path.open("xb") as retained:
+                retained.write(request_bytes)
+        if not _regular(request_path) or request_sha != _sha(request_path):
             raise RuntimeError(f"{label}: native request differs from its operation result")
         expected = {
             "project": board.with_suffix(".kicad_pro"), "dru": board.with_suffix(".kicad_dru"),
@@ -328,6 +335,11 @@ def _native_result(operation, record, board, request_path, routed, engine_sha, o
 
 def evaluate(tree: Path, config: dict, out: Path) -> dict:
     """Build a clean candidate and return independent metrics keyed by case name."""
+    if __package__:
+        from .rsi_isolate import candidate_env
+    else:
+        from rsi_isolate import candidate_env
+
     tree, out = Path(tree).resolve(), Path(out).resolve()
     revision = _revision(tree)
     build_cache = _absolute(config["build_cache"])
@@ -335,17 +347,26 @@ def evaluate(tree: Path, config: dict, out: Path) -> dict:
     inputs = evaluation_inputs(config)
     out.mkdir(parents=True)
     _write(out / "inputs.json", inputs)
-    target = build_cache / hashlib.sha256(os.fsencode(tree)).hexdigest()[:20]
+    target = (build_cache / hashlib.sha256(os.fsencode(tree)).hexdigest()[:20]).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    build_work = out / "build-work"
+    build_work.mkdir()
     build = bench.run(
-        ["cargo", "build", "--release", "--locked", "--offline",
-         "--manifest-path", tree / "rust-engine/Cargo.toml", "--target-dir", target],
-        out / "cargo.log", cwd=tree, timeout=config.get("build_timeout_s", 600),
+        candidate_env(
+            ["cargo", "build", "--release", "--locked", "--offline",
+             "--manifest-path", tree / "rust-engine/Cargo.toml", "--target-dir", target],
+            tree=tree, workdir=build_work, cache=target,
+        ),
+        out / "cargo.log", cwd=build_work, timeout=config.get("build_timeout_s", 600),
     )
     _checked(build, "offline Cargo build")
     if _revision(tree) != revision:
         raise RuntimeError(f"candidate revision changed during build: {tree}")
     engine = out / "kicad-route-engine"
-    shutil.copy2(target / "release/kicad-route-engine", engine)
+    built_engine = target / "release/kicad-route-engine"
+    if built_engine.parent.is_symlink() or not _regular(built_engine):
+        raise RuntimeError(f"Cargo build did not produce a regular executable: {built_engine}")
+    shutil.copy2(built_engine, engine)
     engine_sha = _sha(engine)
     bridge = tree / "tools/rust_engine_kicad.py"
     _write(out / "build.json", {"revision": revision, "engine_sha256": engine_sha,
@@ -355,24 +376,29 @@ def evaluate(tree: Path, config: dict, out: Path) -> dict:
     for case, identity in zip(config["cases"], inputs["cases"], strict=True):
         case_out = out / case["name"]
         case_out.mkdir()
-        source, args, options, frozen = _stage_case(case, identity, case_out)
+        native = case_out / "native"
+        native.mkdir()
+        source, args, options, frozen = _stage_case(case, identity, native)
         _, before_report, _ = _drc(source, source, bench, case_out / "input-grade", timeout_s)
         before_geometry = _geometry(source)
         _write(before_report.parent / "geometry.json", before_geometry)
-        routed_dir = case_out / "routed"
+        routed_dir = native / "routed"
         routed_dir.mkdir()
         routed = routed_dir / source.name
-        operation, request_path = (case_out / "operation.json", case_out / "request.json")
+        operation, request_path = (native / "operation.json", native / "request.json")
         route_timeout = identity["route_timeout_ms"]
         route = bench.run(
-            [engine, "route-native", source, routed, "--operation-result", operation,
-             "--save-request", request_path, "--native-bridge", bridge, "--python", "/usr/bin/python3",
-             "--timeout-ms", str(route_timeout), *args],
-            case_out / "route.log", cwd=tree, timeout=route_timeout / 1000 + 30,
+            candidate_env(
+                [engine, "route-native", source, routed, "--operation-result", operation,
+                 "--save-request", request_path, "--native-bridge", bridge, "--python", "/usr/bin/python3",
+                 "--timeout-ms", str(route_timeout), *args],
+                tree=tree, workdir=native,
+            ),
+            case_out / "route.log", cwd=native, timeout=route_timeout / 1000 + 30,
         )
         _write(case_out / "process.json", route)
         for path, sha in frozen.items():
-            if not path.is_file() or _sha(path) != sha:
+            if path.parent.is_symlink() or not _regular(path) or _sha(path) != sha:
                 raise RuntimeError(f"{case['name']}: staged input changed during evaluation: {path.name}")
         metrics = _native_result(operation, route, source, request_path, routed, engine_sha, options)
         if metrics["complete"]:
@@ -412,8 +438,8 @@ def _valid_score(score):
     )
 
 
-def compare(base: dict, candidate: dict, cases: list[dict]) -> tuple[bool, str]:
-    """Require a development gain with no protected regression on any case."""
+def compare(base: dict, candidate: dict, cases: list[dict], *, require_gain: bool = True) -> tuple[bool, str]:
+    """Protect every case and, by default, require a measured development gain."""
     names = {case["name"] for case in cases}
     if len(names) != len(cases) or names != base.keys() or names != candidate.keys():
         return False, "evaluations must cover exactly the same cases"
@@ -465,6 +491,6 @@ def compare(base: dict, candidate: dict, cases: list[dict]) -> tuple[bool, str]:
             )
         if improvement and case["role"] == "development":
             gains.append(f"{name}: {improvement}")
-    if not gains:
+    if require_gain and not gains:
         return False, "no measured development gain"
-    return True, ". ".join([*gains, *costs])
+    return True, ". ".join([*gains, *costs]) or "protected measurements hold"
