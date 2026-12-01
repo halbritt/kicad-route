@@ -5,7 +5,7 @@ import shutil
 import subprocess
 
 
-def candidate_env(argv, *, tree, workdir, cache=None):
+def candidate_env(argv, *, tree, workdir, cache=None, executable=None):
     """Mount only the toolchain, committed source, scratch, and optional Cargo target."""
     tree = Path(tree).resolve(strict=True)
     workdir = Path(workdir).resolve(strict=True)
@@ -25,7 +25,7 @@ def candidate_env(argv, *, tree, workdir, cache=None):
             cmd.extend(["--symlink", os.readlink(path), name])
         elif path.exists():
             cmd.extend(["--ro-bind", name, name])
-    exe = str(argv[0])
+    exe = str(executable or argv[0])
     path = "/usr/bin:/bin"
     if cache is not None:
         cache.mkdir(parents=True, exist_ok=True)

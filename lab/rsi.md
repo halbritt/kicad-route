@@ -92,8 +92,13 @@ This prevents repeated small regressions from accumulating across cycles. Each e
 remain connected, retain its geometry and avoid new native DRC findings.
 Extra vias are a regression. The default material cost bounds are the greater
 of 0.10 mm or 3% for track length, and the greater of one unit or 10% for work
-and expansions. A faster failure and differences in shared-host wall time do
-not earn promotion. Inspect inherited DRC errors before using any benchmark
+and expansions. By default a promotion requires a physical improvement.
+For CPU-only gains, set `performance_repeats` to at least 3 and
+`performance_cases` to the development boards to repeat. Each paired sample
+must save at least 5% and 0.05 CPU seconds on a passing board with a
+reproducible physical grade. The stored incumbent samples and candidate
+samples come from separate measurement batches. Internal work counters or
+shared-host wall time alone cannot earn promotion. Inspect inherited DRC errors before using any benchmark
 board for hardware work.
 
 ## Compare with stock KRT
