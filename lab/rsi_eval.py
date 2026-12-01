@@ -8,7 +8,9 @@ import json
 import math
 import os
 import re
+import resource
 import shutil
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -78,7 +80,7 @@ def _bench(path):
     return bench
 
 
-def _case_inputs(case, timeout_ms):
+def _case_inputs(case, timeout_ms, performance_repeats=0):
     name, role = case["name"], case["role"]
     if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) is None:
         raise ValueError(f"invalid case name: {name!r}")
@@ -108,6 +110,7 @@ def _case_inputs(case, timeout_ms):
             fields[flag] = _absolute(args[position + 1])
     identity = {
         "name": name, "role": role, "args": args, "route_timeout_ms": timeout_ms,
+        "performance_repeats": performance_repeats,
         "files": {key: {"name": path.name, "sha256": _sha(path)} for key, path in fields.items()},
         "default_limits": DEFAULT_LIMITS,
         "default_max_expansions": 100_000,
@@ -125,8 +128,17 @@ def evaluation_inputs(config: dict) -> dict:
     timeout_ms = config.get("route_timeout_ms", 120_000)
     if type(timeout_ms) is not int or timeout_ms <= 0:
         raise ValueError("route_timeout_ms must be a positive integer")
+    repeats = config.get("performance_repeats", 0)
+    if type(repeats) is not int or (repeats != 0 and repeats < 3):
+        raise ValueError("performance_repeats must be 0 or an integer of at least 3")
+    development = {case["name"] for case in cases if case["role"] == "development"}
+    selected = config.get("performance_cases", sorted(development))
+    if (not isinstance(selected, list) or any(not isinstance(name, str) for name in selected)
+            or not set(selected) <= development or len(set(selected)) != len(selected)):
+        raise ValueError("performance_cases must name distinct development cases")
     return {
-        "cases": [_case_inputs(case, timeout_ms)[1] for case in cases],
+        "cases": [_case_inputs(case, timeout_ms, repeats if case["name"] in selected else 0)[1]
+                  for case in cases],
         "evaluator_sha256": _sha(Path(__file__)),
         "isolate_sha256": _sha(Path(__file__).with_name("rsi_isolate.py")),
         "bench_sha256": _sha(_absolute(config["bench_dir"]) / "bench.py"),
@@ -142,7 +154,7 @@ def evaluation_inputs(config: dict) -> dict:
 
 
 def _stage_case(case, expected, out):
-    fields, identity = _case_inputs(case, expected["route_timeout_ms"])
+    fields, identity = _case_inputs(case, expected["route_timeout_ms"], expected["performance_repeats"])
     if identity != expected:
         raise ValueError(f"{case['name']}: input changed before staging")
     directory = out / "input"
@@ -330,7 +342,19 @@ def _native_result(operation, record, board, request_path, routed, engine_sha, o
         "elapsed_ms": op["budgets"]["wall_elapsed_ms"],
         "wall_s": record["wall_s"],
         "request_sha256": request_sha,
+        "routed_sha256": op["publication"]["output_sha256"] if complete else None,
     }
+
+
+def _child_cpu_s():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def _repeated_grade(primary, repeated):
+    fields = ("request_sha256", "geometry_ok", "opens", "introduced_errors",
+              "introduced_findings", "vias", "track_length_mm", "track_segments")
+    return repeated["passes"] and all(primary[key] == repeated[key] for key in fields)
 
 
 def evaluate(tree: Path, config: dict, out: Path) -> dict:
@@ -371,31 +395,36 @@ def evaluate(tree: Path, config: dict, out: Path) -> dict:
     bridge = tree / "tools/rust_engine_kicad.py"
     _write(out / "build.json", {"revision": revision, "engine_sha256": engine_sha,
                                "bridge_sha256": _sha(bridge), **build})
-    result = {}
     timeout_s = config.get("grade_timeout_s", 120)
-    for case, identity in zip(config["cases"], inputs["cases"], strict=True):
-        case_out = out / case["name"]
+
+    def run_case(case, identity, case_out, *, input_grade=None, measure_cpu=False):
         case_out.mkdir()
         native = case_out / "native"
         native.mkdir()
         source, args, options, frozen = _stage_case(case, identity, native)
-        _, before_report, _ = _drc(source, source, bench, case_out / "input-grade", timeout_s)
-        before_geometry = _geometry(source)
-        _write(before_report.parent / "geometry.json", before_geometry)
+        if input_grade is None:
+            _, report, _ = _drc(source, source, bench, case_out / "input-grade", timeout_s)
+            geometry = _geometry(source)
+            _write(report.parent / "geometry.json", geometry)
+            input_grade = report, geometry
+        before_report, before_geometry = input_grade
         routed_dir = native / "routed"
         routed_dir.mkdir()
         routed = routed_dir / source.name
         operation, request_path = (native / "operation.json", native / "request.json")
         route_timeout = identity["route_timeout_ms"]
-        route = bench.run(
-            candidate_env(
-                [engine, "route-native", source, routed, "--operation-result", operation,
-                 "--save-request", request_path, "--native-bridge", bridge, "--python", "/usr/bin/python3",
-                 "--timeout-ms", str(route_timeout), *args],
-                tree=tree, workdir=native,
-            ),
-            case_out / "route.log", cwd=native, timeout=route_timeout / 1000 + 30,
+        argv = candidate_env(
+            [engine, "route-native", source, routed, "--operation-result", operation,
+             "--save-request", request_path, "--native-bridge", bridge, "--python", "/usr/bin/python3",
+             "--timeout-ms", str(route_timeout), *args],
+            tree=tree, workdir=native,
         )
+        # The evaluator runs serially. Account only for the route child and
+        # its descendants, before launching independent grading processes.
+        cpu_start = _child_cpu_s() if measure_cpu else None
+        route = bench.run(argv, case_out / "route.log", cwd=native, timeout=route_timeout / 1000 + 30)
+        if measure_cpu:
+            route["cpu_s"] = _child_cpu_s() - cpu_start
         _write(case_out / "process.json", route)
         for path, sha in frozen.items():
             if path.parent.is_symlink() or not _regular(path) or _sha(path) != sha:
@@ -411,6 +440,26 @@ def evaluate(tree: Path, config: dict, out: Path) -> dict:
             metrics["passes"] = False
             metrics["input_drc_report"] = str(before_report)
         metrics["input_identity"] = identity
+        return metrics, input_grade, route.get("cpu_s")
+
+    result = {}
+    for case, identity in zip(config["cases"], inputs["cases"], strict=True):
+        case_out = out / case["name"]
+        metrics, input_grade, _ = run_case(case, identity, case_out)
+        samples = []
+        if metrics["passes"]:
+            for index in range(identity["performance_repeats"]):
+                repeat_out = case_out / f"performance-{index + 1:02d}"
+                repeated, _, cpu_s = run_case(case, identity, repeat_out, input_grade=input_grade,
+                                              measure_cpu=True)
+                repeated["cpu_s"] = cpu_s
+                _write(repeat_out / "metrics.json", repeated)
+                if not _repeated_grade(metrics, repeated):
+                    metrics["performance_error"] = f"repeat {index + 1} changed the request or physical grade"
+                    samples.clear()
+                    break
+                samples.append(cpu_s)
+        metrics["performance_cpu_s"] = samples
         _write(case_out / "metrics.json", metrics)
         result[case["name"]] = metrics
     if _revision(tree) != revision:
@@ -438,6 +487,21 @@ def _valid_score(score):
     )
 
 
+def _performance_gain(before, after):
+    repeats = after["input_identity"].get("performance_repeats", 0)
+    old = before.get("performance_cpu_s", [])
+    new = after.get("performance_cpu_s", [])
+    if repeats < 3 or len(old) != repeats or len(new) != repeats:
+        return ""
+    if not all(type(sample) in (int, float) and math.isfinite(sample) and sample > 0
+               for sample in [*old, *new]):
+        return ""
+    if any(a - b < max(0.05, a * 0.05) for a, b in zip(old, new, strict=True)):
+        return ""
+    return (f"external CPU time fell from {statistics.median(old):.3f} s to "
+            f"{statistics.median(new):.3f} s (median of {repeats} matched repeats)")
+
+
 def compare(base: dict, candidate: dict, cases: list[dict], *, require_gain: bool = True) -> tuple[bool, str]:
     """Protect every case and, by default, require a measured development gain."""
     names = {case["name"] for case in cases}
@@ -455,6 +519,8 @@ def compare(base: dict, candidate: dict, cases: list[dict], *, require_gain: boo
             return False, f"{name}: different native routing request"
         if not _valid_score(before) or not _valid_score(after):
             return False, f"{name}: invalid physical measurements or changed footprint/pad geometry"
+        if after.get("performance_error"):
+            return False, f"{name}: {after['performance_error']}"
         if not after["complete"]:
             if before["status"] != after["status"]:
                 return False, f"{name}: completion/status regressed ({before['status']} to {after['status']})"
@@ -489,6 +555,8 @@ def compare(base: dict, candidate: dict, cases: list[dict], *, require_gain: boo
             improvement = ", ".join(
                 key for key in measures if after[key] < before[key]
             )
+            if not improvement and case["role"] == "development" and before["passes"] and after["passes"]:
+                improvement = _performance_gain(before, after)
         if improvement and case["role"] == "development":
             gains.append(f"{name}: {improvement}")
     if require_gain and not gains:

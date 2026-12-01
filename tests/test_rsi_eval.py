@@ -97,6 +97,32 @@ def test_less_work_cannot_promote_a_saved_board_that_fails_grade():
     assert evaluator.compare(base, candidate, CASES) == (True, "development: opens")
 
 
+def test_paired_external_cpu_improvement_can_promote_only_opted_in_passing_development_case():
+    base = scores()
+    base["development"]["input_identity"]["performance_repeats"] = 3
+    base["development"]["performance_cpu_s"] = [1.2, 1.3, 1.25]
+    candidate = deepcopy(base)
+    candidate["development"]["performance_cpu_s"] = [1.1, 1.1, 1.15]
+    accepted, why = evaluator.compare(base, candidate, CASES)
+    assert accepted
+    assert "external CPU time fell from 1.250 s to 1.100 s" in why
+    for rejected in ([1.1, 1.31, 1.15], [1.1, 1.1], [1.1, 1.24, 1.15], [1.1, float("nan"), 1.15]):
+        candidate["development"]["performance_cpu_s"] = rejected
+        assert not evaluator.compare(base, candidate, CASES)[0]
+    candidate["development"].update(performance_cpu_s=[1.1, 1.1, 1.15],
+                                    performance_error="repeat changed physical grade", vias=0)
+    assert evaluator.compare(base, candidate, CASES) == (False, "development: repeat changed physical grade")
+
+
+def test_repeated_board_can_use_fresh_uuids_but_must_match_copper_grade():
+    primary = scores()["development"]
+    primary.update(track_segments=10, routed_sha256="original")
+    repeated = dict(primary, routed_sha256="fresh UUIDs")
+    assert evaluator._repeated_grade(primary, repeated)
+    assert not evaluator._repeated_grade(primary, dict(repeated, track_segments=11))
+    assert not evaluator._repeated_grade(primary, dict(repeated, request_sha256="different"))
+
+
 def test_equal_error_counts_do_not_hide_a_new_drc_finding():
     base = scores()
     base["holdout"].update(passes=False, introduced_errors=1, introduced_by_type={"clearance": 1},
