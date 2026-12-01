@@ -1,0 +1,134 @@
+# Continuous improvement of the Rust router
+
+Each cycle starts with the campaign's current router revision. A subscription
+worker reads selected Rust source, development-board measurements and recent
+attempts. It returns a hypothesis and a small change to existing Rust code, or
+records that it has no change to propose. The controller builds proposed code
+offline, runs the Rust tests and compares real saved KiCad boards. An accepted
+revision becomes the starting point for the next cycle.
+
+## Set up a campaign
+
+Use a Linux host with Git, Rust and the locked Cargo dependencies available
+offline, Bubblewrap, native KiCad CLI and pcbnew for system Python 3. The
+native grader uses the existing agent-ee matched benchmark helper. Model
+proposals use GPT-6.2 Sol through the installed Codex CLI with a ChatGPT subscription and the
+matching profile on the usage.harm.org quota service. A failed login or
+unavailable quota stops that attempt. The framework sends development metrics
+and selected router source to the subscription. It keeps the KiCad files and
+holdout measurements on the host.
+
+Choose development cases that exercise failures as well as successful routes.
+Reserve separate boards for holdout evaluation. Use the actual placed
+`.kicad_pcb` with its matching project, custom rules and footprint table,
+where applicable. Keep licensed designs in the local corpus. Each case can
+specify additional router `args`, including absolute `--rules` or `--limits`
+files. Use stable absolute paths. Put the state and compiler cache on a volume
+with room for builds and saved boards.
+
+Save a JSON file such as `~/.config/kicad-route/rsi/router.json` and replace
+the example paths with host paths:
+
+```json
+{
+  "campaign": "router",
+  "repo": "/home/operator/git/kicad-route",
+  "state_dir": "/home/operator/.cache/kicad-route-rsi/campaign",
+  "build_cache": "/home/operator/.cache/kicad-route-rsi/build",
+  "bench_dir": "/home/operator/git/agent-ee/benchmarks/krt-matched",
+  "codex_profile": "codex",
+  "min_free_gib": 10,
+  "cases": [
+    {"name": "board_a", "role": "development", "board": "/boards/a/board.kicad_pcb"},
+    {"name": "board_b", "role": "holdout", "board": "/boards/b/board.kicad_pcb"}
+  ]
+}
+```
+
+From the kicad-route repository:
+
+```sh
+cfg="$HOME/.config/kicad-route/rsi/router.json"
+/usr/bin/python3 lab/rsi.py --config "$cfg" once --baseline-only
+/usr/bin/python3 lab/rsi_report.py --config "$cfg"
+/usr/bin/python3 lab/rsi_service.py --config "$cfg" start --interval-minutes 60
+```
+
+The first command measures the starting revision. The user timer starts a
+cycle upon activation and waits the selected interval after each completion.
+It uses host capacity admission and one exclusive campaign lock. The service
+deadline accounts for the number of cases and their build, route and grade budgets. The timer returns when the user systemd manager starts again.
+To run a single proposal manually, use `once` without `--baseline-only`.
+
+```sh
+/usr/bin/python3 lab/rsi.py --config "$cfg" status
+/usr/bin/python3 lab/rsi_report.py --config "$cfg"
+/usr/bin/python3 lab/rsi_service.py --config "$cfg" status
+journalctl --user -u kicad-route-rsi-router.service -n 30
+/usr/bin/python3 lab/rsi_service.py --config "$cfg" stop
+```
+
+Stopping disables the timer and stops its active service. Starting it again
+uses the existing state, reconciles any interrupted promotion and continues.
+An interrupted proposal can be discarded without advancing the incumbent.
+The campaign keeps its patch, outcome and board evidence under
+`state_dir/runs/`. A capacity check pauses new work when free space falls
+below the configured reserve. Retain the campaign directory to retain the
+branch, measurements and decision history.
+
+## What earns promotion
+
+The framework checks the source revision, board and sidecar hashes, router
+options, grader and tool versions before reusing a measurement. It builds with
+locked dependencies. Candidate native execution gets a private home, read-only
+source, explicit scratch and no network. The host independently refills and
+grades the resulting board under the input rules and compares footprint and pad
+geometry. Failed searches, timeouts and tool failures are recorded separately.
+
+A candidate needs a measured development gain and must pass the regression
+checks on every case, including holdouts. Each candidate is compared with
+both the last accepted revision and the first baseline for the current inputs.
+This prevents repeated small regressions from accumulating across cycles. Each existing passing board must
+remain connected, retain its geometry and avoid new native DRC findings.
+Extra vias are a regression. The default material cost bounds are the greater
+of 0.10 mm or 3% for track length, and the greater of one unit or 10% for work
+and expansions. A faster failure and differences in shared-host wall time do
+not earn promotion. Inspect inherited DRC errors before using any benchmark
+board for hardware work.
+
+## Compare with stock KRT
+
+Build the desired upstream revision and its grid-router binding in a clean
+checkout using its own instructions. Supply the matching Python environment.
+Run a reference cell with the same placed input and board rules:
+
+```sh
+/usr/bin/python3 lab/rsi_stock.py --config "$cfg" --case board_a \
+  --checkout /path/to/stock --python /path/to/stock-venv/bin/python \
+  --out /path/to/reference/board_a
+```
+
+The output records the stock revision, compiled binding digest, input hashes,
+runtime and independent grade. Add an optional `stock_references` map to the
+config, for example `{"board_a": "/path/to/reference/board_a/reference.json"}`.
+The report shows stock beside the incumbent when the inputs and supported
+options match. Reference runs use the board rules and stock defaults. Refresh
+references explicitly for a new upstream revision. They remain separate from
+the incumbent comparison used for promotions.
+
+## Inspect an accepted change
+
+The campaign owns a local bare Git repository at `state_dir/revisions.git`,
+seeded from the product's local `main` when the campaign starts. Every accepted
+patch advances `refs/heads/rsi/<campaign>` there. The normal product checkout
+and remote remain under ordinary trunk integration. For example:
+
+```sh
+git --git-dir=/path/to/state/revisions.git log --oneline rsi/router
+git fetch /path/to/state/revisions.git refs/heads/rsi/router
+git diff main...FETCH_HEAD -- rust-engine/src
+```
+
+Integrate a chosen revision through the repository's normal build, native
+tests and trunk process. If product trunk advances and you want it to be the
+new starting point, use a new state directory and campaign name.

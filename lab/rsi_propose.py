@@ -351,7 +351,7 @@ def _propose(tree, development, history, out, account_id, account_home, timeout,
         schema.write_text(json.dumps(_SCHEMA), encoding="utf-8")
         response = work / "response.json"
         command += [
-            "exec", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--ephemeral",
+            "exec", "--model", "gpt-6.2-sol", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--ephemeral",
             "--color", "never", "--disable", "shell_tool", "--disable", "view_image",
             "--disable", "code_mode", "--disable", "code_mode_only", "--disable", "hooks",
             "--disable", "plugins", "--disable", "apps", "--disable", "memories",

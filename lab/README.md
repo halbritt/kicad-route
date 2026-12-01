@@ -158,3 +158,9 @@ of the corpus are cut off at 300 s, and one of them came out at 20, 21, 26 and
 touches it. Judge a change to the engine on those boards with a budget at which
 the engine ends on its own (1800 s for two of them, 3600 s for the largest);
 there two runs of one commit give the same board.
+
+## Continuous improvement of the Rust router
+
+[Run the RSI framework](rsi.md) to let a subscription worker propose general
+Rust changes, evaluate them on fixed native boards and carry measured
+improvements forward on a separate Git branch.
