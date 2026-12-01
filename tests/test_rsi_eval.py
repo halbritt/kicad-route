@@ -41,7 +41,7 @@ def scores():
 def test_dev_gain_does_not_hide_holdout_regression(change, reason):
     base = scores()
     candidate = deepcopy(base)
-    candidate["development"]["work"] = 50
+    candidate["development"]["vias"] = 0
     candidate["holdout"].update(change)
     accepted, why = evaluator.compare(base, candidate, CASES)
     assert not accepted
@@ -51,22 +51,23 @@ def test_dev_gain_does_not_hide_holdout_regression(change, reason):
 def test_promotion_requires_measurement_on_development_board():
     base = scores()
     candidate = deepcopy(base)
-    candidate["development"]["wall_s"] = 1.0
-    candidate["holdout"]["work"] = 50
+    candidate["development"].update(wall_s=1.0, work=50, expansions=50)
+    candidate["holdout"]["vias"] = 0
     assert evaluator.compare(base, candidate, CASES) == (False, "no measured development gain")
-    candidate["development"].update(work=80, track_length_mm=10.2)
+    candidate["development"].update(vias=0, track_length_mm=10.2)
     accepted, why = evaluator.compare(base, candidate, CASES)
     assert accepted
-    assert "development: work" in why
+    assert "development: vias" in why
     assert "track_length_mm increased from 10.0 to 10.2" in why
 
 
 def test_anchor_check_protects_against_cumulative_regression():
     anchor = scores()
+    anchor["development"]["vias"] = 2
     incumbent = deepcopy(anchor)
-    incumbent["development"].update(work=90, track_length_mm=10.2)
+    incumbent["development"].update(vias=1, track_length_mm=10.2)
     candidate = deepcopy(incumbent)
-    candidate["development"].update(work=80, track_length_mm=10.4)
+    candidate["development"].update(vias=0, track_length_mm=10.4)
     assert evaluator.compare(incumbent, candidate, CASES)[0]
     accepted, why = evaluator.compare(anchor, candidate, CASES, require_gain=False)
     assert not accepted
@@ -101,7 +102,7 @@ def test_equal_error_counts_do_not_hide_a_new_drc_finding():
     base["holdout"].update(passes=False, introduced_errors=1, introduced_by_type={"clearance": 1},
                            introduced_findings=[["clearance", ["old item"]]])
     candidate = deepcopy(base)
-    candidate["development"]["work"] = 50
+    candidate["development"]["vias"] = 0
     candidate["holdout"]["introduced_findings"] = [["clearance", ["new item"]]]
     accepted, why = evaluator.compare(base, candidate, CASES)
     assert not accepted

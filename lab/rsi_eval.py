@@ -485,7 +485,7 @@ def compare(base: dict, candidate: dict, cases: list[dict], *, require_gain: boo
                     costs.append(f"{name}: {key} increased from {before[key]} to {after[key]}")
             measures = ("opens", "introduced_errors")
             if after["passes"]:
-                measures += ("vias", "track_length_mm", "work", "expansions")
+                measures += ("vias", "track_length_mm")
             improvement = ", ".join(
                 key for key in measures if after[key] < before[key]
             )
