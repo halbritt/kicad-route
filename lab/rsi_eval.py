@@ -1,0 +1,470 @@
+"""Evaluate committed router candidates against fixed KiCad boards."""
+from __future__ import annotations
+
+from collections import Counter
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+OP_SCHEMA = "kicad-route/native-operation/1"
+NATIVE_EXIT = {
+    "complete": 0,
+    "unsupported": 2,
+    "native_validation_failed": 2,
+    "unroutable": 3,
+    "budget_exhausted": 4,
+    "work_exhausted": 5,
+    "admission_exceeded": 6,
+    "journal_exhausted": 6,
+    "nesting_exhausted": 6,
+    "operation_timeout": 6,
+}
+DEFAULT_LIMITS = {
+    "max_work": 100_000_000,
+    "max_items": 100_000,
+    "max_search_entries": 1_000_000,
+    "max_journal_entries": 1_000_000,
+    "max_depth": 64,
+}
+CONTROLLED_FLAGS = {
+    "--native-bridge", "--operation-result", "--project",
+    "--python", "--save-request", "--timeout-ms",
+}
+FILE_FLAGS = {"--rules", "--limits"}
+SIDECARS = (".kicad_pro", ".kicad_dru")
+DRC_CONSOLE_ERROR = re.compile(r"(?im)^(?:\d{2}:\d{2}:\d{2}:\s*)?(?:fatal\s+)?error\b")
+
+
+def _sha(path):
+    with path.open("rb") as data:
+        return hashlib.file_digest(data, "sha256").hexdigest()
+
+
+def _json(path):
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"expected a JSON object in {path}")
+    return data
+
+
+def _write(path, data):
+    path.write_text(json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n")
+
+
+def _absolute(raw):
+    path = Path(raw)
+    if not path.is_absolute():
+        raise ValueError(f"expected an absolute path, received {path}")
+    return path
+
+
+def _command(argv, *, cwd=None):
+    return subprocess.run(
+        argv, cwd=cwd, check=True, capture_output=True, text=True, timeout=30,
+    ).stdout.strip()
+
+
+def _bench(path):
+    spec = importlib.util.spec_from_file_location("rsi_krt_bench", _absolute(path) / "bench.py")
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+    return bench
+
+
+def _case_inputs(case, timeout_ms):
+    name, role = case["name"], case["role"]
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) is None:
+        raise ValueError(f"invalid case name: {name!r}")
+    if role not in {"development", "holdout"}:
+        raise ValueError(f"invalid role for {name}: {role!r}")
+    board = _absolute(case["board"])
+    if board.suffix != ".kicad_pcb":
+        raise ValueError(f"expected a KiCad board: {board}")
+    args = case.get("args", [])
+    if not isinstance(args, list) or any(not isinstance(arg, str) for arg in args):
+        raise ValueError(f"router args for {name} must be a list of strings")
+    fields = {"board": board}
+    for suffix in SIDECARS:
+        path = board.with_suffix(suffix)
+        if path.exists() or path.is_symlink():
+            fields[suffix] = path
+    table = board.with_name("fp-lib-table")
+    if table.exists() or table.is_symlink():
+        fields[table.name] = table
+    for position, arg in enumerate(args):
+        flag = arg.split("=", 1)[0]
+        if flag in CONTROLLED_FLAGS:
+            raise ValueError(f"{name}: {flag} is set by the evaluator")
+        if flag in FILE_FLAGS:
+            if arg != flag or position + 1 == len(args) or flag in fields:
+                raise ValueError(f"{name}: provide {flag} once, followed by an absolute path")
+            fields[flag] = _absolute(args[position + 1])
+    identity = {
+        "name": name, "role": role, "args": args, "route_timeout_ms": timeout_ms,
+        "files": {key: {"name": path.name, "sha256": _sha(path)} for key, path in fields.items()},
+        "default_limits": DEFAULT_LIMITS,
+        "default_max_expansions": 100_000,
+    }
+    return fields, identity
+
+
+def evaluation_inputs(config: dict) -> dict:
+    """Return current case and grading identities for baseline reuse."""
+    import pcbnew
+
+    cases = config["cases"]
+    if not cases or len({case["name"] for case in cases}) != len(cases):
+        raise ValueError("evaluation requires nonempty, uniquely named cases")
+    timeout_ms = config.get("route_timeout_ms", 120_000)
+    if type(timeout_ms) is not int or timeout_ms <= 0:
+        raise ValueError("route_timeout_ms must be a positive integer")
+    return {
+        "cases": [_case_inputs(case, timeout_ms)[1] for case in cases],
+        "evaluator_sha256": _sha(Path(__file__)),
+        "bench_sha256": _sha(_absolute(config["bench_dir"]) / "bench.py"),
+        "tool_versions": {
+            "cargo": _command(["cargo", "--version"]),
+            "rustc": _command(["rustc", "--version"]),
+            "kicad_cli": _command(["kicad-cli", "version"]),
+            "pcbnew": pcbnew.GetBuildVersion(),
+            "python": sys.version,
+            "bridge_python": _command(["/usr/bin/python3", "--version"]),
+        },
+    }
+
+
+def _stage_case(case, expected, out):
+    fields, identity = _case_inputs(case, expected["route_timeout_ms"])
+    if identity != expected:
+        raise ValueError(f"{case['name']}: input changed before staging")
+    directory = out / "input"
+    directory.mkdir()
+    source = directory / fields["board"].name
+    options = {}
+    frozen = {}
+    for key, path in fields.items():
+        if key == "board":
+            dest = source
+        elif key in SIDECARS:
+            dest = source.with_suffix(key)
+        elif key == "fp-lib-table":
+            dest = directory / key
+        else:
+            dest = directory / f"{key[2:]}.json"
+            options[key] = dest
+        shutil.copyfile(path, dest)
+        frozen[dest] = identity["files"][key]["sha256"]
+        if _sha(dest) != frozen[dest]:
+            raise ValueError(f"{case['name']}: {path} changed during staging")
+    args = list(case.get("args", []))
+    for flag, staged in options.items():
+        args[args.index(flag) + 1] = str(staged)
+    # Pass the default limits explicitly so every build gets the same budget.
+    if "--limits" not in options:
+        options["--limits"] = directory / "limits.json"
+        _write(options["--limits"], DEFAULT_LIMITS)
+        frozen[options["--limits"]] = _sha(options["--limits"])
+        args += ["--limits", str(options["--limits"])]
+    if "--max-expansions" not in args:
+        args += ["--max-expansions", str(identity["default_max_expansions"])]
+    return source, args, options, frozen
+
+
+def _geometry(path):
+    """Record pad identities, nets and poses independently of native routing."""
+    import pcbnew
+
+    board = pcbnew.LoadBoard(str(path))
+    footprints = []
+    for fp in board.GetFootprints():
+        pos = fp.GetPosition()
+        pads = []
+        for pad in fp.Pads():
+            at = pad.GetPosition()
+            pads.append((pad.m_Uuid.AsString(), pad.GetNumber(), pad.GetNetname(),
+                         at.x, at.y, pad.GetOrientationDegrees() % 360,
+                         pad.GetLayerSet().FmtHex()))
+        footprints.append((fp.m_Uuid.AsString(), fp.GetReference(), pos.x, pos.y,
+                           fp.GetOrientationDegrees() % 360, fp.GetLayer(),
+                           sorted(pads)))
+    return {"copper_layers": board.GetCopperLayerCount(), "footprints": sorted(footprints)}
+
+
+def _checked(record, label):
+    if record["timed_out"] or record["exit_code"] != 0:
+        raise RuntimeError(f"{label} failed (see {record['log']})")
+
+
+def _drc(board, source, bench, out, timeout_s):
+    out.mkdir()
+    staged = out / source.name
+    shutil.copyfile(board, staged)
+    bench.copy_rules(source, staged)
+    report = out / "drc.json"
+    record = bench.run(
+        ["kicad-cli", "pcb", "drc", "--format", "json", "--severity-all",
+         "--all-track-errors", "--refill-zones", "--output", report, staged],
+        out / "drc.log", cwd=out, timeout=timeout_s,
+    )
+    _checked(record, "independent KiCad DRC")
+    if DRC_CONSOLE_ERROR.search((out / "drc.log").read_text()):
+        raise RuntimeError(f"KiCad DRC reported a tool error (see {record['log']})")
+    data = _json(report)
+    if (not data.get("kicad_version")
+            or not isinstance(data.get("violations"), list)
+            or not isinstance(data.get("unconnected_items"), list)):
+        raise ValueError(f"incomplete KiCad DRC report: {report}")
+    if any(row["type"] == "rule_compile_error" for row in data["violations"]):
+        raise ValueError(f"KiCad could not load the grading rules: {report}")
+    return staged, report, data
+
+
+def _grade_output(board, source, bench, out, timeout_s, before_report, before_geometry):
+    staged, report, data = _drc(board, source, bench, out, timeout_s)
+    after_geometry = _geometry(board)
+    _write(out / "geometry.json", after_geometry)
+    geometry_ok = before_geometry == after_geometry
+    new_findings = Counter(bench.findings(report)) - Counter(bench.findings(before_report))
+    introduced = Counter()
+    for (kind, _), count in new_findings.items():
+        introduced[kind] += count
+    opens = len(data["unconnected_items"])
+    return {
+        "geometry_ok": geometry_ok,
+        "passes": geometry_ok and not opens and not introduced,
+        "opens": opens,
+        "introduced_errors": sum(introduced.values()),
+        "introduced_by_type": dict(sorted(introduced.items())),
+        "introduced_findings": [[kind, list(items)]
+                                for kind, items in sorted(new_findings.elements())],
+        "kicad_version": data["kicad_version"],
+        "input_drc_report": str(before_report),
+        "output_drc_report": str(report),
+        **bench.copper(staged),
+    }
+
+
+def grade(board: Path, source: Path, bench_dir: Path, out: Path, *, timeout_s: int = 120) -> dict:
+    """Independently grade a saved board using the source board's rules."""
+    board, source, out = Path(board).resolve(), Path(source).resolve(), Path(out).resolve()
+    out.mkdir(parents=True)
+    bench = _bench(bench_dir)
+    _, before_report, _ = _drc(source, source, bench, out / "input-grade", timeout_s)
+    before_geometry = _geometry(source)
+    _write(before_report.parent / "geometry.json", before_geometry)
+    return _grade_output(board, source, bench, out / "output-grade", timeout_s,
+                         before_report, before_geometry)
+
+
+def _revision(tree):
+    if _command(["git", "status", "--porcelain", "--untracked-files=all"], cwd=tree):
+        raise ValueError(f"candidate working tree is not clean: {tree}")
+    return _command(["git", "rev-parse", "--verify", "HEAD"], cwd=tree)
+
+
+def _native_result(operation, record, board, request_path, routed, engine_sha, options):
+    label = str(operation.parent)
+    if record["timed_out"] or not operation.is_file():
+        raise RuntimeError(f"{label}: no structured native result (see {record['log']})")
+    op = _json(operation)
+    status = op.get("status")
+    if (op.get("schema") != OP_SCHEMA or status not in NATIVE_EXIT
+            or op.get("exit_code") != NATIVE_EXIT[status]
+            or record["exit_code"] != NATIVE_EXIT[status]):
+        raise RuntimeError(f"{label}: unexpected native operation status {status!r} "
+                           f"(exit {record['exit_code']}, see {operation})")
+    if op["binary"]["binary_sha256"] != engine_sha:
+        raise RuntimeError(f"{label}: native operation used an unexpected engine binary")
+    if op["source"]["source_sha256"] != _sha(board):
+        raise RuntimeError(f"{label}: native operation used an unexpected input board")
+
+    summary = op.get("routing")
+    complete = status == "complete"
+    published = op["publication"]["published"]
+    if published is not complete or routed.is_file() != complete:
+        raise RuntimeError(f"{label}: inconsistent native board publication")
+    if complete and op["publication"]["output_sha256"] != _sha(routed):
+        raise RuntimeError(f"{label}: native output board differs from its operation result")
+    req = op["request"]
+    request_sha = req.get("request_sha256")
+    if complete or request_sha is not None:
+        if not complete and not request_path.exists():
+            # The native command publishes --save-request only on completion.
+            embedded = req.get("request_json")
+            if not isinstance(embedded, str):
+                raise RuntimeError(f"{label}: native failure is missing its routing request")
+            request_bytes = embedded.encode()
+            if hashlib.sha256(request_bytes).hexdigest() != request_sha:
+                raise RuntimeError(f"{label}: embedded request differs from its operation result")
+            request_path.write_bytes(request_bytes)
+        if request_sha != _sha(request_path):
+            raise RuntimeError(f"{label}: native request differs from its operation result")
+        expected = {
+            "project": board.with_suffix(".kicad_pro"), "dru": board.with_suffix(".kicad_dru"),
+            **{flag[2:]: path for flag, path in options.items()},
+        }
+        for key, path in expected.items():
+            sha = _sha(path) if path.is_file() else None
+            if req.get(f"{key}_sha256") != sha:
+                raise RuntimeError(f"{label}: native operation used unexpected {key} bytes")
+    if complete and (not summary or summary["status"] != "complete"):
+        raise RuntimeError(f"{label}: complete operation has no complete routing summary")
+    return {
+        "status": status, "complete": complete, "reason": op.get("reason"),
+        "work": summary["work_used"] if summary else None,
+        "expansions": summary["expanded_states"] if summary else None,
+        "elapsed_ms": op["budgets"]["wall_elapsed_ms"],
+        "wall_s": record["wall_s"],
+        "request_sha256": request_sha,
+    }
+
+
+def evaluate(tree: Path, config: dict, out: Path) -> dict:
+    """Build a clean candidate and return independent metrics keyed by case name."""
+    tree, out = Path(tree).resolve(), Path(out).resolve()
+    revision = _revision(tree)
+    build_cache = _absolute(config["build_cache"])
+    bench = _bench(config["bench_dir"])
+    inputs = evaluation_inputs(config)
+    out.mkdir(parents=True)
+    _write(out / "inputs.json", inputs)
+    target = build_cache / hashlib.sha256(os.fsencode(tree)).hexdigest()[:20]
+    build = bench.run(
+        ["cargo", "build", "--release", "--locked", "--offline",
+         "--manifest-path", tree / "rust-engine/Cargo.toml", "--target-dir", target],
+        out / "cargo.log", cwd=tree, timeout=config.get("build_timeout_s", 600),
+    )
+    _checked(build, "offline Cargo build")
+    if _revision(tree) != revision:
+        raise RuntimeError(f"candidate revision changed during build: {tree}")
+    engine = out / "kicad-route-engine"
+    shutil.copy2(target / "release/kicad-route-engine", engine)
+    engine_sha = _sha(engine)
+    bridge = tree / "tools/rust_engine_kicad.py"
+    _write(out / "build.json", {"revision": revision, "engine_sha256": engine_sha,
+                               "bridge_sha256": _sha(bridge), **build})
+    result = {}
+    timeout_s = config.get("grade_timeout_s", 120)
+    for case, identity in zip(config["cases"], inputs["cases"], strict=True):
+        case_out = out / case["name"]
+        case_out.mkdir()
+        source, args, options, frozen = _stage_case(case, identity, case_out)
+        _, before_report, _ = _drc(source, source, bench, case_out / "input-grade", timeout_s)
+        before_geometry = _geometry(source)
+        _write(before_report.parent / "geometry.json", before_geometry)
+        routed_dir = case_out / "routed"
+        routed_dir.mkdir()
+        routed = routed_dir / source.name
+        operation, request_path = (case_out / "operation.json", case_out / "request.json")
+        route_timeout = identity["route_timeout_ms"]
+        route = bench.run(
+            [engine, "route-native", source, routed, "--operation-result", operation,
+             "--save-request", request_path, "--native-bridge", bridge, "--python", "/usr/bin/python3",
+             "--timeout-ms", str(route_timeout), *args],
+            case_out / "route.log", cwd=tree, timeout=route_timeout / 1000 + 30,
+        )
+        _write(case_out / "process.json", route)
+        for path, sha in frozen.items():
+            if not path.is_file() or _sha(path) != sha:
+                raise RuntimeError(f"{case['name']}: staged input changed during evaluation: {path.name}")
+        metrics = _native_result(operation, route, source, request_path, routed, engine_sha, options)
+        if metrics["complete"]:
+            metrics.update(_grade_output(routed, source, bench, case_out / "output-grade",
+                                         timeout_s, before_report, before_geometry))
+        else:
+            metrics.update(dict.fromkeys(("opens", "introduced_errors", "introduced_by_type",
+                                          "introduced_findings", "geometry_ok", "vias",
+                                          "track_length_mm", "track_segments")))
+            metrics["passes"] = False
+            metrics["input_drc_report"] = str(before_report)
+        metrics["input_identity"] = identity
+        _write(case_out / "metrics.json", metrics)
+        result[case["name"]] = metrics
+    if _revision(tree) != revision:
+        raise RuntimeError(f"candidate revision changed during evaluation: {tree}")
+    _write(out / "metrics.json", result)
+    return result
+
+
+def _valid_score(score):
+    if score["status"] not in NATIVE_EXIT or score["complete"] is not (score["status"] == "complete"):
+        return False
+    if not score["complete"]:
+        return score["passes"] is False
+    counters = ("opens", "introduced_errors", "vias", "work", "expansions")
+    count_by_type = score["introduced_by_type"]
+    length = score["track_length_mm"]
+    return (
+        score["geometry_ok"] is True
+        and all(type(score[key]) is int and score[key] >= 0 for key in counters)
+        and isinstance(count_by_type, dict)
+        and all(type(value) is int and value > 0 for value in count_by_type.values())
+        and sum(count_by_type.values()) == score["introduced_errors"]
+        and score["passes"] is (score["opens"] == 0 and score["introduced_errors"] == 0)
+        and type(length) in (int, float) and math.isfinite(length) and length >= 0
+    )
+
+
+def compare(base: dict, candidate: dict, cases: list[dict]) -> tuple[bool, str]:
+    """Require a development gain with no protected regression on any case."""
+    names = {case["name"] for case in cases}
+    if len(names) != len(cases) or names != base.keys() or names != candidate.keys():
+        return False, "evaluations must cover exactly the same cases"
+    gains = []
+    costs = []
+    for case in cases:
+        name = case["name"]
+        before, after = base[name], candidate[name]
+        if before["input_identity"] != after["input_identity"]:
+            return False, f"{name}: different board, sidecars or routing options"
+        if (before.get("request_sha256") and after.get("request_sha256")
+                and before["request_sha256"] != after["request_sha256"]):
+            return False, f"{name}: different native routing request"
+        if not _valid_score(before) or not _valid_score(after):
+            return False, f"{name}: invalid physical measurements or changed footprint/pad geometry"
+        if not after["complete"]:
+            if before["status"] != after["status"]:
+                return False, f"{name}: completion/status regressed ({before['status']} to {after['status']})"
+            continue
+        if not before["complete"]:
+            if after["opens"] or after["introduced_errors"]:
+                return False, f"{name}: newly saved board has opens or introduced errors"
+            improvement = "completed routing"
+        else:
+            for key in ("opens", "introduced_errors", "vias"):
+                if after[key] > before[key]:
+                    return False, f"{name}: {key} increased ({before[key]} to {after[key]})"
+            for kind, count in sorted(after["introduced_by_type"].items()):
+                if count > before["introduced_by_type"].get(kind, 0):
+                    return False, f"{name}: introduced {kind} errors increased"
+            old_findings = Counter((kind, tuple(items)) for kind, items in before["introduced_findings"])
+            new_findings = Counter((kind, tuple(items)) for kind, items in after["introduced_findings"])
+            if new_findings - old_findings:
+                return False, f"{name}: introduced a DRC finding absent from the incumbent output"
+            for key, slack in (
+                ("track_length_mm", max(0.1, before["track_length_mm"] * 0.03)),
+                ("work", max(1, before["work"] * 0.10)),
+                ("expansions", max(1, before["expansions"] * 0.10)),
+            ):
+                if after[key] - before[key] > slack + 1e-9:
+                    return False, f"{name}: {key} increased materially ({before[key]} to {after[key]})"
+                if after[key] > before[key]:
+                    costs.append(f"{name}: {key} increased from {before[key]} to {after[key]}")
+            measures = ("opens", "introduced_errors")
+            if after["passes"]:
+                measures += ("vias", "track_length_mm", "work", "expansions")
+            improvement = ", ".join(
+                key for key in measures if after[key] < before[key]
+            )
+        if improvement and case["role"] == "development":
+            gains.append(f"{name}: {improvement}")
+    if not gains:
+        return False, "no measured development gain"
+    return True, ". ".join([*gains, *costs])
