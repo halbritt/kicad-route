@@ -420,9 +420,9 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
             if not gain:
                 raise Rejected(reason)
             for protected in (baseline, read(root / state["anchor"])["metrics"]):
-                safe, _ = evaluator.compare(protected, candidate, config["cases"], require_gain=False, research=True)
+                safe, protection = evaluator.compare(protected, candidate, config["cases"], require_gain=False, research=True)
                 if not safe:
-                    raise Rejected(reason)
+                    raise Rejected(f"research gain blocked by full-board protection: {protection}")
             # Keep the measured source reachable independently of the incumbent.
             git(store, "fetch", "--no-tags", tree, f'+{row["candidate"]}:refs/rsi/research')
             row["research"] = {"base": base, "inputs": inputs, "candidate": row["candidate"],
