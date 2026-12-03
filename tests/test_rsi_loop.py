@@ -294,6 +294,21 @@ def test_explore_from_clean_net_probe_without_promoting_it(lab, monkeypatch):
     assert state["research"]["candidate"] == second["candidate"]
     assert "9 to 8" in first["reason"] and "8 to 7" in second["reason"]
 
+    # A change that leaves the measured checkpoints unchanged must teach the
+    # worker about its own starting parent. Full-panel reasons can name holdouts.
+    def unchanged(tree, config, out):
+        result = evaluate(tree, config, out)
+        result["example"]["net_probe"][0]["opens"] = 7
+        return result
+    evaluator.evaluate = unchanged
+    evaluator.compare.side_effect = lambda base, candidate, cases, **kw: (
+        False, "private: via increase" if "private" in candidate else "no measured development gain")
+    proposer.propose.side_effect = [patch(3, 4)]
+    third = rsi.once(*lab)
+    assert third["status"] == "rejected" and third["parent"] == second["candidate"]
+    assert third["feedback"] == "No additional checkpoint gain over the research parent. no measured development gain"
+    assert "private" in third["reason"] and "private" not in third["feedback"]
+
 
 def test_net_probe_gain_requires_matched_clean_physical_result():
     p = dict(status="complete", nets=["N"], request_sha256="p", opens=4,

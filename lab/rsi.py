@@ -429,6 +429,14 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
                 row["feedback"] = veto
                 raise Rejected(veto)
             if not gain:
+                if parent != base:
+                    # The worker started from research copper. Explain its
+                    # marginal result against the same development boards.
+                    _, delta = evaluator.compare(
+                        {k: reference[k] for k in development},
+                        {k: candidate[k] for k in development}, development_cases)
+                    row["feedback"] = f"No additional checkpoint gain over the research parent. {delta}"
+                    raise Rejected(f"No additional checkpoint gain over the research parent. Full-board decision: {reason}")
                 raise Rejected(reason)
             for protected in (baseline, read(root / state["anchor"])["metrics"]):
                 safe, protection = evaluator.compare(protected, candidate, config["cases"], require_gain=False, research=True)
