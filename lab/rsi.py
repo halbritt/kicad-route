@@ -245,7 +245,7 @@ def clean_probe(probe):
             and 0 <= probe["opens"] <= probe["input_opens"])
 
 
-def probe_gain(previous, candidate, names):
+def compare_checkpoints(previous, candidate, names):
     """Retain clean additional connections on comparable scoped development runs."""
     gains = []
     for name in sorted(names):
@@ -256,11 +256,13 @@ def probe_gain(previous, candidate, names):
                     or new_frontier["opens"] > old_frontier["opens"]
                     or not previous[name].get("request_sha256")
                     or previous[name]["request_sha256"] != candidate[name].get("request_sha256")):
-                return ""
+                return "", f"{name}: full-request checkpoint geometry, request or open count regressed"
             def findings(frontier):
                 return Counter((kind, tuple(items)) for kind, items in frontier["introduced_findings"])
-            if findings(new_frontier) - findings(old_frontier):
-                return ""
+            extra = findings(new_frontier) - findings(old_frontier)
+            if extra:
+                kind, items = next(iter(extra))
+                return "", f"{name}: different checkpoint DRC finding: {kind} on {', '.join(items)}"
             if (new_frontier["opens"] < old_frontier["opens"]
                     or new_frontier["introduced_errors"] < old_frontier["introduced_errors"]):
                 gains.append(f'{name}: {old_frontier["opens"]} to {new_frontier["opens"]} opens, '
@@ -269,22 +271,22 @@ def probe_gain(previous, candidate, names):
         earlier = previous[name].get("net_probe", [])
         later = candidate[name].get("net_probe", [])
         if len(earlier) != len(later):
-            return ""
+            return "", f"{name}: missing comparable net probe"
         for old, new in zip(earlier, later):
             if not old["request_sha256"] or (
                 old["nets"], old["request_sha256"], old["input_opens"]
             ) != (new["nets"], new["request_sha256"], new["input_opens"]):
-                return ""
+                return "", f"{name}: net probe input changed"
             if not clean_probe(new):
                 if clean_probe(old):
-                    return ""
+                    return "", f"{name}: previously clean net probe no longer passed its checks"
                 continue
             before = old["opens"] if clean_probe(old) else old["input_opens"]
             if new["opens"] > before:
-                return ""
+                return "", f"{name}: net probe opens increased"
             if new["opens"] < before:
                 gains.append(f'{name}: {before} to {new["opens"]} whole-board opens on the {len(new["nets"])}-net probe')
-    return ". ".join(gains)
+    return ". ".join(gains), ""
 
 
 class SuppliedPatch:
@@ -422,7 +424,10 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         better, reason = evaluator.compare(baseline, candidate, config["cases"])
         if not better:
             reference = read(root / research["measurement"])["metrics"] if research else baseline
-            gain = probe_gain(reference, candidate, development)
+            gain, veto = compare_checkpoints(reference, candidate, development)
+            if veto:
+                row["feedback"] = veto
+                raise Rejected(veto)
             if not gain:
                 raise Rejected(reason)
             for protected in (baseline, read(root / state["anchor"])["metrics"]):

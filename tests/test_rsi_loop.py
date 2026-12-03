@@ -302,9 +302,9 @@ def test_net_probe_gain_requires_matched_clean_physical_result():
         return {"dev": {"net_probe": [{**p, **changes}]}}
     for mismatch in ({"request_sha256": "different"}, {"nets": ["OTHER"]},
                      {"geometry_ok": False}, {"introduced_errors": 1}, {"opens": -1}):
-        assert not rsi.probe_gain(scores(), scores(**{"opens": 2, **mismatch}), ["dev"])
-    assert not rsi.probe_gain(scores(), scores(opens=5), ["dev"])
-    assert rsi.probe_gain(scores(status="budget_exhausted", opens=None), scores(), ["dev"])
+        assert not rsi.compare_checkpoints(scores(), scores(**{"opens": 2, **mismatch}), ["dev"])[0]
+    assert not rsi.compare_checkpoints(scores(), scores(opens=5), ["dev"])[0]
+    assert rsi.compare_checkpoints(scores(status="budget_exhausted", opens=None), scores(), ["dev"])[0]
 
 
 def test_supplied_patch_compared_against_expected_incumbent(lab, monkeypatch, tmp_path):
@@ -323,8 +323,8 @@ def test_frontier_keeps_copper_improvement_only_on_the_same_request_and_findings
                 "introduced_findings": [["clearance", ["pad1"]]]}
     def case(request="board", **changes):
         return {"dev": {"request_sha256": request, "frontier": {**original, **changes}}}
-    assert "18 to 12" in rsi.probe_gain(case(), case(opens=12), ["dev"])
+    assert "18 to 12" in rsi.compare_checkpoints(case(), case(opens=12), ["dev"])[0]
     for changed in (case(request="other", opens=12), case(opens=12, geometry_ok=False),
                     case(opens=12, introduced_findings=[["clearance", ["pad2"]]]),
                     case(opens=19), {"dev": {}}):
-        assert not rsi.probe_gain(case(), changed, ["dev"])
+        assert not rsi.compare_checkpoints(case(), changed, ["dev"])[0]
