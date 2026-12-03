@@ -380,6 +380,13 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         history = []
         if not isinstance(proposer, SuppliedPatch):
             development = proposal_evidence(proposal_metrics, row["development"], measurement)
+            if config.get("development_frontiers"):
+                if __package__:
+                    from .rsi_profile import collect
+                else:
+                    from rsi_profile import collect
+                for name, profile in collect(tree, config, measurement, proposal_metrics, development).items():
+                    development[name]["search_profile"] = profile
             history = for_proposer(root, number, set(development))
         options = {k: config[k] for k in ("codex_profile", "proposal_timeout_seconds") if k in config}
         options["iteration"] = number

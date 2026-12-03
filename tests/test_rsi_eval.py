@@ -255,3 +255,29 @@ def test_changed_exhaustion_class_is_research_only_on_graded_development():
     candidate["holdout"]["status"] = "budget_exhausted"
     del candidate["development"]["frontier"]
     assert not evaluator.compare(baseline, candidate, CASES, require_gain=False, research=True)[0]
+
+
+def test_search_profile_needs_matching_counters_and_uses_only_development(tmp_path, monkeypatch):
+    from lab import rsi_profile
+    from hashlib import sha256
+    native = tmp_path / "native"
+    native.mkdir()
+    request = b'{"nets":[{"id":7,"name":"SUPPLY"}]}'
+    (native / "request.json").write_bytes(request)
+    score = {"status": "budget_exhausted", "work": 300, "expansions": 20,
+             "request_sha256": sha256(request).hexdigest()}
+    actual = {"status": score["status"], "request_sha256": score["request_sha256"],
+              "work_used": 300, "expanded_states": 20}
+    def run(cmd, log, cwd, timeout):
+        (cwd / "result.json").write_text(json.dumps(actual))
+        (cwd / "active-unit.json").write_text('{"nets":[7]}')
+        (cwd / "joins.json").write_text('{"most_expensive_joins":[{"net_id":7,"expansions":17}]}')
+        return {"exit_code": 4, "timed_out": False}
+    monkeypatch.setattr(rsi_profile, "candidate_env", lambda cmd, **kwargs: cmd)
+    def measure(label):
+        return rsi_profile.measure(None, tmp_path, tmp_path / label, native, score, SimpleNamespace(run=run), 10)
+    assert measure("matched")["most_expensive_joins"][0]["net_name"] == "SUPPLY"
+    actual["expanded_states"] += 1
+    assert "unavailable" in measure("changed")
+    cfg = {"cases": CASES, "development_frontiers": True}
+    assert rsi_profile.collect(None, cfg, None, {"holdout": {"frontier": {"opens": 5}}}, {"holdout"}) == {}

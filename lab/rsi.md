@@ -117,6 +117,16 @@ the ordinary, uninstrumented engine. See `frontier/grade/drc.json` for the
 partial board's findings. The last observed boundary can precede the failing
 search and is not necessarily the best intermediate layout.
 
+Before proposing from such a revision, a second diagnostic build profiles the
+component joins on those failed development requests. It reports the three joins
+with the largest expansion counts, the last started routing unit, and a join
+that hit exhaustion when observed. Sample bounds describe the first copper item
+on each side, and recorded probe edges are observations from the blocked
+frontier. They do not establish which obstacle caused the failure. The worker
+receives this profile only after a matching replay. Profiles are cached by
+source revision, evaluation inputs and observer code in the campaign's
+`profiles/` directory.
+
 Set `"development_probe_nets": [4, 16]` to measure repeatable groups of open nets on
 each failed, unrestricted development board. The controller matches the input
 KiCad ratsnest endpoints to native net IDs, ranks the nets by open connections
