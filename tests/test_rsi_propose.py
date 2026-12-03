@@ -204,6 +204,103 @@ def test_prompt_matches_enabled_promotion_objectives():
     default = worker._prompt(source, {}, [], 1)
     assert "physical board result" in default
     assert "CPU improvement also qualifies" not in default
+    assert "Target for this proposal" not in default and "do not pass" not in default
     enabled = worker._prompt(source, {}, [], 1, ["timed_case"])
     assert "CPU improvement also qualifies" in enabled
     assert "timed_case" in enabled
+
+
+def _engine():
+    filler = "fn pad() {}\n" * 300
+    return {
+        "rust-engine/src/negotiate.rs": (
+            "fn trial(expanded: u64) -> Result<(), Failure> {\n    expand_frontier();\n"
+            '    Err(Failure::new(Status::BudgetExhausted, "total expansion budget exhausted"))\n}\n' + filler),
+        "rust-engine/src/search.rs": "pub fn expand_frontier() {}\n" + filler,
+        "rust-engine/src/bus.rs": "// total expansion budget exhausted is reported elsewhere\n" + filler,
+        "rust-engine/src/state.rs": "struct Counters { ripup_rounds: u64 }\n" + filler,
+        "rust-engine/src/zones.rs": (
+            'fn keepout() -> Failure { fail(format!("pad {} is enclosed by foreign copper polygon {}", a, b)) }\n'
+            + filler),
+    }
+
+
+def _complete(prompt):
+    return [line[len("--- rust-engine/src/"):-len(" (complete) ---")]
+            for line in prompt.splitlines() if line.endswith(" (complete) ---")]
+
+
+def test_prompt_aims_at_a_failing_board_and_places_the_code_that_reports_its_failure():
+    development = {
+        "alpha": {"status": "budget_exhausted", "passes": False, "reason": "total expansion budget exhausted",
+                  "expansions": 100, "work": 4500},
+        "beta": {"status": "unroutable", "passes": False,
+                 "reason": "isolated surface pad 6e34de5f (U2-2, net 1) is enclosed by foreign copper polygon 9775 on F.Cu"},
+        "gamma": {"status": "complete", "passes": True, "vias": 0, "track_length_mm": 12.5},
+    }
+    first = worker._prompt(_engine(), development, [], 1)
+    assert first == worker._prompt(_engine(), development, [], 1)
+    assert "2 of 3 development boards do not pass" in first
+    assert "out of scope until every development board passes" in first
+    assert "Target for this proposal: alpha (budget_exhausted: total expansion budget exhausted)." in first
+    assert "alpha: DOES NOT PASS; budget_exhausted: total expansion budget exhausted; expansions 100; work 4500; 45 work per expansion" in first
+    assert "The engine reports this failure in rust-engine/src/negotiate.rs near line 3:\nfn trial(" in first
+    # The reporting file and the search it calls are whole. A comment that
+    # quotes the message and unrelated modules are not.
+    assert _complete(first) == ["negotiate.rs", "search.rs"]
+    assert "Focus for this iteration" not in first
+
+    second = worker._prompt(_engine(), development, [], 2)
+    assert "Target for this proposal: beta (unroutable: isolated surface pad; is enclosed by foreign copper polygon)." in second
+    assert "The engine reports this failure in rust-engine/src/zones.rs near line 1:" in second
+    assert _complete(second) == ["zones.rs"]
+
+    # A failure that the source does not name keeps its target and the rotating focus.
+    unknown = {"alpha": {"status": "operation_timeout", "passes": False, "reason": "deadline passed elsewhere"}}
+    third = worker._prompt(_engine(), unknown, [], 1)
+    assert "Target for this proposal: alpha (operation_timeout: deadline passed elsewhere)." in third
+    assert "Focus for this iteration: search, spatial, barrier_bound" in third and _complete(third) == ["search.rs"]
+
+
+def test_recorded_diagnostics_are_shown_and_their_engine_names_place_source():
+    development = {"alpha": {
+        "status": "work_exhausted", "passes": False, "reason": None,
+        "failure_diagnostics": {"ripup_rounds": 40}, "net_probe": {"nets": ["keepout"]},
+    }}
+    prompt = worker._prompt(_engine(), development, [], 1)
+    assert 'Diagnostics recorded for the target: {"failure_diagnostics": {"ripup_rounds": 40}, "net_probe": {"nets": ["keepout"]}}' in prompt
+    # A probed net shares its name with a function. Board data does not select source.
+    assert _complete(prompt) == ["state.rs"]
+
+
+def test_ledger_keeps_old_attempts_visible_within_the_evidence_budget():
+    current = {"alpha": {"passes": True, "vias": 0, "work": 10, "wall_s": 1.0}}
+
+    def attempt(cycle):
+        if cycle in (2, 59):
+            return {"iteration": cycle, "feedback": "No patch proposed", "hypothesis": f"nothing to try in {cycle}"}
+        measured = {"alpha": {"passes": True, "vias": 2 if cycle == 58 else 0, "work": 10, "wall_s": 9.0}}
+        return {"iteration": cycle, "patch_sha256": "ab" * 32, "paths": [_PATH],
+                "feedback": "no measured development gain", "development": measured,
+                "hypothesis": f"mechanism {cycle} " + "and its detail " * 28}
+
+    ledger = worker._ledger([attempt(cycle) for cycle in range(1, 61)], current)
+    assert len(ledger.encode()) <= worker._MAX_EVIDENCE + 512
+    lines = ledger.splitlines()
+    assert lines[0].startswith("Files changed by the listed attempts, with their cycle numbers: example.rs 1, 3, 4,")
+    assert [json.loads(line)["iteration"] for line in lines[1:]] == list(range(1, 61))
+    assert all(f"mechanism {cycle} and its detail" in ledger for cycle in range(1, 61) if cycle not in (2, 59))
+    assert "abab" not in ledger
+    # Recent attempts keep what they measured, except repeats of the current results and timing noise.
+    assert json.loads(lines[60])["differs_from_current_results"] == "nothing"
+    assert json.loads(lines[58])["differs_from_current_results"] == {"alpha": {"vias": 2}}
+    assert json.loads(lines[59])["hypothesis"] == "nothing to try in 59"
+    # Old attempts shrink to the mechanism and its outcome. An old idle cycle names no mechanism.
+    assert json.loads(lines[1]).keys() == {"iteration", "paths", "feedback", "hypothesis"}
+    assert json.loads(lines[1])["hypothesis"].endswith("[...]")
+    assert json.loads(lines[2]) == {"iteration": 2, "feedback": "No patch proposed"}
+
+    long = worker._ledger([attempt(cycle) for cycle in range(1, 2001)], current)
+    assert len(long.encode()) <= worker._MAX_EVIDENCE + 2048
+    assert "older attempts omitted]" in long and '"iteration": 2000,' in long and '"iteration": 1,' not in long
+    assert worker._ledger([], current) == "No earlier attempt is on record.\n"

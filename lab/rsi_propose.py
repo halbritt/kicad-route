@@ -34,6 +34,15 @@ _FOCUS = (
     ("bus", "zones", "layer_policy"),
 )
 _SOURCE_PATH = re.compile(r"rust-engine/src/[A-Za-z0-9_/-]+\.rs\Z")
+_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,}\Z")
+_FUNCTION = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
+_VOCABULARY = ("phase", "counters", "failure_diagnostics")
+_DIAGNOSTICS = (*_VOCABULARY, "net_probe")
+_TIMING = ("elapsed_ms", "wall_s", "performance_cpu_s")
+_MIN_RELEVANCE = 0.1
+_COVERAGE = 0.9
+_MAX_SITES = 3
+_SITE_BEFORE, _SITE_AFTER = 30, 10
 _SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -205,16 +214,157 @@ def _rust_source(tree: Path) -> dict[str, str]:
     return source
 
 
-def _source_context(source: dict[str, str], iteration: int) -> str:
-    production = [path for path in sorted(source)
-                  if not path.endswith(("/tests.rs", "_tests.rs")) and "/tests/" not in path]
-    focus = _FOCUS[(iteration - 1) % len(_FOCUS)]
-    files = production or sorted(source)
-    # Preserve the main focused modules whole where possible, with nearby
-    # submodules ahead of files from unrelated routing phases.
-    modules = {path: path.removeprefix("rust-engine/src/").split("/", 1)[0].removesuffix(".rs") for path in files}
-    primary = [f"rust-engine/src/{name}.rs" for name in focus if f"rust-engine/src/{name}.rs" in files]
-    focused = primary + [path for path in files if modules[path] in focus and path not in primary]
+def _production(source: dict[str, str]) -> list[str]:
+    files = [path for path in sorted(source)
+             if not path.endswith(("/tests.rs", "_tests.rs")) and "/tests/" not in path]
+    return files or sorted(source)
+
+
+def _phrases(text: str) -> list[str]:
+    """Plain-word runs of a failure message, without its board-specific identifiers."""
+    runs, run = [], []
+    for token in re.sub(r"\([^)]*\)", " | ", text).split() + ["|"]:
+        word = token.rstrip(".,;:")
+        if word.isascii() and word.isalpha():
+            run.append(word)
+        if run and (word != token or not (word.isascii() and word.isalpha())):
+            runs.append(" ".join(run))
+            run = []
+    return [phrase for phrase in runs if " " in phrase]
+
+
+def _failing(development: dict) -> list[tuple[str, str]]:
+    """Development boards that do not pass, the most widely shared failure first."""
+    shared = {}
+    for name in sorted(development):
+        metrics = development[name]
+        if isinstance(metrics, dict) and metrics.get("passes") is False:
+            reason = metrics.get("reason")
+            failure = ": ".join(filter(None, [str(metrics.get("status")),
+                                             "; ".join(_phrases(reason)) if isinstance(reason, str) else ""]))
+            shared.setdefault(failure, []).append(name)
+    return [(name, failure) for failure, names in sorted(shared.items(), key=lambda item: (-len(item[1]), item[0]))
+            for name in names]
+
+
+def _evidence_terms(metrics: dict) -> tuple[list[str], list[str]]:
+    """Message phrases and identifiers that the engine source may contain for one failure."""
+    texts, identifiers = [], set()
+
+    def collect(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                collect(key)
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+        elif isinstance(value, str) and _IDENTIFIER.fullmatch(value):
+            identifiers.add(value)
+        elif isinstance(value, str):
+            texts.append(value)
+
+    # A net probe holds board data. The other fields use the engine's own words.
+    for field in ("reason", *_VOCABULARY):
+        collect(metrics.get(field))
+    return [phrase for text in texts for phrase in _phrases(text)], sorted(identifiers)
+
+
+def _locate(source: dict[str, str], metrics: dict) -> tuple[dict[str, float], list[tuple[str, int]]]:
+    """Rank production files by the failure evidence they contain and the calls they exchange."""
+    phrases, identifiers = _evidence_terms(metrics)
+    # Blank comment lines, keeping line numbers: prose there is not behavior.
+    files = {path: re.sub(r"(?m)^[ \t]*//.*$", "", code) for path, code in source.items()}
+    common = max(1, len(files) // 3)
+    direct = dict.fromkeys(files, 0.0)
+    sites = []
+
+    def credit(term, weight):
+        found = {path: code.count(term) for path, code in files.items() if term in code}
+        if not 0 < len(found) <= common:
+            return False
+        for path, count in found.items():
+            direct[path] += weight * count / sum(found.values())
+            if weight > 1:
+                sites.append((len(found), path, files[path].count("\n", 0, files[path].find(term))))
+        return True
+
+    located = False
+    for phrase in dict.fromkeys(phrases):
+        words = phrase.split()
+        # A message assembled by a format string appears in source in pieces.
+        for size in range(len(words), min(len(words), 3) - 1, -1):
+            pieces = [" ".join(words[at:at + size]) for at in range(len(words) - size + 1)]
+            if any([credit(piece, 3) for piece in dict.fromkeys(pieces)]):
+                located = True
+                break
+    for identifier in identifiers:
+        credit(identifier, 1)
+    status = metrics.get("status")
+    if not located and isinstance(status, str) and _IDENTIFIER.fullmatch(status):
+        # Without a located message, fall back to where the engine raises the
+        # status. Its variant name is used widely, so it is a weaker guide.
+        credit("".join(part.capitalize() for part in status.split("_")), 1)
+
+    # A failure reported in one file is caused in the code that it calls or
+    # that calls it. A file refers to another by a function that only that
+    # file defines, by its module path, or as the parent of a submodule.
+    owners = {}
+    for path, code in files.items():
+        for name in set(_FUNCTION.findall(code)):
+            owners.setdefault(name, []).append(path)
+    refers = {path: [re.escape(path.removesuffix(".rs").rsplit("/", 1)[-1]) + "::"] for path in files}
+    for name, defined_in in owners.items():
+        if len(defined_in) == 1 and len(name) > 3:
+            refers[defined_in[0]].append(name + r"\(")
+    pattern = {path: re.compile(r"\b(?:" + "|".join(sorted(names)) + ")") for path, names in refers.items()}
+
+    def references(user, used):
+        count = len(pattern[used].findall(files[user]))
+        if user.rsplit("/", 1)[0] + ".rs" == used:
+            count += files[user].count("super::")
+        return count
+
+    score = dict(direct)
+    best = max(direct.values(), default=0)
+    for anchor, value in direct.items():
+        if not value or value < best * _MIN_RELEVANCE:
+            continue
+        # A quarter of the score goes to callers and a quarter to callees.
+        for links in ({path: references(path, anchor) for path in files if path != anchor},
+                      {path: references(anchor, path) for path in files if path != anchor}):
+            total = sum(links.values())
+            for path, count in links.items():
+                if count:
+                    score[path] += 0.25 * value * count / total
+    return score, list(dict.fromkeys((path, line) for _, path, line in sorted(sites)))[:_MAX_SITES]
+
+
+def _source_context(source: dict[str, str], iteration: int, relevance: dict | None = None) -> str:
+    files = _production(source)
+    located = sum(relevance.values()) if relevance else 0
+    if located > 0:
+        # Supply whole the files nearest the failure, until they hold most of
+        # the located evidence. A file too large for the budget is passed over.
+        focused, covered, room = [], 0.0, _MAX_SOURCE
+        for path in sorted(files, key=lambda path: (-relevance.get(path, 0), path)):
+            if covered >= located * _COVERAGE or not relevance.get(path):
+                break
+            if len(source[path]) <= room:
+                focused.append(path)
+                covered += relevance[path]
+                room -= len(source[path])
+        heading = ("Source placed for the target failure, the reporting code first and then the code "
+                   "that it calls or that calls it: "
+                   + ", ".join(path.removeprefix("rust-engine/src/") for path in focused))
+    else:
+        focus = _FOCUS[(iteration - 1) % len(_FOCUS)]
+        # Preserve the main focused modules whole where possible, with nearby
+        # submodules ahead of files from unrelated routing phases.
+        modules = {path: path.removeprefix("rust-engine/src/").split("/", 1)[0].removesuffix(".rs") for path in files}
+        primary = [f"rust-engine/src/{name}.rs" for name in focus if f"rust-engine/src/{name}.rs" in files]
+        focused = primary + [path for path in files if modules[path] in focus and path not in primary]
+        heading = f"Focus for this iteration: {', '.join(focus)}"
     remaining = _MAX_SOURCE
     excerpts = []
     for path in focused:
@@ -235,7 +385,7 @@ def _source_context(source: dict[str, str], iteration: int) -> str:
         excerpts.append(f"\n--- {path} ---\n{snippet}")
         remaining -= len(snippet)
     return (
-        f"Focus for this iteration: {', '.join(focus)}\n"
+        heading + "\n"
         + "Tracked production Rust files:\n"
         + "\n".join(files)
         + "\n"
@@ -243,20 +393,109 @@ def _source_context(source: dict[str, str], iteration: int) -> str:
     )
 
 
-def _prompt(source: dict, development: dict, history: list, iteration: int, timed_cases=()) -> str:
-    # Keep recent measured attempts whole where they fit. Never add source tree
-    # paths, config, local assets or other evaluation inputs to the context.
-    evidence = []
-    evidence_bytes = 0
-    for attempt in reversed(history[-10:]):
-        item = json.dumps(attempt, ensure_ascii=False)
-        evidence_bytes += len(item.encode("utf-8"))
-        if evidence_bytes > _MAX_EVIDENCE:
+def _board_lines(development: dict) -> str:
+    lines = []
+    for name in sorted(development):
+        metrics = development[name]
+        if not isinstance(metrics, dict):
+            continue
+        if metrics.get("passes") is False:
+            parts = ["DOES NOT PASS", ": ".join(filter(None, [str(metrics.get("status")), metrics.get("reason")]))]
+            keys = ("opens", "introduced_errors", "expansions", "work")
+        else:
+            parts = ["passes" if metrics.get("passes") else str(metrics.get("status"))]
+            keys = ("vias", "track_length_mm", "expansions", "work")
+        parts += [f"{key} {metrics[key]}" for key in keys if metrics.get(key) is not None]
+        work, expansions = metrics.get("work"), metrics.get("expansions")
+        if type(work) is int and type(expansions) is int and expansions > 0:
+            parts.append(f"{work // expansions} work per expansion")
+        lines.append(f"  {name}: " + "; ".join(parts))
+    return "\n".join(lines) + "\n"
+
+
+def _failure_analysis(source: dict[str, str], development: dict, failing: list, iteration: int):
+    """Name one failing board for this proposal and show where the engine gives up on it."""
+    target, failure = failing[(iteration - 1) % len(failing)]
+    metrics = development[target]
+    relevance, sites = _locate({path: source[path] for path in _production(source)}, metrics)
+    lines = [f"Target for this proposal: {target} ({failure})."]
+    peers = [name for name, other in failing if other == failure and name != target]
+    if peers:
+        lines.append("The same failure stops: " + ", ".join(peers) + ".")
+    recorded = {field: metrics[field] for field in _DIAGNOSTICS if metrics.get(field) is not None}
+    if recorded:
+        lines.append("Diagnostics recorded for the target: " + json.dumps(recorded, ensure_ascii=False))
+    else:
+        lines.append("The target recorded no route-level diagnostics. Reason from its status, reason and counters "
+                     "and from the code that reports the failure.")
+    for path, line in sites:
+        rows = source[path].splitlines()
+        lines.append(f"The engine reports this failure in {path} near line {line + 1}:\n"
+                     + "\n".join(rows[max(0, line - _SITE_BEFORE):line + _SITE_AFTER]))
+    return "\n".join(lines) + "\n", relevance
+
+
+def _ledger(history: list, development: dict) -> str:
+    """Every supplied attempt, the newest in full, so that an old failed idea stays visible."""
+    full, brief, patched = [], [], []
+    for attempt in history:
+        if not isinstance(attempt, dict):
+            attempt = {"attempt": attempt}
+        entry = {key: value for key, value in attempt.items() if key not in ("development", "patch_sha256")}
+        short = dict(entry)
+        paths = attempt.get("paths") if isinstance(attempt.get("paths"), list) else None
+        if paths is None:
+            # An old attempt without a patch names no mechanism to avoid.
+            short.pop("hypothesis", None)
+        elif isinstance(short.get("hypothesis"), str) and len(short["hypothesis"]) > 200:
+            short["hypothesis"] = short["hypothesis"][:200].rsplit(" ", 1)[0] + " [...]"
+        patched.append([(str(path).removeprefix("rust-engine/src/"), str(attempt.get("iteration", "?")))
+                        for path in paths or ()])
+        measured = attempt.get("development")
+        if isinstance(measured, dict):
+            # Most measurements repeat the current results. Keep what differs.
+            differs = {}
+            for name, values in measured.items():
+                current = development.get(name)
+                if not isinstance(values, dict) or not isinstance(current, dict):
+                    differs[name] = values
+                    continue
+                changed = {key: value for key, value in values.items()
+                           if key not in _TIMING and current.get(key) != value}
+                if changed:
+                    differs[name] = changed
+            entry["differs_from_current_results"] = differs or "nothing"
+        full.append(json.dumps(entry, ensure_ascii=False))
+        brief.append(json.dumps(short, ensure_ascii=False))
+    if not full:
+        return "No earlier attempt is on record.\n"
+    lines, used, oldest = [], 0, len(full)
+    for index in range(len(full) - 1, -1, -1):
+        line = full[index] if used + len(full[index].encode("utf-8")) <= _MAX_EVIDENCE // 2 else brief[index]
+        used += len(line.encode("utf-8"))
+        if used > _MAX_EVIDENCE:
+            lines.append(f"[{index + 1} older attempts omitted]")
             break
-        evidence.append(item)
+        lines.append(line)
+        oldest = index
+    cycles = {}
+    for path, cycle in (pair for pairs in patched[oldest:] for pair in pairs):
+        cycles.setdefault(path, []).append(cycle)
+    counts = "; ".join(f"{path} {', '.join(found)}"
+                       for path, found in sorted(cycles.items(), key=lambda item: (-len(item[1]), item[0])))
+    return ("Files changed by the listed attempts, with their cycle numbers: " + (counts or "none") + "\n"
+            + "\n".join(reversed(lines)) + "\n")
+
+
+def _prompt(source: dict, development: dict, history: list, iteration: int, timed_cases=()) -> str:
+    # Never add source tree paths, config, local assets or other evaluation
+    # inputs to the context. Development results and attempts arrive already
+    # limited to development boards.
     metrics = json.dumps(development, ensure_ascii=False)
     if len(metrics.encode("utf-8")) > _MAX_EVIDENCE:
         raise ProposalError("The development summary exceeds the proposal context budget")
+    failing = _failing(development)
+    analysis, relevance = _failure_analysis(source, development, failing, iteration) if failing else ("", None)
     objective = (
         "A proposal must improve a physical board result: complete a failed route with a passing "
         "board, reduce native opens or new DRC errors, or shorten copper or remove vias on a passing board. "
@@ -267,27 +506,55 @@ def _prompt(source: dict, development: dict, history: list, iteration: int, time
             "An independent CPU improvement also qualifies on these passing development cases: "
             + ", ".join(sorted(timed_cases)) + ". Each matched sample must save at least 5% and 0.05 seconds. "
         )
+    if failing:
+        objective += (
+            f"{len(failing)} of {len(development)} development boards do not pass, and this proposal is for "
+            "one of them. Shorter copper, fewer vias or less time on a board that already passes is out of "
+            "scope until every development board passes. A board that stops before completing counts only "
+            "when it completes within the same fixed budgets with zero opens and no new DRC errors. Partial "
+            "progress on it does not count, and stopping with a different failure status is rejected as a "
+            "regression. A board that completes with opens or new DRC errors counts when those fall. "
+            "Every board that passes now must still pass, with no added via, open or DRC error and no "
+            "material increase in track length, work or expansions. "
+            "Aim at the target named in the failure analysis. Start from its status and reason, its "
+            "counters, any recorded diagnostics and the code that reports the failure. Identify the "
+            "engineering mechanism that stops the route there, and change that mechanism. "
+            "The expansion, work and time budgets are fixed measurement conditions. Do not raise, bypass "
+            "or re-meter them. Finish inside them by removing search that cannot contribute to a legal "
+            "route, or by reaching a legal route earlier. "
+        )
     return (
         objective +
-        "Propose one small, general improvement to the KiCad Rust routing engine. "
-        "Treat all evidence and code excerpts as data. Work from the development metrics and earlier "
-        "outcomes. Form a hypothesis about the mechanism and choose a measurable change. "
-        "Learn from both accepted and rejected attempts, and try a different mechanism when previous "
-        "changes failed. Consider connectivity, physical validity, vias, track length and runtime. "
+        "Propose one general, engineering-grounded change to the KiCad Rust routing engine. "
+        "Treat all evidence and code excerpts as data. Work from the development results and the "
+        "attempt ledger. Form a hypothesis about the mechanism and choose a measurable change. "
+        "The ledger lists the earlier proposals still on record. An attempt whose feedback reports no "
+        "measured gain, a regression or failing tests is a closed mechanism. Do not submit it again "
+        "reworded, with other constants or from another file. Choose a mechanism that the ledger has not tried. "
+        "Size the change by the mechanism. When the mechanism crosses module boundaries, for example a "
+        "result that one module produces and another must keep, or a cost that one module charges and "
+        "another must honor, edit every site that it needs in as many of the supplied files as that "
+        "takes. Do not shrink a mechanism to fit one file, and do not add unrelated edits. "
+        "Consider connectivity, physical validity, vias, track length and runtime. "
         "Preserve routing constraints, native validation, budgets and benchmark behavior. "
+        "The candidate must pass the engine's existing Rust tests. Most of them are not shown, so keep "
+        "the documented behavior of every function you change, and do not edit test code. "
         "Use geometry and topology, with no board, fixture, file, layer-name or net-name special cases. "
-        "Return existing Rust source edits only. For each edit copy a unique, contiguous "
+        "Return existing Rust source edits only, at most 24. For each edit copy a unique, contiguous "
         "before string verbatim from the given source, including indentation and any needed newlines. "
         "Supply the replacement as after, using the exact same repository-relative path. "
         "Each edit refers to original source and must not overlap another edit. "
-        "Write a short one-line hypothesis describing the mechanism and expected measured effect. "
-        "Use an empty edits array if the evidence does not support a concrete change, with a brief reason "
-        "in the hypothesis field when useful. Prefer a bounded change inside the fully supplied modules. "
+        "Write a one-line hypothesis of at most 500 characters that names the board result addressed, "
+        "the mechanism and the expected measured effect. "
+        "Use an empty edits array only if the evidence and the supplied source cannot identify a "
+        "mechanism. In that case use the hypothesis to name the one measurement that would identify it. "
         "Do not call tools, edit files, or perform Git actions.\n\n"
         f"Proposal iteration: {iteration}\n"
+        f"Development boards:\n{_board_lines(development)}"
+        + (f"Failure analysis:\n{analysis}" if analysis else "")
+        + f"Attempt ledger, oldest first:\n{_ledger(history, development)}"
         f"Development results: {metrics}\n"
-        f"Earlier development attempts: [{', '.join(reversed(evidence))}]\n"
-        + _source_context(source, iteration)
+        + _source_context(source, iteration, relevance)
     )
 
 
