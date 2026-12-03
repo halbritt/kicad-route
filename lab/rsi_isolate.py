@@ -5,7 +5,7 @@ import shutil
 import subprocess
 
 
-def candidate_env(argv, *, tree, workdir, cache=None, executable=None):
+def candidate_env(argv, *, tree, workdir, cache=None, executable=None, bridge=None):
     """Mount only the toolchain, committed source, scratch, and optional Cargo target."""
     tree = Path(tree).resolve(strict=True)
     workdir = Path(workdir).resolve(strict=True)
@@ -47,6 +47,8 @@ def candidate_env(argv, *, tree, workdir, cache=None, executable=None):
                     "--setenv", "CARGO_BUILD_JOBS", os.environ.get("CARGO_BUILD_JOBS", "2")])
     elif Path(exe).is_absolute() and not Path(exe).is_relative_to(tree) and not Path(exe).is_relative_to("/usr"):
         cmd.extend(["--ro-bind", exe, exe])
+    if bridge is not None:
+        cmd.extend(["--ro-bind", str(bridge), str(bridge)])
     cmd.extend(["--ro-bind", str(tree), str(tree), "--bind", str(workdir), str(workdir),
                 "--chdir", str(workdir), "--setenv", "HOME", "/tmp/home", "--setenv", "PATH", path,
                 "--setenv", "LC_ALL", "C.UTF-8", "--setenv", "TZ", "UTC",

@@ -178,6 +178,7 @@ def promote(root, state, row):
         git(store, "update-ref", state["ref"], row["candidate"], row["base"])
     elif current != row["candidate"]:
         raise RuntimeError("campaign ref diverged during promotion; inspect state and revisions.git")
+    state.pop("research", None)
     state.update(incumbent=row["candidate"], baseline=row["candidate_baseline"])
     return finish(root, state, row, "accepted", row["reason"])
 
@@ -193,6 +194,8 @@ def recover(root, state, config, evaluator):
             return finish(root, state, row, "errored", "evaluation inputs changed before promotion recovery")
         return promote(root, state, row)
     if row.get("finished"):
+        if row.get("status") == "research":
+            state["research"] = row["research"]
         state.update(active=None, last=row["iteration"])
         write(root / "state.json", state)
         return row
@@ -209,8 +212,59 @@ def development_summary(metrics, names):
     # large lists of repeated findings. Supply measured quantities and causes.
     fields = ("status", "complete", "passes", "reason", "opens", "introduced_errors",
               "introduced_by_type", "geometry_ok", "vias", "track_length_mm", "track_segments",
-              "work", "expansions", "elapsed_ms", "wall_s", "phase", "counters", "performance_cpu_s")
+              "work", "expansions", "elapsed_ms", "wall_s", "phase", "counters", "performance_cpu_s", "net_probe")
     return {name: {k: metrics[name][k] for k in fields if k in metrics[name]} for name in sorted(names)}
+
+
+def proposal_evidence(metrics, names, measurement):
+    development = development_summary(metrics, names)
+    for name, row in development.items():
+        directory = measurement.with_suffix("") / name
+        if row.get("passes") is False and (directory / "native/operation.json").is_file():
+            from rsi_diagnostics import failure_diagnostics
+            row["failure_diagnostics"] = failure_diagnostics(directory)
+    return development
+
+
+def clean_probe(probe):
+    return (probe["status"] == "complete" and probe["geometry_ok"] is True
+            and probe["introduced_errors"] == 0 and type(probe["opens"]) is int
+            and 0 <= probe["opens"] <= probe["input_opens"])
+
+
+def probe_gain(previous, candidate, names):
+    """Retain clean additional connections on comparable scoped development runs."""
+    gains = []
+    for name in sorted(names):
+        old = previous[name].get("net_probe")
+        new = candidate[name].get("net_probe")
+        if not old:
+            continue
+        if not new or not old["request_sha256"] or (
+            old["nets"], old["request_sha256"], old["input_opens"]
+        ) != (new["nets"], new["request_sha256"], new["input_opens"]):
+            return ""
+        if not clean_probe(new):
+            if clean_probe(old):
+                return ""
+            continue
+        before = old["opens"] if clean_probe(old) else old["input_opens"]
+        if new["opens"] > before:
+            return ""
+        if new["opens"] < before:
+            gains.append(f'{name}: {before} to {new["opens"]} whole-board opens on the net probe')
+    return ". ".join(gains)
+
+
+class SuppliedPatch:
+    def __init__(self, path, base):
+        self.patch = path.read_text()
+        self.base = base
+
+    def propose(self, tree, options, development, history, out):
+        if git(tree, "rev-parse", "HEAD") != self.base:
+            raise Rejected("supplied patch base differs from current incumbent")
+        return self.patch
 
 
 def for_proposer(root, iteration, names):
@@ -269,6 +323,7 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
             baseline = measured(evaluator, tree, config, out, "baseline", base, inputs)
             state["baseline"] = str((out / "baseline.json").relative_to(root))
             state["anchor"] = state["baseline"]
+            state.pop("research", None)
             write(root / "state.json", state)
         else:
             baseline = cached["metrics"]
@@ -276,7 +331,19 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         row["anchor"] = state["anchor"]
         if baseline_only:
             return finish(root, state, row, "baseline", "incumbent measured")
-        development = development_summary(baseline, row["development"])
+        research = state.get("research", {})
+        if research.get("inputs") != inputs or research.get("base") != base:
+            research = {}
+        parent = base
+        proposal_metrics = baseline
+        measurement = root / state["baseline"]
+        if research and number % 4 and not isinstance(proposer, SuppliedPatch):
+            parent = research["candidate"]
+            git(tree, "checkout", "--quiet", "--detach", parent)
+            measurement = root / research["measurement"]
+            proposal_metrics = read(measurement)["metrics"]
+        row["parent"] = parent
+        development = proposal_evidence(proposal_metrics, row["development"], measurement)
         options = {k: config[k] for k in ("codex_profile", "proposal_timeout_seconds") if k in config}
         options["iteration"] = number
         options["timed_development"] = [name for name in sorted(development)
@@ -288,8 +355,8 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         hypothesis = proposal_dir / "hypothesis.json"
         if hypothesis.is_file():
             row["hypothesis"] = read(hypothesis)["hypothesis"]
-        if git(tree, "status", "--porcelain") or git(tree, "rev-parse", "HEAD") != base:
-            raise RuntimeError("proposal generator changed the incumbent checkout")
+        if git(tree, "status", "--porcelain") or git(tree, "rev-parse", "HEAD") != parent:
+            raise RuntimeError("proposal generator changed the proposed base checkout")
         if patch is None or not patch.strip():
             row["feedback"] = "No patch proposed"
             return finish(root, state, row, "no-change", "proposer supplied no patch")
@@ -303,7 +370,7 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         row["tree"] = git(tree, "write-tree")
         for previous in past(root, number):
             if (previous.get("tree") == row["tree"] and previous.get("base") == base
-                    and previous.get("inputs") == inputs and previous["status"] in ("accepted", "rejected")):
+                    and previous.get("inputs") == inputs and previous["status"] in ("accepted", "rejected", "research")):
                 row["feedback"] = f'already measured in cycle {previous["iteration"]}'
                 return finish(root, state, row, "no-change", row["feedback"])
         git(tree, "-c", "user.name=Router lab", "-c", "user.email=router-lab@localhost",
@@ -320,7 +387,21 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
             {k: baseline[k] for k in development}, {k: candidate[k] for k in development}, development_cases)
         better, reason = evaluator.compare(baseline, candidate, config["cases"])
         if not better:
-            raise Rejected(reason)
+            reference = read(root / research["measurement"])["metrics"] if research else baseline
+            gain = probe_gain(reference, candidate, development)
+            if not gain:
+                raise Rejected(reason)
+            for protected in (baseline, read(root / state["anchor"])["metrics"]):
+                safe, _ = evaluator.compare(protected, candidate, config["cases"], require_gain=False)
+                if not safe:
+                    raise Rejected(reason)
+            # Keep the measured source reachable independently of the incumbent.
+            git(store, "fetch", "--no-tags", tree, f'+{row["candidate"]}:refs/rsi/research')
+            row["research"] = {"base": base, "inputs": inputs, "candidate": row["candidate"],
+                               "measurement": str((out / "candidate.json").relative_to(root))}
+            state["research"] = row["research"]
+            row["feedback"] = gain
+            return finish(root, state, row, "research", gain)
         if state["baseline"] != state["anchor"]:
             anchor = read(root / state["anchor"])
             if anchor["inputs"] != inputs:
@@ -391,6 +472,8 @@ def status(config):
     if state["baseline"]:
         lines.append(f'Baseline {root / state["baseline"]}')
         lines.append(f'Initial measurements for these inputs {root / state["anchor"]}')
+    if research := state.get("research"):
+        lines.append(f'Research parent {research["candidate"]} (development net probes)')
     if state["last"]:
         out = run_dir(root, state["last"])
         last = read(out / "result.json")
@@ -402,7 +485,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("once").add_argument("--baseline-only", action="store_true")
+    once_cmd = commands.add_parser("once")
+    mode = once_cmd.add_mutually_exclusive_group()
+    mode.add_argument("--baseline-only", action="store_true")
+    mode.add_argument("--patch", type=Path, help="measure an existing engine patch through the same gates")
+    once_cmd.add_argument("--patch-base", help="full incumbent commit the supplied patch was built against")
     commands.add_parser("status")
     args = parser.parse_args()
     try:
@@ -412,7 +499,10 @@ def main():
             return 0
         import rsi_eval
         import rsi_propose
-        result = once(config, rsi_eval, rsi_propose, args.baseline_only)
+        if bool(args.patch) != bool(args.patch_base):
+            parser.error("--patch and --patch-base must be supplied together")
+        proposer = SuppliedPatch(args.patch, args.patch_base) if args.patch else rsi_propose
+        result = once(config, rsi_eval, proposer, args.baseline_only)
         print(f'{result.get("iteration", "-")} {result["status"]}: {result["reason"]}')
         return 1 if result["status"] == "errored" else 0
     except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as error:

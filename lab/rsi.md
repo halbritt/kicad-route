@@ -1,6 +1,6 @@
 # Continuous improvement of the Rust router
 
-Each cycle starts with the campaign's current router revision. A subscription
+The controller keeps a measured incumbent router and can also explore from a development candidate. A subscription
 worker reads selected Rust source, development-board measurements and recent
 attempts. It returns a hypothesis and a small change to existing Rust code, or
 records that it has no change to propose. The controller builds proposed code
@@ -100,6 +100,39 @@ reproducible physical grade. The stored incumbent samples and candidate
 samples come from separate measurement batches. Internal work counters or
 shared-host wall time alone cannot earn promotion. Inspect inherited DRC errors before using any benchmark
 board for hardware work.
+
+## Explore unfinished boards
+
+Set `"development_probe_nets": 4` to measure a repeatable group of open nets on
+each failed, unrestricted development board. The controller matches the input
+KiCad ratsnest endpoints to native net IDs, ranks the nets by open connections
+and samples across that ranking. It skips names that could select additional
+nets. Each probe starts from the original board with its project, protected
+copper, clearances and normal limits. The independent grader counts opens and
+new DRC findings across the entire saved board. Inspect `net-probe/metrics.json`
+under the case. A failed probe has no saved-board measurements.
+
+A candidate with fewer opens on these matched probes, unchanged geometry and
+zero introduced findings can become a research parent if it preserves the
+incumbent and original full-board protections and keeps every previously clean
+probe at least as connected. Three cycles out of four can work from this
+parent. Every fourth cycle starts fresh from the incumbent. Only the existing
+full-board comparison can advance the campaign's incumbent. The report lists
+probe measurements separately from complete-board outcomes.
+
+To use a reviewed native KiCad bridge with a campaign seeded from an older
+engine, set `native_bridge` to the absolute path of `tools/rust_engine_kicad.py`.
+The evaluator pins its bytes for the run, mounts that file read-only, and
+remeasures the incumbent when the bridge changes.
+
+Use an engineer's source patch as the proposal for one cycle with:
+
+```sh
+/usr/bin/python3 lab/rsi.py --config "$cfg" once --patch change.patch --patch-base "$incumbent"
+```
+
+Use the full incumbent commit printed by `status`. The patch follows the usual
+source restrictions, Rust tests and development and holdout measurements.
 
 ## Compare with stock KRT
 

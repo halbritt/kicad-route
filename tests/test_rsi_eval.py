@@ -225,3 +225,16 @@ def test_native_resource_rejection_is_distinct_from_a_crash(tmp_path):
     run["exit_code"] = -11
     with pytest.raises(RuntimeError, match="no structured native result"):
         evaluator._native_result(operation, run, source, request, routed, "engine", {})
+
+
+def test_net_probe_uses_only_unambiguous_input_connections():
+    names = ["A", "/nested/A", "/B", "C*", "!fault", "/D", "/E", "/F"]
+    req = {"nets": [{"id": i, "name": n} for i, n in enumerate(names, 1)],
+           "pads": [{"id": n, "net": i} for i, n in enumerate(names, 1)]}
+    links = [{"items": [{"uuid": n}]} for i, n in enumerate(names, 1) for _ in range(i)]
+    assert evaluator.probe_scope(req, {"unconnected_items": links}, 32) == ["/nested/A", "/B", "/D", "/E", "/F"]
+    assert evaluator.probe_scope(req, {"unconnected_items": list(reversed(links))}, 2) == ["/B", "/E"]
+    assert evaluator.probe_scope(req, {"unconnected_items": []}, 4) == []
+    for size in (-1, True, 33):
+        with pytest.raises(ValueError):
+            evaluator.probe_size({"development_probe_nets": size})

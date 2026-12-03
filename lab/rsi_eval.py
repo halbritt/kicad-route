@@ -132,6 +132,32 @@ def _case_inputs(case, timeout_ms, performance_repeats=0):
     return fields, identity
 
 
+def probe_size(config):
+    count = config.get("development_probe_nets", 0)
+    if type(count) is not int or not 0 <= count <= 32:
+        raise ValueError("development_probe_nets must be an integer between 0 and 32")
+    return count
+
+
+def probe_scope(request, drc, count):
+    """Sample open nets across fanouts using only the untouched input board."""
+    names = {n["id"]: n["name"] for n in request["nets"] if n["id"]}
+    items = {item["id"]: names[item["net"]] for field in ("pads", "tracks", "vias", "zones")
+             for item in request.get(field, []) if item.get("net") in names}
+    opens = Counter()
+    for link in drc["unconnected_items"]:
+        endpoints = {items[e["uuid"]] for e in link["items"] if e["uuid"] in items}
+        if len(endpoints) == 1:
+            opens[endpoints.pop()] += 1
+    # Native filters also match a leaf name. Skip ambiguous names and glob
+    # metacharacters so the declared scope is exactly the scope being routed.
+    leaves = {n.rsplit("/", 1)[-1] for n in names.values() if "/" in n}
+    ranked = sorted((n for n in opens if n and n not in leaves and not n.startswith(("-", "!", "\\"))
+                     and not any(c in n for c in "*?[")), key=lambda n: (opens[n], n))
+    size = min(count, len(ranked))
+    return [ranked[(2 * i + 1) * len(ranked) // (2 * size)] for i in range(size)]
+
+
 def evaluation_inputs(config: dict) -> dict:
     """Return current case and grading identities for baseline reuse."""
     import pcbnew
@@ -151,8 +177,10 @@ def evaluation_inputs(config: dict) -> dict:
             or not set(selected) <= development or len(set(selected)) != len(selected)):
         raise ValueError("performance_cases must name distinct development cases")
     return {
+        "development_probe_nets": probe_size(config),
         "cases": [_case_inputs(case, timeout_ms, repeats if case["name"] in selected else 0)[1]
                   for case in cases],
+        "native_bridge_sha256": _sha(_absolute(config["native_bridge"])) if config.get("native_bridge") else None,
         "evaluator_sha256": _sha(Path(__file__)),
         "isolate_sha256": _sha(Path(__file__).with_name("rsi_isolate.py")),
         "bench_sha256": _sha(_absolute(config["bench_dir"]) / "bench.py"),
@@ -409,6 +437,13 @@ def evaluate(tree: Path, config: dict, out: Path) -> dict:
     shutil.copy2(built_engine, engine)
     engine_sha = _sha(engine)
     bridge = tree / "tools/rust_engine_kicad.py"
+    shared_bridge = None
+    if inputs["native_bridge_sha256"]:
+        shared_bridge = out / "rust_engine_kicad.py"
+        shutil.copyfile(_absolute(config["native_bridge"]), shared_bridge)
+        if _sha(shared_bridge) != inputs["native_bridge_sha256"]:
+            raise RuntimeError("native bridge changed during staging")
+        bridge = shared_bridge
     _write(out / "build.json", {"revision": revision, "engine_sha256": engine_sha,
                                "bridge_sha256": _sha(bridge), **build})
     timeout_s = config.get("grade_timeout_s", 120)
@@ -436,7 +471,7 @@ def evaluate(tree: Path, config: dict, out: Path) -> dict:
         if measure_cpu:
             command = ["/usr/bin/python3", "-I", "-c", CHILD_CPU_TIMER, native / "engine.log", *command]
             log = case_out / "cpu.log"
-        argv = candidate_env(command, tree=tree, workdir=native, executable=engine)
+        argv = candidate_env(command, tree=tree, workdir=native, executable=engine, bridge=shared_bridge)
         route = bench.run(argv, log, cwd=native, timeout=route_timeout / 1000 + 30)
         try:
             for path, sha in frozen.items():
@@ -463,6 +498,19 @@ def evaluate(tree: Path, config: dict, out: Path) -> dict:
     for case, identity in zip(config["cases"], inputs["cases"], strict=True):
         case_out = out / case["name"]
         metrics, input_grade, _ = run_case(case, identity, case_out)
+        count = inputs["development_probe_nets"]
+        if (count and case["role"] == "development" and not metrics["passes"]
+                and metrics.get("request_sha256") and "--nets" not in case.get("args", [])):
+            scope = probe_scope(_json(case_out / "native/request.json"), _json(input_grade[0]), count)
+            if scope:
+                probe = {**case, "args": [*case.get("args", []), "--nets", *scope]}
+                probe_identity = _case_inputs(probe, identity["route_timeout_ms"])[1]
+                probe_out = case_out / "net-probe"
+                partial, _, _ = run_case(probe, probe_identity, probe_out, input_grade=input_grade)
+                _write(probe_out / "metrics.json", partial)
+                metrics["net_probe"] = {key: partial[key] for key in (
+                    "status", "reason", "geometry_ok", "opens", "introduced_errors", "request_sha256")}
+                metrics["net_probe"].update(nets=scope, input_opens=len(_json(input_grade[0])["unconnected_items"]))
         samples = []
         if metrics["passes"]:
             for index in range(identity["performance_repeats"]):

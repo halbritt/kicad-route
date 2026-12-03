@@ -45,6 +45,14 @@ def report(config):
             print("\t".join(str(x) if x is not None else "—" for x in (
                 name, role, result, metric["opens"], metric["introduced_errors"], metric["vias"],
                 metric["track_length_mm"], metric["work"], stock)))
+        probes = {name: m["net_probe"] for name, m in current["metrics"].items() if "net_probe" in m}
+        if probes:
+            print("\nDevelopment net probes on the incumbent")
+            print("Board\tSelected nets\tOutcome\tInput opens\tSaved-board opens\tNew DRC")
+            for name, probe in probes.items():
+                print("\t".join(str(x) if x is not None else "—" for x in (
+                    name, ", ".join(probe["nets"]), probe["status"], probe["input_opens"],
+                    probe["opens"], probe["introduced_errors"])))
     else:
         print("No finished baseline yet.")
     print("\nRecent cycles")

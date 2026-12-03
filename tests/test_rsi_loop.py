@@ -269,3 +269,50 @@ def test_proposal_preserves_embedded_tests(lab):
     delta = rsi.git(repo, "diff") + "\n"
     rsi.git(repo, "restore", SOURCE)
     assert rsi.apply_proposal(repo, delta) == [SOURCE]
+
+
+def test_explore_from_clean_net_probe_without_promoting_it(lab, monkeypatch):
+    cfg, evaluator, proposer = lab
+    monkeypatch.setattr(rsi, "test_candidate", lambda *args: True)
+    original = evaluator.evaluate
+    def evaluate(tree, config, out):
+        result = original(tree, config, out)
+        level = int((tree / SOURCE).read_text().split("{ ")[1].split(" }")[0])
+        result["example"]["net_probe"] = {
+            "status": "complete", "request_sha256": "probe", "nets": ["N"],
+            "geometry_ok": True, "opens": 10 - level, "input_opens": 10, "introduced_errors": 0}
+        return result
+    evaluator.evaluate = evaluate
+    evaluator.compare.side_effect = lambda *args, require_gain=True: (not require_gain, "same whole boards")
+    proposer.propose.side_effect = [patch(1, 2), patch(2, 3)]
+    first = rsi.once(*lab)
+    second = rsi.once(*lab)
+    assert first["status"] == second["status"] == "research"
+    state = rsi.read(Path(cfg["state_dir"]) / "state.json")
+    assert state["incumbent"] == first["base"] == second["base"]
+    assert second["parent"] == first["candidate"]
+    assert state["research"]["candidate"] == second["candidate"]
+    assert "9 to 8" in first["reason"] and "8 to 7" in second["reason"]
+
+
+def test_net_probe_gain_requires_matched_clean_physical_result():
+    p = dict(status="complete", nets=["N"], request_sha256="p", opens=4,
+             input_opens=12, introduced_errors=0, geometry_ok=True)
+    def scores(**changes):
+        return {"dev": {"net_probe": {**p, **changes}}}
+    for mismatch in ({"request_sha256": "different"}, {"nets": ["OTHER"]},
+                     {"geometry_ok": False}, {"introduced_errors": 1}, {"opens": -1}):
+        assert not rsi.probe_gain(scores(), scores(**{"opens": 2, **mismatch}), ["dev"])
+    assert not rsi.probe_gain(scores(), scores(opens=5), ["dev"])
+    assert rsi.probe_gain(scores(status="budget_exhausted", opens=None), scores(), ["dev"])
+
+
+def test_supplied_patch_compared_against_expected_incumbent(lab, monkeypatch, tmp_path):
+    cfg, evaluator, _ = lab
+    path = tmp_path / "engine.patch"
+    path.write_text(patch())
+    monkeypatch.setattr(rsi, "test_candidate", lambda *args: True)
+    bad = rsi.once(cfg, evaluator, rsi.SuppliedPatch(path, "wrong"))
+    assert bad["status"] == "rejected"
+    good = rsi.once(cfg, evaluator, rsi.SuppliedPatch(path, bad["base"]))
+    assert good["status"] == "accepted" and len(evaluator.measurements) == 2
