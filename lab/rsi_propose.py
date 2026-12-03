@@ -37,7 +37,7 @@ _SOURCE_PATH = re.compile(r"rust-engine/src/[A-Za-z0-9_/-]+\.rs\Z")
 _IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_]{3,}\Z")
 _FUNCTION = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
 _VOCABULARY = ("phase", "counters", "failure_diagnostics")
-_DIAGNOSTICS = (*_VOCABULARY, "net_probe")
+_DIAGNOSTICS = (*_VOCABULARY, "net_probe", "frontier", "frontier_unavailable")
 _TIMING = ("elapsed_ms", "wall_s", "performance_cpu_s")
 _MIN_RELEVANCE = 0.1
 _COVERAGE = 0.9
@@ -501,6 +501,15 @@ def _prompt(source: dict, development: dict, history: list, iteration: int, time
         "board, reduce native opens or new DRC errors, or shorten copper or remove vias on a passing board. "
         "Reducing reported work or expansions alone does not qualify. Preserve the meaning of all counters. "
     )
+    if any(isinstance(m, dict) and (m.get("frontier") or m.get("net_probe")) for m in development.values()):
+        objective += (
+            "The frontier is the KiCad grade of copper at the last route-unit boundary in an exact "
+            "full-request replay. Net probes grade smaller sets of requested nets on the same board. "
+            "A candidate with fewer physical opens or fewer new findings on comparable checkpoints "
+            "can become a research parent for further changes. Preserve all other checkpoint findings, "
+            "geometry and existing completed routes. Use this measured intermediate step when a full "
+            "completion needs more than one change. The whole-board promotion test stays separate. "
+        )
     if timed_cases:
         objective += (
             "An independent CPU improvement also qualifies on these passing development cases: "
