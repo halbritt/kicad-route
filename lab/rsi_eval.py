@@ -132,11 +132,13 @@ def _case_inputs(case, timeout_ms, performance_repeats=0):
     return fields, identity
 
 
-def probe_size(config):
-    count = config.get("development_probe_nets", 0)
-    if type(count) is not int or not 0 <= count <= 32:
-        raise ValueError("development_probe_nets must be an integer between 0 and 32")
-    return count
+def probe_sizes(config):
+    value = config.get("development_probe_nets", [])
+    sizes = value if isinstance(value, list) else [value]
+    if (len(sizes) > 3 or any(type(size) is not int or not 1 <= size <= 32 for size in sizes)
+            or sizes != sorted(set(sizes))):
+        raise ValueError("development_probe_nets requires up to three increasing net counts from 1 to 32")
+    return sizes
 
 
 def probe_scope(request, drc, count):
@@ -176,8 +178,13 @@ def evaluation_inputs(config: dict) -> dict:
     if (not isinstance(selected, list) or any(not isinstance(name, str) for name in selected)
             or not set(selected) <= development or len(set(selected)) != len(selected)):
         raise ValueError("performance_cases must name distinct development cases")
+    frontier = config.get("development_frontiers", False)
+    if type(frontier) is not bool:
+        raise ValueError("development_frontiers requires a boolean")
     return {
-        "development_probe_nets": probe_size(config),
+        "frontier_observer_sha256": _sha(Path(__file__).with_name("rsi_frontier.py")) if frontier else None,
+        "frontier_bridge_sha256": _sha(Path(__file__).resolve().parents[1] / "tools/rust_engine_kicad.py") if frontier else None,
+        "development_probe_nets": probe_sizes(config),
         "cases": [_case_inputs(case, timeout_ms, repeats if case["name"] in selected else 0)[1]
                   for case in cases],
         "native_bridge_sha256": _sha(_absolute(config["native_bridge"])) if config.get("native_bridge") else None,
@@ -494,23 +501,54 @@ def evaluate(tree: Path, config: dict, out: Path) -> dict:
         metrics["input_identity"] = identity
         return metrics, input_grade, route.get("cpu_s")
 
+    observer_attempted = False
+    observer = None
     result = {}
     for case, identity in zip(config["cases"], inputs["cases"], strict=True):
         case_out = out / case["name"]
         metrics, input_grade, _ = run_case(case, identity, case_out)
-        count = inputs["development_probe_nets"]
-        if (count and case["role"] == "development" and not metrics["passes"]
+        if (inputs["frontier_observer_sha256"] and case["role"] == "development"
+                and metrics["status"] in ("work_exhausted", "budget_exhausted") and metrics["expansions"]):
+            if __package__:
+                from . import rsi_frontier
+            else:
+                import rsi_frontier
+            if not observer_attempted:
+                observer = rsi_frontier.build(tree, out, build_cache, bench, config.get("build_timeout_s", 600))
+                observer_attempted = True
+            if observer is None:
+                metrics["frontier_unavailable"] = "route-unit observer could not be built for this revision"
+            else:
+                saved, error = rsi_frontier.replay(tree, observer, case_out, metrics,
+                                                   identity["route_timeout_ms"] / 1000 + 30, bench)
+                if saved is None:
+                    metrics["frontier_unavailable"] = error
+                else:
+                    source = next((case_out / "native/input").glob("*.kicad_pcb"))
+                    partial = _grade_output(saved, source, bench, saved.parent / "grade",
+                                            timeout_s, *input_grade)
+                    _write(saved.parent / "metrics.json", partial)
+                    metrics["frontier"] = {key: partial[key] for key in (
+                        "geometry_ok", "opens", "introduced_errors", "introduced_findings", "vias", "track_length_mm")}
+        sizes = inputs["development_probe_nets"]
+        if (sizes and case["role"] == "development" and not metrics["passes"]
                 and metrics.get("request_sha256") and "--nets" not in case.get("args", [])):
-            scope = probe_scope(_json(case_out / "native/request.json"), _json(input_grade[0]), count)
-            if scope:
+            request = _json(case_out / "native/request.json")
+            input_drc = _json(input_grade[0])
+            probes = []
+            for count in sizes:
+                scope = probe_scope(request, input_drc, count)
+                if not scope or any(p["nets"] == scope for p in probes):
+                    continue
                 probe = {**case, "args": [*case.get("args", []), "--nets", *scope]}
                 probe_identity = _case_inputs(probe, identity["route_timeout_ms"])[1]
-                probe_out = case_out / "net-probe"
+                probe_out = case_out / f"net-probe-{count}"
                 partial, _, _ = run_case(probe, probe_identity, probe_out, input_grade=input_grade)
                 _write(probe_out / "metrics.json", partial)
-                metrics["net_probe"] = {key: partial[key] for key in (
+                summary = {key: partial[key] for key in (
                     "status", "reason", "geometry_ok", "opens", "introduced_errors", "request_sha256")}
-                metrics["net_probe"].update(nets=scope, input_opens=len(_json(input_grade[0])["unconnected_items"]))
+                probes.append(dict(summary, nets=scope, input_opens=len(input_drc["unconnected_items"])))
+            metrics["net_probe"] = probes
         samples = []
         if metrics["passes"]:
             for index in range(identity["performance_repeats"]):
@@ -567,7 +605,7 @@ def _performance_gain(before, after):
             f"{statistics.median(new):.3f} s (median of {repeats} matched repeats)")
 
 
-def compare(base: dict, candidate: dict, cases: list[dict], *, require_gain: bool = True) -> tuple[bool, str]:
+def compare(base: dict, candidate: dict, cases: list[dict], *, require_gain: bool = True, research: bool = False) -> tuple[bool, str]:
     """Protect every case and, by default, require a measured development gain."""
     names = {case["name"] for case in cases}
     if len(names) != len(cases) or names != base.keys() or names != candidate.keys():
@@ -587,7 +625,10 @@ def compare(base: dict, candidate: dict, cases: list[dict], *, require_gain: boo
         if after.get("performance_error"):
             return False, f"{name}: {after['performance_error']}"
         if not after["complete"]:
-            if before["status"] != after["status"]:
+            comparable_frontiers = (research and case["role"] == "development"
+                                    and before.get("frontier") and after.get("frontier")
+                                    and {before["status"], after["status"]} <= {"budget_exhausted", "work_exhausted"})
+            if before["status"] != after["status"] and not comparable_frontiers:
                 return False, f"{name}: completion/status regressed ({before['status']} to {after['status']})"
             continue
         if not before["complete"]:

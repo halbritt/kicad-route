@@ -3331,81 +3331,9 @@ def _verify_saved_connectivity(saved, before_board: Path, before_drc: dict, afte
                 raise NativeOpenConnections('native connectivity still has open connections on selected nets')
 
 
-def apply_snapshot(source: Path, plan: dict, destination: Path, *, expected_request: bytes,
-                   drc_timeout: float = 30.0, validation_report: Path | None = None,
-                   refill_state: Path | None = None, pour_area_loss: float | None = None, pour_min_spokes: int | None = None,
-                   footprint_publication=None):
-    if not math.isfinite(drc_timeout) or drc_timeout <= 0:
-        raise ValueError('drc timeout must be positive and finite')
-    if pour_area_loss is not None and (not math.isfinite(pour_area_loss) or not 0.0 <= pour_area_loss <= 100.0):
-        raise ValueError('pour area loss percentage must be finite and in 0..=100')
-    if pour_min_spokes is not None and (type(pour_min_spokes) is not int or not 0 <= pour_min_spokes <= 16):
-        raise ValueError('pour min spokes must be an integer in 0..=16')
-    if os.path.lexists(destination):
-        raise FileExistsError(f'output already exists: {destination}')
-    if validation_report is not None and os.path.lexists(validation_report):
-        raise FileExistsError(f'validation report already exists: {validation_report}')
-    if not isinstance(plan, dict) or type(plan.get('version')) is not int or plan.get('version') != RESULT_VERSION or plan.get('status') != 'complete':
-        raise ValueError('only a complete version3 Rust result can be written')
-    allowed_fields = {'version', 'source_id', 'request_sha256', 'status', 'added_tracks', 'added_vias',
-                      'removed_track_ids', 'expanded_states', 'work_used', 'diff_pairs', 'bus_groups', 'reason'}
-    unexpected = set(plan) - allowed_fields
-    if unexpected:
-        raise ValueError(f'Rust result has unsupported fields: {sorted(unexpected)!r}')
-    if not isinstance(expected_request, bytes):
-        raise ValueError('expected request must be the exact request bytes')
-    if len(expected_request) > MAX_DOCUMENT_BYTES:
-        raise ValueError(f'expected request exceeds {MAX_DOCUMENT_BYTES} bytes')
-    # Bind to the complete retained request, including rules and limits, before
-    # loading or applying native edits. This checks consistency, not provenance.
-    # Do not parse/re-serialize: whitespace and explicit defaults affect identity.
-    request_digest = hashlib.sha256(expected_request).hexdigest()
-    if plan.get('request_sha256') != request_digest:
-        raise ValueError('Rust plan request_sha256 does not match the expected request')
-    try:
-        req_doc = _parse_object(expected_request.decode('utf-8'))
-    except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError('expected request must be valid JSON') from error
-    req_bounds = req_doc.get('bounds') if isinstance(req_doc, dict) else None
-    if (
-        not isinstance(req_bounds, dict)
-        or not isinstance(req_bounds.get('min'), list)
-        or not isinstance(req_bounds.get('max'), list)
-        or len(req_bounds['min']) != 2
-        or len(req_bounds['max']) != 2
-        or any(type(v) is not int for v in (*req_bounds['min'], *req_bounds['max']))
-        or any(
-            not (-ENGINE_MAX_NM <= req_bounds['min'][k] < req_bounds['max'][k] <= ENGINE_MAX_NM)
-            for k in (0, 1)
-        )
-    ):
-        raise ValueError('Rust plan expected_request bounds are invalid')
-    for counter in ('expanded_states', 'work_used'):
-        if type(plan.get(counter)) is not int or not 0 <= plan[counter] < 2**64:
-            raise ValueError(f'Rust plan requires {counter} as an unsigned 64-bit integer')
-    source_digest = hashlib.sha256(read_bounded(source)).hexdigest()
-    if plan.get('source_id') != source_digest:
-        raise ValueError('Rust plan does not match the input board')
-    removals = plan.get('removed_track_ids')
-    if not isinstance(removals, list) or any(not isinstance(ident, str) for ident in removals):
-        raise ValueError('Rust result requires an explicit removed_track_ids list of strings')
-    seen_removals = set()
-    for ident in removals:
-        try:
-            parsed = uuid.UUID(ident)
-        except ValueError as error:
-            raise ValueError('Rust result removed_track_ids entries must be canonical nonzero lowercase unique UUIDs') from error
-        if str(parsed) != ident or parsed.int == 0 or ident in seen_removals:
-            raise ValueError('Rust result removed_track_ids entries must be canonical nonzero lowercase unique UUIDs')
-        seen_removals.add(ident)
-    if removals:
-        raise UnsupportedBoard('this slice cannot remove input copper')
-    additions = plan.get('added_tracks')
-    if not isinstance(additions, list):
-        raise ValueError('Rust plan must contain an explicit added_tracks list')
-    added_vias = plan.get('added_vias', [])
-    if not isinstance(added_vias, list):
-        raise ValueError('Rust plan added_vias must be a list when present')
+def _load_copper_edits(source, req_doc, plan, additions, added_vias):
+    """Apply checked Rust copper to a KiCad board in memory."""
+    req_bounds = req_doc['bounds']
     board = load_supported(source)
     orig_bounds, _ = _board_bounds_and_outline(board)
     shift = []
@@ -3508,6 +3436,86 @@ def apply_snapshot(source: Path, plan: dict, destination: Path, *, expected_requ
         via.SetLocked(v['locked'])
         board.Add(via)
         used_ids.add(ident)
+    return board, shift, selected_names, has_copper_zones, needs_refill
+
+
+def apply_snapshot(source: Path, plan: dict, destination: Path, *, expected_request: bytes,
+                   drc_timeout: float = 30.0, validation_report: Path | None = None,
+                   refill_state: Path | None = None, pour_area_loss: float | None = None, pour_min_spokes: int | None = None,
+                   footprint_publication=None):
+    if not math.isfinite(drc_timeout) or drc_timeout <= 0:
+        raise ValueError('drc timeout must be positive and finite')
+    if pour_area_loss is not None and (not math.isfinite(pour_area_loss) or not 0.0 <= pour_area_loss <= 100.0):
+        raise ValueError('pour area loss percentage must be finite and in 0..=100')
+    if pour_min_spokes is not None and (type(pour_min_spokes) is not int or not 0 <= pour_min_spokes <= 16):
+        raise ValueError('pour min spokes must be an integer in 0..=16')
+    if os.path.lexists(destination):
+        raise FileExistsError(f'output already exists: {destination}')
+    if validation_report is not None and os.path.lexists(validation_report):
+        raise FileExistsError(f'validation report already exists: {validation_report}')
+    if not isinstance(plan, dict) or type(plan.get('version')) is not int or plan.get('version') != RESULT_VERSION or plan.get('status') != 'complete':
+        raise ValueError('only a complete version3 Rust result can be written')
+    allowed_fields = {'version', 'source_id', 'request_sha256', 'status', 'added_tracks', 'added_vias',
+                      'removed_track_ids', 'expanded_states', 'work_used', 'diff_pairs', 'bus_groups', 'reason'}
+    unexpected = set(plan) - allowed_fields
+    if unexpected:
+        raise ValueError(f'Rust result has unsupported fields: {sorted(unexpected)!r}')
+    if not isinstance(expected_request, bytes):
+        raise ValueError('expected request must be the exact request bytes')
+    if len(expected_request) > MAX_DOCUMENT_BYTES:
+        raise ValueError(f'expected request exceeds {MAX_DOCUMENT_BYTES} bytes')
+    # Bind to the complete retained request, including rules and limits, before
+    # loading or applying native edits. This checks consistency, not provenance.
+    # Do not parse/re-serialize: whitespace and explicit defaults affect identity.
+    request_digest = hashlib.sha256(expected_request).hexdigest()
+    if plan.get('request_sha256') != request_digest:
+        raise ValueError('Rust plan request_sha256 does not match the expected request')
+    try:
+        req_doc = _parse_object(expected_request.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError('expected request must be valid JSON') from error
+    req_bounds = req_doc.get('bounds') if isinstance(req_doc, dict) else None
+    if (
+        not isinstance(req_bounds, dict)
+        or not isinstance(req_bounds.get('min'), list)
+        or not isinstance(req_bounds.get('max'), list)
+        or len(req_bounds['min']) != 2
+        or len(req_bounds['max']) != 2
+        or any(type(v) is not int for v in (*req_bounds['min'], *req_bounds['max']))
+        or any(
+            not (-ENGINE_MAX_NM <= req_bounds['min'][k] < req_bounds['max'][k] <= ENGINE_MAX_NM)
+            for k in (0, 1)
+        )
+    ):
+        raise ValueError('Rust plan expected_request bounds are invalid')
+    for counter in ('expanded_states', 'work_used'):
+        if type(plan.get(counter)) is not int or not 0 <= plan[counter] < 2**64:
+            raise ValueError(f'Rust plan requires {counter} as an unsigned 64-bit integer')
+    source_digest = hashlib.sha256(read_bounded(source)).hexdigest()
+    if plan.get('source_id') != source_digest:
+        raise ValueError('Rust plan does not match the input board')
+    removals = plan.get('removed_track_ids')
+    if not isinstance(removals, list) or any(not isinstance(ident, str) for ident in removals):
+        raise ValueError('Rust result requires an explicit removed_track_ids list of strings')
+    seen_removals = set()
+    for ident in removals:
+        try:
+            parsed = uuid.UUID(ident)
+        except ValueError as error:
+            raise ValueError('Rust result removed_track_ids entries must be canonical nonzero lowercase unique UUIDs') from error
+        if str(parsed) != ident or parsed.int == 0 or ident in seen_removals:
+            raise ValueError('Rust result removed_track_ids entries must be canonical nonzero lowercase unique UUIDs')
+        seen_removals.add(ident)
+    if removals:
+        raise UnsupportedBoard('this slice cannot remove input copper')
+    additions = plan.get('added_tracks')
+    if not isinstance(additions, list):
+        raise ValueError('Rust plan must contain an explicit added_tracks list')
+    added_vias = plan.get('added_vias', [])
+    if not isinstance(added_vias, list):
+        raise ValueError('Rust plan added_vias must be a list when present')
+    board, shift, selected_names, has_copper_zones, needs_refill = _load_copper_edits(
+        source, req_doc, plan, additions, added_vias)
     # Keep the candidate unpublished until the saved native representation
     # independently confirms completion and DRC non-regression.
     with tempfile.TemporaryDirectory(prefix='.kicad-route-apply-', dir=destination.parent) as directory:

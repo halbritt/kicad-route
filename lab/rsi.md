@@ -103,19 +103,36 @@ board for hardware work.
 
 ## Explore unfinished boards
 
-Set `"development_probe_nets": 4` to measure a repeatable group of open nets on
+Set `"development_frontiers": true` to grade the last routed copper observed
+before the next unit starts on an exhausted development request. The evaluator
+builds a separate offline observer from the candidate Rust source and replays
+the exact request. It records generated tracks and vias at the outer negotiation
+loop boundary. A changed loop without that observation point, a timed-out
+replay or a different status, work count, expansion count or request hash leaves
+the checkpoint unavailable. On a matching replay the trusted KiCad adapter
+applies the snapshot to a copy of the input. KiCad refills the zones, and the
+independent grader checks the full board for open connections, new DRC errors
+and original pad/footprint geometry. The complete-board result still comes from
+the ordinary, uninstrumented engine. See `frontier/grade/drc.json` for the
+partial board's findings. The last observed boundary can precede the failing
+search and is not necessarily the best intermediate layout.
+
+Set `"development_probe_nets": [4, 16]` to measure repeatable groups of open nets on
 each failed, unrestricted development board. The controller matches the input
 KiCad ratsnest endpoints to native net IDs, ranks the nets by open connections
 and samples across that ranking. It skips names that could select additional
 nets. Each probe starts from the original board with its project, protected
 copper, clearances and normal limits. The independent grader counts opens and
-new DRC findings across the entire saved board. Inspect `net-probe/metrics.json`
+new DRC findings across the entire saved board. Inspect `net-probe-<count>/metrics.json`
 under the case. A failed probe has no saved-board measurements.
 
-A candidate with fewer opens on these matched probes, unchanged geometry and
-zero introduced findings can become a research parent if it preserves the
-incumbent and original full-board protections and keeps every previously clean
-probe at least as connected. Three cycles out of four can work from this
+A candidate can become a research parent by reducing checkpoint opens or new
+DRC errors, or by connecting more of a clean net probe. All comparable
+checkpoints must preserve placement, keep or reduce opens, and introduce no DRC
+finding absent from the previous checkpoint. Previously clean net probes must
+stay at least as connected. Ordinary full-board protections still apply. On a
+development board with comparable physical checkpoints, research can continue
+when the cause of exhaustion changes between the work and expansion limits. Three cycles out of four can work from this
 parent. Every fourth cycle starts fresh from the incumbent. Only the existing
 full-board comparison can advance the campaign's incumbent. The report lists
 probe measurements separately from complete-board outcomes.

@@ -45,14 +45,21 @@ def report(config):
             print("\t".join(str(x) if x is not None else "—" for x in (
                 name, role, result, metric["opens"], metric["introduced_errors"], metric["vias"],
                 metric["track_length_mm"], metric["work"], stock)))
+        frontiers = {name: m["frontier"] for name, m in current["metrics"].items() if "frontier" in m}
+        if frontiers:
+            print("\nUnfinished whole-board requests, last route-unit checkpoint")
+            print("Board\tOpens\tNew DRC\tVias\tTrack mm")
+            for name, m in frontiers.items():
+                print(f'{name}\t{m["opens"]}\t{m["introduced_errors"]}\t{m["vias"]}\t{m["track_length_mm"]:.2f}')
         probes = {name: m["net_probe"] for name, m in current["metrics"].items() if "net_probe" in m}
         if probes:
             print("\nDevelopment net probes on the incumbent")
             print("Board\tSelected nets\tOutcome\tInput opens\tSaved-board opens\tNew DRC")
-            for name, probe in probes.items():
-                print("\t".join(str(x) if x is not None else "—" for x in (
-                    name, ", ".join(probe["nets"]), probe["status"], probe["input_opens"],
-                    probe["opens"], probe["introduced_errors"])))
+            for name, measurements in probes.items():
+                for probe in measurements:
+                    print("\t".join(str(x) if x is not None else "—" for x in (
+                        name, ", ".join(probe["nets"]), probe["status"], probe["input_opens"],
+                        probe["opens"], probe["introduced_errors"])))
     else:
         print("No finished baseline yet.")
     print("\nRecent cycles")

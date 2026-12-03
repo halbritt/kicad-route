@@ -235,6 +235,23 @@ def test_net_probe_uses_only_unambiguous_input_connections():
     assert evaluator.probe_scope(req, {"unconnected_items": links}, 32) == ["/nested/A", "/B", "/D", "/E", "/F"]
     assert evaluator.probe_scope(req, {"unconnected_items": list(reversed(links))}, 2) == ["/B", "/E"]
     assert evaluator.probe_scope(req, {"unconnected_items": []}, 4) == []
-    for size in (-1, True, 33):
+    assert evaluator.probe_sizes({"development_probe_nets": [4, 16]}) == [4, 16]
+    for size in (-1, True, 33, [8, 4], [1, 2, 3, 4]):
         with pytest.raises(ValueError):
-            evaluator.probe_size({"development_probe_nets": size})
+            evaluator.probe_sizes({"development_probe_nets": size})
+
+
+def test_changed_exhaustion_class_is_research_only_on_graded_development():
+    baseline = scores()
+    for case in CASES:
+        m = baseline[case["name"]]
+        m.update(status="budget_exhausted", passes=False, complete=False, frontier={"opens": 3})
+    candidate = deepcopy(baseline)
+    candidate["development"]["status"] = "work_exhausted"
+    assert not evaluator.compare(baseline, candidate, CASES, require_gain=False)[0]
+    assert evaluator.compare(baseline, candidate, CASES, require_gain=False, research=True)[0]
+    candidate["holdout"]["status"] = "work_exhausted"
+    assert not evaluator.compare(baseline, candidate, CASES, require_gain=False, research=True)[0]
+    candidate["holdout"]["status"] = "budget_exhausted"
+    del candidate["development"]["frontier"]
+    assert not evaluator.compare(baseline, candidate, CASES, require_gain=False, research=True)[0]

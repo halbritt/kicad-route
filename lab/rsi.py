@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run one measured router improvement cycle, or show the durable campaign state."""
 import argparse
+from collections import Counter
 import fcntl
 import hashlib
 import json
@@ -213,7 +214,13 @@ def development_summary(metrics, names):
     fields = ("status", "complete", "passes", "reason", "opens", "introduced_errors",
               "introduced_by_type", "geometry_ok", "vias", "track_length_mm", "track_segments",
               "work", "expansions", "elapsed_ms", "wall_s", "phase", "counters", "performance_cpu_s", "net_probe")
-    return {name: {k: metrics[name][k] for k in fields if k in metrics[name]} for name in sorted(names)}
+    rows = {name: {k: metrics[name][k] for k in fields if k in metrics[name]} for name in sorted(names)}
+    for name, row in rows.items():
+        if frontier := metrics[name].get("frontier"):
+            row["frontier"] = {k: frontier[k] for k in ("opens", "introduced_errors", "geometry_ok", "vias", "track_length_mm")}
+        elif "frontier_unavailable" in metrics[name]:
+            row["frontier_unavailable"] = metrics[name]["frontier_unavailable"]
+    return rows
 
 
 def proposal_evidence(metrics, names, measurement):
@@ -236,23 +243,41 @@ def probe_gain(previous, candidate, names):
     """Retain clean additional connections on comparable scoped development runs."""
     gains = []
     for name in sorted(names):
-        old = previous[name].get("net_probe")
-        new = candidate[name].get("net_probe")
-        if not old:
-            continue
-        if not new or not old["request_sha256"] or (
-            old["nets"], old["request_sha256"], old["input_opens"]
-        ) != (new["nets"], new["request_sha256"], new["input_opens"]):
-            return ""
-        if not clean_probe(new):
-            if clean_probe(old):
+        old_frontier = previous[name].get("frontier")
+        if old_frontier:
+            new_frontier = candidate[name].get("frontier")
+            if (not new_frontier or not new_frontier["geometry_ok"] or not old_frontier["geometry_ok"]
+                    or new_frontier["opens"] > old_frontier["opens"]
+                    or not previous[name].get("request_sha256")
+                    or previous[name]["request_sha256"] != candidate[name].get("request_sha256")):
                 return ""
-            continue
-        before = old["opens"] if clean_probe(old) else old["input_opens"]
-        if new["opens"] > before:
+            def findings(frontier):
+                return Counter((kind, tuple(items)) for kind, items in frontier["introduced_findings"])
+            if findings(new_frontier) - findings(old_frontier):
+                return ""
+            if (new_frontier["opens"] < old_frontier["opens"]
+                    or new_frontier["introduced_errors"] < old_frontier["introduced_errors"]):
+                gains.append(f'{name}: {old_frontier["opens"]} to {new_frontier["opens"]} opens, '
+                             f'{old_frontier["introduced_errors"]} to {new_frontier["introduced_errors"]} '
+                             'new DRC errors at the full-request checkpoint')
+        earlier = previous[name].get("net_probe", [])
+        later = candidate[name].get("net_probe", [])
+        if len(earlier) != len(later):
             return ""
-        if new["opens"] < before:
-            gains.append(f'{name}: {before} to {new["opens"]} whole-board opens on the net probe')
+        for old, new in zip(earlier, later):
+            if not old["request_sha256"] or (
+                old["nets"], old["request_sha256"], old["input_opens"]
+            ) != (new["nets"], new["request_sha256"], new["input_opens"]):
+                return ""
+            if not clean_probe(new):
+                if clean_probe(old):
+                    return ""
+                continue
+            before = old["opens"] if clean_probe(old) else old["input_opens"]
+            if new["opens"] > before:
+                return ""
+            if new["opens"] < before:
+                gains.append(f'{name}: {before} to {new["opens"]} whole-board opens on the {len(new["nets"])}-net probe')
     return ". ".join(gains)
 
 
@@ -280,7 +305,7 @@ def for_proposer(root, iteration, names):
         if measured.exists():
             item["development"] = development_summary(read(measured)["metrics"], row["development"])
         history.append(item)
-        if len(history) == 12:
+        if len(history) == 100:
             break
     return list(reversed(history))
 
@@ -343,15 +368,18 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
             measurement = root / research["measurement"]
             proposal_metrics = read(measurement)["metrics"]
         row["parent"] = parent
-        development = proposal_evidence(proposal_metrics, row["development"], measurement)
+        development = development_summary(proposal_metrics, row["development"])
+        history = []
+        if not isinstance(proposer, SuppliedPatch):
+            development = proposal_evidence(proposal_metrics, row["development"], measurement)
+            history = for_proposer(root, number, set(development))
         options = {k: config[k] for k in ("codex_profile", "proposal_timeout_seconds") if k in config}
         options["iteration"] = number
         options["timed_development"] = [name for name in sorted(development)
                                         if baseline[name].get("performance_cpu_s")]
         proposal_dir = out / "proposal"
         proposal_dir.mkdir()
-        patch = proposer.propose(tree, options, development,
-                                 for_proposer(root, number, set(development)), proposal_dir)
+        patch = proposer.propose(tree, options, development, history, proposal_dir)
         hypothesis = proposal_dir / "hypothesis.json"
         if hypothesis.is_file():
             row["hypothesis"] = read(hypothesis)["hypothesis"]
@@ -392,7 +420,7 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
             if not gain:
                 raise Rejected(reason)
             for protected in (baseline, read(root / state["anchor"])["metrics"]):
-                safe, _ = evaluator.compare(protected, candidate, config["cases"], require_gain=False)
+                safe, _ = evaluator.compare(protected, candidate, config["cases"], require_gain=False, research=True)
                 if not safe:
                     raise Rejected(reason)
             # Keep the measured source reachable independently of the incumbent.
@@ -473,7 +501,7 @@ def status(config):
         lines.append(f'Baseline {root / state["baseline"]}')
         lines.append(f'Initial measurements for these inputs {root / state["anchor"]}')
     if research := state.get("research"):
-        lines.append(f'Research parent {research["candidate"]} (development net probes)')
+        lines.append(f'Research parent {research["candidate"]} (independent development measurements)')
     if state["last"]:
         out = run_dir(root, state["last"])
         last = read(out / "result.json")

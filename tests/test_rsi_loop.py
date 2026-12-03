@@ -278,12 +278,12 @@ def test_explore_from_clean_net_probe_without_promoting_it(lab, monkeypatch):
     def evaluate(tree, config, out):
         result = original(tree, config, out)
         level = int((tree / SOURCE).read_text().split("{ ")[1].split(" }")[0])
-        result["example"]["net_probe"] = {
+        result["example"]["net_probe"] = [{
             "status": "complete", "request_sha256": "probe", "nets": ["N"],
-            "geometry_ok": True, "opens": 10 - level, "input_opens": 10, "introduced_errors": 0}
+            "geometry_ok": True, "opens": 10 - level, "input_opens": 10, "introduced_errors": 0}]
         return result
     evaluator.evaluate = evaluate
-    evaluator.compare.side_effect = lambda *args, require_gain=True: (not require_gain, "same whole boards")
+    evaluator.compare.side_effect = lambda *args, require_gain=True, **kwargs: (not require_gain, "same whole boards")
     proposer.propose.side_effect = [patch(1, 2), patch(2, 3)]
     first = rsi.once(*lab)
     second = rsi.once(*lab)
@@ -299,7 +299,7 @@ def test_net_probe_gain_requires_matched_clean_physical_result():
     p = dict(status="complete", nets=["N"], request_sha256="p", opens=4,
              input_opens=12, introduced_errors=0, geometry_ok=True)
     def scores(**changes):
-        return {"dev": {"net_probe": {**p, **changes}}}
+        return {"dev": {"net_probe": [{**p, **changes}]}}
     for mismatch in ({"request_sha256": "different"}, {"nets": ["OTHER"]},
                      {"geometry_ok": False}, {"introduced_errors": 1}, {"opens": -1}):
         assert not rsi.probe_gain(scores(), scores(**{"opens": 2, **mismatch}), ["dev"])
@@ -316,3 +316,15 @@ def test_supplied_patch_compared_against_expected_incumbent(lab, monkeypatch, tm
     assert bad["status"] == "rejected"
     good = rsi.once(cfg, evaluator, rsi.SuppliedPatch(path, bad["base"]))
     assert good["status"] == "accepted" and len(evaluator.measurements) == 2
+
+
+def test_frontier_keeps_copper_improvement_only_on_the_same_request_and_findings():
+    original = {"geometry_ok": True, "opens": 18, "introduced_errors": 1,
+                "introduced_findings": [["clearance", ["pad1"]]]}
+    def case(request="board", **changes):
+        return {"dev": {"request_sha256": request, "frontier": {**original, **changes}}}
+    assert "18 to 12" in rsi.probe_gain(case(), case(opens=12), ["dev"])
+    for changed in (case(request="other", opens=12), case(opens=12, geometry_ok=False),
+                    case(opens=12, introduced_findings=[["clearance", ["pad2"]]]),
+                    case(opens=19), {"dev": {}}):
+        assert not rsi.probe_gain(case(), changed, ["dev"])
