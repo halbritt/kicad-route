@@ -103,6 +103,25 @@ CRITICAL_PHYSICAL_DRC_CHECKS = frozenset({
 })
 
 
+NIL_UUID = "00000000-0000-0000-0000-000000000000"
+
+
+def native_finding_key(finding):
+    # KiCad attaches a synthetic rule-area marker to some non-copper warnings.
+    # Its position changes after a load/save with zero edits. The physical
+    # item's position, identity, measured value, rule and severity stay material.
+    if (finding.get('type') in ('lib_footprint_issues', 'text_height')
+            and finding.get('severity') == 'warning'):
+        items = finding.get('items', [])
+        if len(items) == 2 and items[0].get('uuid') not in (None, NIL_UUID):
+            marker = items[1]
+            if (marker.get('uuid') == NIL_UUID
+                    and marker.get('description', '').startswith('Rule Area on ')):
+                marker = {k: v for k, v in marker.items() if k != 'pos'}
+                finding = {**finding, 'items': [items[0], marker]}
+    return json.dumps(finding, sort_keys=True)
+
+
 def native_violations(path: Path, report: Path, *, timeout: float = 30.0,
                       refill_zones: bool = False, save_board: bool = False):
     if not math.isfinite(timeout) or timeout <= 0:
@@ -3556,8 +3575,8 @@ def apply_snapshot(source: Path, plan: dict, destination: Path, *, expected_requ
             after = native_violations(temporary, directory / 'after-drc.json', timeout=drc_timeout)
         _verify_added_copper_sizes(saved, {item['id'] for item in additions + added_vias},
                                    plan.get('diff_pairs', []), req_doc.get('routing_options'))
-        key = lambda violation: json.dumps(violation, sort_keys=True)
-        introduced = Counter(map(key, after['violations'])) - Counter(map(key, before['violations']))
+        introduced = (Counter(map(native_finding_key, after['violations']))
+                      - Counter(map(native_finding_key, before['violations'])))
         try:
             _verify_saved_connectivity(saved, before_board, before, after, selected_names)
         except NativeOpenConnections:

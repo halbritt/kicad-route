@@ -5579,3 +5579,16 @@ def test_native_apply_distinguishes_bus_lane_from_bracket_class(native_board, gu
             saved = pcbnew.LoadBoard(str(out))
             assert {bridge.item_id(t) for t in saved.GetTracks() if t.GetNetname() == '/bank/D[0]'} == {
                 t['id'] for t in tracks}
+
+
+@pytest.mark.parametrize('kind', ['lib_footprint_issues', 'text_height', 'clearance'])
+def test_roundtrip_drc_marker_location(kind):
+    item = {'uuid': str(uuid.uuid4()), 'pos': {'x': 2, 'y': 3}, 'description': 'Footprint J1'}
+    marker = {'uuid': str(uuid.UUID(int=0)), 'pos': {'x': 4, 'y': 5}, 'description': 'Rule Area on F.Cu'}
+    finding = {'type': kind, 'severity': 'warning', 'description': 'unchanged rule', 'items': [item, marker]}
+    moved = {**marker, 'pos': {'x': 9, 'y': 10}}
+    key = bridge.native_finding_key
+    assert (key(finding) == key({**finding, 'items': [item, moved]})) == (kind != 'clearance')
+    assert key(finding) != key({**finding, 'items': [{**item, 'pos': moved['pos']}, marker]})
+    assert key(finding) != key({**finding, 'description': 'worse measured value'})
+    assert key(finding) != key({**finding, 'severity': 'error'})
