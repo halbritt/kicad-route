@@ -62,6 +62,16 @@ def report(config):
                         probe["opens"], probe["introduced_errors"])))
     else:
         print("No finished baseline yet.")
+    if research := state.get("research"):
+        metrics = load(root / research["measurement"])["metrics"]
+        print(f'\nResearch parent {research["candidate"]}, incumbent {state["incumbent"]}')
+        print("Board\tIncumbent opens → research opens\tIncumbent new DRC → research new DRC")
+        for name, measurement in metrics.items():
+            old = current["metrics"][name].get("frontier")
+            new = measurement.get("frontier")
+            if old and new:
+                print(f'{name}\t{old["opens"]} → {new["opens"]}\t'
+                      f'{old["introduced_errors"]} → {new["introduced_errors"]}')
     print("\nRecent cycles")
     for i in range(max(1, state["last"] - 9), state["last"] + 1):
         row = load(root / "runs" / f"{i:08d}" / "result.json")
