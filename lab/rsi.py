@@ -228,8 +228,14 @@ def proposal_evidence(metrics, names, measurement):
     for name, row in development.items():
         directory = measurement.with_suffix("") / name
         if row.get("passes") is False and (directory / "native/operation.json").is_file():
-            from rsi_diagnostics import failure_diagnostics
-            row["failure_diagnostics"] = failure_diagnostics(directory)
+            if __package__:
+                from .rsi_diagnostics import failure_diagnostics
+            else:
+                from rsi_diagnostics import failure_diagnostics
+            try:
+                row["failure_diagnostics"] = failure_diagnostics(directory)
+            except (OSError, ValueError) as error:
+                row["failure_diagnostics"] = {"unavailable": str(error)[:240]}
     return development
 
 
