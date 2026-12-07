@@ -423,6 +423,13 @@ def _failure_analysis(source: dict[str, str], development: dict, failing: list, 
     if peers:
         lines.append("The same failure stops: " + ", ".join(peers) + ".")
     recorded = {field: metrics[field] for field in _DIAGNOSTICS if metrics.get(field) is not None}
+    if "repair_comparison" in metrics:
+        pair = metrics["repair_comparison"]
+        lines.append("Matched from-original experiment (cold full search versus keeping copper "
+                     "and repairing an open net). Use the difference to identify general router "
+                     "changes: " + json.dumps(pair, sort_keys=True))
+    if metrics.get("repair_attempt"):
+        lines.append("Last repair on accumulated copper, diagnostic only: " + json.dumps(metrics["repair_attempt"]))
     if recorded:
         lines.append("Diagnostics recorded for the target: " + json.dumps(recorded, ensure_ascii=False))
     else:

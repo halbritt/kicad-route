@@ -71,6 +71,7 @@ kicad-route run --backend builtin --reserve-spokes         # keep new copper off
 kicad-route run --backend builtin --dir <run>/candidate/<project> --protect human
                                                        # continue a chain; earlier agent copper may be rerouted
 kicad-route campaign --backend builtin --rounds 2          # hard nets first, best chain graded vs the input
+kicad-route campaign --strategy repair --rounds 8      # continue the best graded board, rotate open nets after stalls
 kicad-route blocked <run_dir>                          # what lies across each open connection
 kicad-route blocked --board <B>.kicad_pcb --json      # the same for a placed board, before routing
 kicad-route spokes <run_dir>                           # which new copper starved which thermal pad

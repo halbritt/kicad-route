@@ -13,9 +13,10 @@ re-orders the work instead (it never touches a rule):
               that candidate (--dir), and the chain end graded against the
               original input (`validate --against`)
 
-It stops when a round is complete, the backlog stops growing (the next round would
-repeat this one), --rounds hardfirst rounds are done, or --total-budget has run
-out. Every step is an ordinary `kicad-route run` subprocess with the campaign's own
+The repair strategy extends an eligible chain by trying its open nets in turn,
+then tries a fresh ordering once the current board has exhausted its targets.
+Both strategies stop on completion, exhausted search choices or the round and
+wall-clock limits. Every step is an ordinary `kicad-route run` subprocess with the campaign's own
 options passed through (the input options, --library-dir included, on every step),
 so each step has its own run directory and result. With --total-budget a step's
 --budget is cut to the time left, and every subprocess has a timeout (see
@@ -48,7 +49,7 @@ from . import backend_names
 from . import common
 from . import contract
 
-STRATEGIES = ("hardfirst",)
+STRATEGIES = ("hardfirst", "repair")
 ORDERINGS = ("pads", "span", "netclass")  # --race lanes, in this order
 DEFAULT_CLASS = "Default"
 CLI = [sys.executable, "-m", "kicad_route"]
@@ -83,9 +84,9 @@ def add_parser(sub, cli):
     cli.add_environment_args(p)   # forwarded to every step too (cli.route_argv)
     p.add_argument("--label", help="campaign name (default campaign-<backend>); runs are labelled <label>-<step>")
     p.add_argument("--strategy", choices=STRATEGIES, default="hardfirst",
-                   help="hardfirst (default): route the backlog first on the original input, then the rest")
+                   help="hardfirst starts from the original. repair tries open nets on the best eligible candidate first")
     p.add_argument("--rounds", type=int, default=2, metavar="N",
-                   help="hardfirst rounds after round 0 (default 2)")
+                   help="routing rounds after round 0 (default 2)")
     p.add_argument("--race", type=int, default=0, metavar="K", choices=range(len(ORDERINGS) + 1),
                    help=f"round 0 also tries K two-pass orderings in parallel ({', '.join(ORDERINGS)}; default 0). "
                         "Parallel lanes share the CPU, so each wall-clock budget buys less search")
@@ -495,11 +496,14 @@ class Campaign:
             f"{g['routing']['unconnected_in_scope']} unconnected in scope, "
             f"{g['validation']['new_violations']} new violations")
 
-    def run_chain(self, chain_id, rnd, strategy, passes):
-        """passes: [(role, scope_mode, nets, intended)]; the first runs on the original
-        input, each later one on the previous pass's candidate."""
+    def run_chain(self, chain_id, rnd, strategy, passes, parent=None):
+        """Run each pass on its predecessor, inheriting the original grading
+        reference and prior routing cost when extending an eligible chain."""
         chain = {"id": chain_id, "round": rnd, "strategy": strategy, "steps": [], "status": None, "runtime_s": 0.0}
-        prev = None
+        if parent is not None:
+            chain["steps"] = list(parent["steps"])
+            chain["runtime_s"] = parent["runtime_s"]
+        prev = chain["steps"][-1] if chain["steps"] else None
         for role, mode, nets, intended in passes:
             if self.out_of_time():
                 chain.update(status="stopped", error="total budget reached before the " + role + " pass")
@@ -593,7 +597,8 @@ class Campaign:
         graded = [c for c in chains if c.get("grade")]
         unrouted = sorted({n for c in graded for n in c["grade"]["routing"]["unrouted_nets"] or []})
         backlog = sorted(set(backlog_used or ()) | set(unrouted))
-        self.rounds.append({"round": rnd, "backlog_routed_first": backlog_used, "chains": [c["id"] for c in chains],
+        routed_first = None if any(c["strategy"] == "repair" for c in chains) else backlog_used
+        self.rounds.append({"round": rnd, "backlog_routed_first": routed_first, "chains": [c["id"] for c in chains],
                             "unrouted_after": unrouted, "backlog_next": backlog})
         self.backlog_history.append({"round": rnd, "size": len(backlog), "nets": backlog})
         self.save()
@@ -613,21 +618,37 @@ class Campaign:
                  for c in graded):
             self.stop_reason = "complete in round 0"
         rnd = 0
+        attempted = set()
+        fresh_backlogs = set()
         while self.stop_reason is None:
             if rnd >= a.rounds:
-                self.stop_reason = f"{a.rounds} hardfirst rounds done"
+                self.stop_reason = f"{a.rounds} {a.strategy} rounds done"
                 break
             if self.out_of_time():
                 self.stop_reason = "total budget reached"
                 break
             rnd += 1
-            rest = sorted(set(self.scope) - set(backlog))
-            passes = [("backlog", "only", backlog, backlog)]
-            if rest:
-                passes.append(("rest", "rest", backlog, rest))
-            log(f"[campaign] round {rnd}: backlog of {len(backlog)} nets first on the original input, "
-                f"then {len(rest)} more nets from that candidate")
-            chain = self.run_chain(f"r{rnd}", rnd, a.strategy, passes)
+            parent = self.best() if a.strategy == "repair" else None
+            net = None
+            if parent:
+                board = parent["grade"]["candidate_sha256"] or parent["steps"][-1]["run_dir"]
+                pending = sorted(set(parent["grade"]["routing"]["unrouted_nets"]) & set(self.scope))
+                net = next((name for name in pending if (board, name) not in attempted), None)
+            if net is not None:
+                attempted.add((board, net))
+                chain = self.run_chain(f"r{rnd}", rnd, "repair", [("repair", "only", [net], [net])], parent)
+            else:
+                if a.strategy == "repair" and (not backlog or tuple(backlog) in fresh_backlogs):
+                    self.stop_reason = "exhausted distinct repairs and fresh backlog orderings"
+                    break
+                fresh_backlogs.add(tuple(backlog))
+                rest = sorted(set(self.scope) - set(backlog))
+                passes = [("backlog", "only", backlog, backlog)]
+                if rest:
+                    passes.append(("rest", "rest", backlog, rest))
+                log(f"[campaign] round {rnd}: backlog of {len(backlog)} nets first on the original input, "
+                    f"then {len(rest)} more nets from that candidate")
+                chain = self.run_chain(f"r{rnd}", rnd, "hardfirst", passes)
             graded, new_backlog = self.finish_round(rnd, [chain], backlog)
             if chain["status"] == "input_changed":
                 self.stop_reason = "input changed during the campaign"
@@ -635,7 +656,7 @@ class Campaign:
                 self.stop_reason = f"complete in round {rnd}"
             elif chain["status"] == "stopped":
                 self.stop_reason = "total budget reached"
-            elif new_backlog == backlog:
+            elif a.strategy == "hardfirst" and new_backlog == backlog:
                 self.stop_reason = "backlog did not grow (the next round would repeat this one)"
             backlog = new_backlog
         return self.conclude()

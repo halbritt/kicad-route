@@ -72,6 +72,18 @@ def report(config):
             if old and new:
                 print(f'{name}\t{old["opens"]} → {new["opens"]}\t'
                       f'{old["introduced_errors"]} → {new["introduced_errors"]}')
+    continuation = root / "continuation/summary.json"
+    if continuation.exists():
+        print("\nMatched routing allowance from the original board, and separately accumulated copper")
+        print("Board\tRole\tEngine\tFresh opens\tContinued opens\tAccumulated opens\tAccumulated new DRC")
+        roles = {c["name"]: c["role"] for c in config["cases"]}
+        for name, item in sorted(load(continuation).items()):
+            if "skipped" in item:
+                print(f'{name}\tskipped: {item["skipped"]}')
+                continue
+            pair, best = item["paired"], item["best"]
+            print(f'{name}\t{roles.get(name, "removed")}\t{item["revision"][:10]}\t{pair["fresh"]["opens"]}'
+                  f'\t{pair["continued"]["opens"]}\t{best["opens"]}\t{best["introduced_errors"]}')
     print("\nRecent cycles")
     for i in range(max(1, state["last"] - 9), state["last"] + 1):
         row = load(root / "runs" / f"{i:08d}" / "result.json")

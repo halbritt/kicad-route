@@ -387,6 +387,13 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
                     from rsi_profile import collect
                 for name, profile in collect(tree, config, measurement, proposal_metrics, development).items():
                     development[name]["search_profile"] = profile
+            summary_file = root / "continuation/summary.json"
+            if config.get("continue_layouts") and summary_file.is_file():
+                for name, item in read(summary_file).items():
+                    if name in development and item.get("revision") == parent and item.get("inputs") == inputs:
+                        development[name]["repair_comparison"] = item["paired"]
+                        if item.get("last_attempt"):
+                            development[name]["repair_attempt"] = item["last_attempt"]
             history = for_proposer(root, number, set(development))
         options = {k: config[k] for k in ("codex_profile", "proposal_timeout_seconds") if k in config}
         options["iteration"] = number
@@ -429,12 +436,23 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         _, row["feedback"] = evaluator.compare(
             {k: baseline[k] for k in development}, {k: candidate[k] for k in development}, development_cases)
         better, reason = evaluator.compare(baseline, candidate, config["cases"])
+        repair_gain = ""
+        if config.get("continue_layouts"):
+            if __package__:
+                from .rsi_repair import compare_measurements
+            else:
+                from rsi_repair import compare_measurements
+            reference_file = root / (research["measurement"] if research else state["baseline"])
+            repair_gain, repair_veto = compare_measurements(config, reference_file, out / "candidate.json")
+            if repair_veto:
+                raise Rejected(repair_veto)
         if not better:
             reference = read(root / research["measurement"])["metrics"] if research else baseline
             gain, veto = compare_checkpoints(reference, candidate, development)
             if veto:
                 row["feedback"] = veto
                 raise Rejected(veto)
+            gain = ". ".join(filter(None, (gain, repair_gain)))
             if not gain:
                 if parent != base:
                     # The worker started from research copper. Explain its
@@ -544,12 +562,25 @@ def main():
     mode.add_argument("--baseline-only", action="store_true")
     mode.add_argument("--patch", type=Path, help="measure an existing engine patch through the same gates")
     once_cmd.add_argument("--patch-base", help="full incumbent commit the supplied patch was built against")
+    repair = commands.add_parser("repair", help="continue graded layouts and compare equal routing budgets")
+    repair.add_argument("--case", action="append", dest="cases")
+    repair.add_argument("--seed", nargs=2, action="append", metavar=("CASE", "ROUTER_BOARD"))
     commands.add_parser("status")
     args = parser.parse_args()
     try:
         config = read(args.config)
         if args.command == "status":
             print(status(config))
+            return 0
+        import rsi_repair
+        if args.command == "repair":
+            seeds = {name: Path(path).resolve(strict=True) for name, path in args.seed or ()}
+            if args.cases and set(seeds) - set(args.cases):
+                parser.error("each seed must name a selected case")
+            summary = rsi_repair.run_campaign(config, seeds=seeds, cases=args.cases)
+            for name, item in summary.items():
+                if not args.cases or name in args.cases:
+                    print(name, item.get("best", item.get("skipped")))
             return 0
         import rsi_eval
         import rsi_propose
@@ -558,6 +589,8 @@ def main():
         proposer = SuppliedPatch(args.patch, args.patch_base) if args.patch else rsi_propose
         result = once(config, rsi_eval, proposer, args.baseline_only)
         print(f'{result.get("iteration", "-")} {result["status"]}: {result["reason"]}')
+        if config.get("continue_layouts") and result["status"] in {"no-change", "research", "accepted", "rejected"}:
+            rsi_repair.run_campaign(config)
         return 1 if result["status"] == "errored" else 0
     except (ValueError, KeyError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"rsi: {error}", file=sys.stderr)

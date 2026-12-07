@@ -1,7 +1,7 @@
 # kicad-route campaign: hard nets first
 
 `kicad-route campaign` automates a retry pattern that agents used to run by hand.
-It routes the nets that a full attempt left open *first*, on the original input.
+The default strategy routes the nets that a full attempt left open *first*, on the original input.
 Then it routes the rest of the scope from that candidate and grades the end of the
 chain against the original input. It changes only the order and the scope of the
 work. Rules are never relaxed: every step is an ordinary `kicad-route run` with the
@@ -38,9 +38,15 @@ kicad-route campaign --backend builtin --nets '/CAN*' '/USB*' --race 3 --default
   mapped directory as a link to the library, and the step's snapshot links it again,
   so the library is never copied into a chained input or its fingerprint.
 - **Scope:** `--nets` / `--netclass` select the campaign scope, as for `run`.
-- `--rounds N` (default 2): the number of hard-first rounds after round 0. With
+- `--rounds N` (default 2): the number of routing rounds after round 0. With
   `--rounds 0`, the campaign runs round 0 only (useful with `--race`).
-- `--strategy hardfirst` (default and only strategy).
+- `--strategy hardfirst` starts each new ordering from the original input.
+- `--strategy repair` continues the best eligible board and tries one remaining net
+  per round. A stalled attempt leaves the best board available for a different net.
+  Once these attempts are exhausted, the campaign can try a fresh backlog ordering.
+  Each repair uses the configured backend and copper protection, and the entire
+  chain is graded against its original input and scope. The round and time limits
+  include both repairs and fresh attempts.
 - `--race K` (0–3, default 0): round 0 also tries K two-pass orderings in parallel
   (see below).
 - `--total-budget SECONDS`: the wall clock for the whole campaign (see

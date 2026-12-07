@@ -161,6 +161,49 @@ Use an engineer's source patch as the proposal for one cycle with:
 Use the full incumbent commit printed by `status`. The patch follows the usual
 source restrictions, Rust tests and development and holdout measurements.
 
+## Continue a saved layout
+
+Set `"continue_layouts": true` in the campaign config to evaluate the Rust
+router with a second routing slice and to continue the best partial layout on
+each development case. The original single-run benchmark still determines
+production promotion. To run one repair round directly after measuring a baseline:
+
+```sh
+/usr/bin/python3 lab/rsi.py --config "$cfg" repair
+/usr/bin/python3 lab/rsi.py --config "$cfg" repair --case board_a --seed board_a /path/to/router-output.kicad_pcb
+/usr/bin/python3 lab/rsi_report.py --config "$cfg"
+```
+
+Both comparison arms start from the original board. One gets a single full-board
+search at twice the normal work, expansion and native time limits. The other
+starts with the measured ordinary search, keeps useful copper, and can spend a
+second slice on an open net. Both arms can remove unlocked generated copper named
+in a new KiCad error and regrade once. If a search produces no acceptable copper,
+its score is the last independently graded board, which can be the original.
+The comparison records actual search work and elapsed time per call. On budget
+exhaustion the checkpoint observer can replay a search to materialize partial
+copper. Replay counters are reported separately. Grading and replay consume
+additional time outside the native search allowance.
+
+The long-running search retains the best layout across iterations. It tries open
+nets, then removes nearby generated copper on a disposable copy and asks the
+router to reconnect the displaced nets too. It can also try a fresh full-board
+search. The independent grader checks original copper, geometry, connectivity
+and new findings against the original project. At equal connectivity and DRC a
+candidate can win by reducing vias or track length without increasing the other.
+A seed is an operator-supplied router output from the same original design. It
+can accelerate continued development work. Seeds and accumulated layouts are
+excluded from comparisons between engines. Holdouts participate only in the
+from-original comparison.
+
+A candidate that reduces development opens in the continued arm can become a
+research parent when both arms preserve the other measured boards and the usual
+full-board and checkpoint protections pass. Only development case measurements
+reach the proposer. Results, saved boards and attempt history are under
+`state_dir/continuation`. The summary links to each case's state file, whose
+`best.board` points to its retained PCB. This mode supports whole-board
+single-ended native requests with original copper protected.
+
 ## Compare with stock KRT
 
 Build the desired upstream revision and its grid-router binding in a clean

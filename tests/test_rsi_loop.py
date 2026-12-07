@@ -343,3 +343,21 @@ def test_frontier_keeps_copper_improvement_only_on_the_same_request_and_findings
                     case(opens=12, introduced_findings=[["clearance", ["pad2"]]]),
                     case(opens=19), {"dev": {}}):
         assert not rsi.compare_checkpoints(case(), changed, ["dev"])[0]
+
+
+def test_repair_only_gain_retains_research_and_holdout_regression_vetoes(lab, monkeypatch):
+    cfg, evaluator, proposer = lab
+    cfg["continue_layouts"] = True
+    monkeypatch.setattr(rsi, "test_candidate", lambda *args: True)
+    monkeypatch.syspath_prepend(str(Path(rsi.__file__).parent))
+    import rsi_repair
+    paired = Mock(side_effect=[("example: 6 to 4 opens with continued routing", ""),
+                               ("", "private: continued routing regressed")])
+    monkeypatch.setattr(rsi_repair, "compare_measurements", paired)
+    evaluator.compare.side_effect = lambda *args, require_gain=True, **kw: (not require_gain, "same whole boards")
+    proposer.propose.side_effect = [patch(1, 2), patch(2, 3)]
+    first, second = rsi.once(*lab), rsi.once(*lab)
+    assert first["status"] == "research" and "6 to 4" in first["reason"]
+    assert second["status"] == "rejected" and second["parent"] == first["candidate"]
+    assert "private" in second["reason"] and "private" not in second["feedback"]
+    assert rsi.read(Path(cfg["state_dir"]) / "state.json")["incumbent"] == first["base"]

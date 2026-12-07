@@ -200,3 +200,16 @@ def test_campaign_total_budget_stops_new_runs(blocked_dir):
     assert [c["id"] for c in rec["chains"]] == ["r0"]       # round 1 never started
     assert rec["rounds"][0]["backlog_next"]                  # although a backlog was left
     assert r.returncode == rec["exit_code"] == rec["chains"][0]["grade"]["exit_code"]
+
+
+def test_repair_continues_best_board_and_grades_original_scope(blocked_dir):
+    result, _, rec = run_campaign(*KRT, "--dir", str(blocked_dir), *NO_LATE_PASSES,
+                                  "--strategy", "repair", "--rounds", "1")
+    first, repair = rec["chains"]
+    parent, child = repair["steps"]
+    assert parent == first["steps"][0]
+    assert child["nets"] == [sorted(first["grade"]["routing"]["unrouted_nets"])[0]]
+    assert Path(attempt(child["run_dir"])["source"]["source_dir"]).resolve() == (OUT / parent["candidate_dir"]).resolve()
+    assert repair["grade"]["against"] == parent["run_dir"]
+    assert repair["grade"]["routing"]["unconnected_in_scope"] >= len(child["nets"])
+    assert rec["best"]["exit_code"] == result.returncode == 2

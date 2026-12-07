@@ -50,6 +50,10 @@ def make_units(config_path, interval_minutes):
     per_case = int(config.get("route_timeout_ms", 120000)) / 1000 + 2 * int(config.get("grade_timeout_s", 120)) + 60
     per_arm = int(config.get("build_timeout_s", 600)) + len(config["cases"]) * repeats * per_case
     seconds = int(2 * per_arm + int(config.get("proposal_timeout_seconds", 300)) + 2700)
+    if config.get("continue_layouts"):
+        # Compare two measured engines. Each pair gets up to three more route
+        # slices and their checkpoint replays. Then continue each winning layout.
+        seconds += int(len(config["cases"]) * 16 * per_case)
     service = f"""[Unit]
 Description=PCB router RSI iteration ({name})
 
