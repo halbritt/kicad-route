@@ -107,3 +107,21 @@ def test_seed_and_later_retries_cannot_change_matched_result(tmp_path):
     assert [c.args[2][2] for c in run.trial.call_args_list] == [0, 1]
     assert first["paired"] == second["paired"] == experiment["paired"]
     assert second["attempts"] == 2 and rsi.read(path / "state.json")["cursor"] == 0
+
+
+def test_implicit_native_protection_cannot_change_between_comparison_arms(tmp_path, monkeypatch):
+    from lab import rsi
+
+    directory = tmp_path / "measurement"
+    directory.mkdir()
+    engine = directory / "kicad-route-engine"
+    engine.write_bytes(b"router")
+    rsi.write(directory / "build.json", {"revision": "r", "engine_sha256": repair.ev._sha(engine)})
+    measurement = directory.with_suffix(".json")
+    rsi.write(measurement, {"revision": "r", "inputs": rsi.digest({}),
+                            "metrics": {"board": {"request_sha256": "measured"}}})
+    monkeypatch.setattr(repair.ev, "evaluation_inputs", lambda config: {})
+    monkeypatch.setattr(repair.ev, "_bench", lambda path: None)
+    config = {"state_dir": str(tmp_path), "bench_dir": str(tmp_path), "cases": [{"name": "board"}]}
+    [(name, runner, path, result)] = repair.measured_cases(config, measurement)
+    assert name == "board" and runner is None and path is None and "skipped" in result

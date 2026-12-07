@@ -202,7 +202,8 @@ full-board and checkpoint protections pass. Only development case measurements
 reach the proposer. Results, saved boards and attempt history are under
 `state_dir/continuation`. The summary links to each case's state file, whose
 `best.board` points to its retained PCB. This mode supports whole-board
-single-ended native requests with original copper protected.
+single-ended native requests measured with `"args": ["--protect", "existing"]`.
+Other modes are reported as skipped so both arms use the same copper policy.
 
 ## Compare with stock KRT
 

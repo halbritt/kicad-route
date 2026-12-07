@@ -161,8 +161,6 @@ class BoardRun:
         if best["sha256"] != frozen[src] or action[2]:
             removed = prepare(self.source, Path(best["board"]), src, action)
         requested = action[0]
-        if "--protect" not in args:
-            args += ["--protect", "existing"]
         if requested:
             displaced = {item["net"] for item in removed}
             if displaced - literal_names(self.request):
@@ -319,7 +317,7 @@ def measured_cases(config, measurement, names=None):
         args = case.get("args", [])
         flags = {a for a in args if a.startswith("--")}
         allowed = {"--protect", "--max-expansions", "--limits", "--rules", "--grid-step"}
-        protect = args[args.index("--protect") + 1] if "--protect" in args else "existing"
+        protect = args[args.index("--protect") + 1] if "--protect" in args else None
         if flags - allowed or protect != "existing" or not metric.get("request_sha256"):
             yield name, None, None, {"skipped": "requires a native whole-board request protecting original copper"}
             continue
