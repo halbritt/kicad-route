@@ -1996,3 +1996,135 @@ fn route_native_cli_threads_env_bridge_mode_and_stock_hash_detection() {
     let op_ref_doc: Value = serde_json::from_slice(&fs::read(&op_rust_refused).unwrap()).unwrap();
     assert_eq!(op_ref_doc["status"], "unsupported");
 }
+
+#[test]
+fn concurrent_kicad_cli_drc_invocations_isolate_env_on_cold_home() {
+    if Command::new("kicad-cli").arg("--version").output().is_err() {
+        return;
+    }
+    let ws = Workspace::new("concurrent-kicad-cli-env");
+    let stock_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("tools/rust_engine_kicad.py");
+    let stock_copy = ws.path("stock_bridge.py");
+    fs::copy(&stock_src, &stock_copy).unwrap();
+    let pcb = r#"(kicad_pcb
+  (version 20240108)
+  (generator "pcbnew")
+  (generator_version "8.0")
+  (general (thickness 1.6) (legacy_teardrops no))
+  (paper "A4")
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+  (net 1 "SIG")
+  (gr_line (start 0 0) (end 20 0) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "11111111-1111-4111-8111-111111111101"))
+  (gr_line (start 20 0) (end 20 10) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "11111111-1111-4111-8111-111111111102"))
+  (gr_line (start 20 10) (end 0 10) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "11111111-1111-4111-8111-111111111103"))
+  (gr_line (start 0 10) (end 0 0) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "11111111-1111-4111-8111-111111111104"))
+  (footprint "Test:Pad"
+    (layer "F.Cu")
+    (uuid "22222222-2222-4222-8222-222222222201")
+    (at 4 5)
+    (property "Reference" "J1" (at 0 -2) (layer "F.SilkS") (uuid "22222222-2222-4222-8222-222222222202"))
+    (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net 1 "SIG") (uuid "22222222-2222-4222-8222-222222222203"))
+  )
+  (footprint "Test:Pad"
+    (layer "F.Cu")
+    (uuid "33333333-3333-4333-8333-333333333301")
+    (at 16 5)
+    (property "Reference" "J2" (at 0 -2) (layer "F.SilkS") (uuid "33333333-3333-4333-8333-333333333302"))
+    (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net 1 "SIG") (uuid "33333333-3333-4333-8333-333333333303"))
+  )
+)
+"#;
+    let source = ws.write("board.kicad_pcb", pcb.as_bytes());
+    let _dru = ws.write(
+        "board.kicad_dru",
+        b"(version 1)\n(rule min_w (constraint track_width (min 0.2mm)))\n",
+    );
+    let rules = ws.write(
+        "rules.json",
+        br#"{"width_nm":250000,"clearance_nm":200000,"grid_nm":250000,"edge_clearance_nm":500000}"#,
+    );
+    let cold_home = ws.path("cold_home");
+    let cold_tmp = ws.path("cold_tmp");
+    let cold_data = ws.path("cold_xdg_data");
+    let cold_cfg = ws.path("cold_xdg_cfg");
+    let cold_cache = ws.path("cold_xdg_cache");
+    let cold_runtime = ws.path("cold_xdg_runtime");
+    for d in [
+        &cold_home,
+        &cold_tmp,
+        &cold_data,
+        &cold_cfg,
+        &cold_cache,
+        &cold_runtime,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let handles: Vec<_> = (0..3)
+        .map(|idx| {
+            let bin = engine_bin();
+            let src = source.clone();
+            let rules = rules.clone();
+            let bridge = stock_copy.clone();
+            let out = ws.path(&format!("out_{idx}.kicad_pcb"));
+            let op_res = ws.path(&format!("op_{idx}.json"));
+            let env_dirs = [
+                ("HOME", cold_home.clone()),
+                ("TMPDIR", cold_tmp.clone()),
+                ("XDG_DATA_HOME", cold_data.clone()),
+                ("XDG_CONFIG_HOME", cold_cfg.clone()),
+                ("XDG_CACHE_HOME", cold_cache.clone()),
+                ("XDG_RUNTIME_DIR", cold_runtime.clone()),
+            ];
+            thread::spawn(move || {
+                let mut cmd = Command::new(bin);
+                cmd.args([
+                    "route-native",
+                    src.to_str().unwrap(),
+                    out.to_str().unwrap(),
+                    "--rules",
+                    rules.to_str().unwrap(),
+                    "--native-bridge",
+                    bridge.to_str().unwrap(),
+                    "--threads",
+                    "4",
+                    "--bridge-mode",
+                    "auto",
+                    "--operation-result",
+                    op_res.to_str().unwrap(),
+                ])
+                .env_remove("KICAD_CONFIG_HOME");
+                for (k, v) in env_dirs {
+                    cmd.env(k, v);
+                }
+                let output = cmd.output().unwrap();
+                (output, op_res, out)
+            })
+        })
+        .collect();
+
+    for h in handles {
+        let (output, op_res, out) = h.join().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(out.exists());
+        let doc: Value = serde_json::from_slice(&fs::read(&op_res).unwrap()).unwrap();
+        assert_eq!(doc["export_backend"], "rust");
+        assert_eq!(doc["apply_backend"], "rust");
+        assert_eq!(doc["threads_used"], 4);
+    }
+}

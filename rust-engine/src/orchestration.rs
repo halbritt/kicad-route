@@ -1194,7 +1194,18 @@ fn run_bounded_child(
     args: &[OsString],
     deadline: Instant,
     max_output_bytes: usize,
+    stage_lease: Option<&std::process::ChildStdin>,
+) -> ChildRunOutcome {
+    run_bounded_child_with_env(program, args, deadline, max_output_bytes, stage_lease, &[])
+}
+
+fn run_bounded_child_with_env(
+    program: &Path,
+    args: &[OsString],
+    deadline: Instant,
+    max_output_bytes: usize,
     _stage_lease: Option<&std::process::ChildStdin>,
+    extra_env: &[(&str, &Path)],
 ) -> ChildRunOutcome {
     let argv: Vec<String> = args
         .iter()
@@ -1205,6 +1216,9 @@ fn run_bounded_child(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     #[cfg(target_os = "linux")]
     let mut group = None;
     let spawn = (|| {
@@ -2933,6 +2947,69 @@ fn write_drc_sidecars(
     Ok(())
 }
 
+fn create_dir_0700(path: &Path) -> std::io::Result<()> {
+    let mut b = DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(path)
+}
+
+fn seed_kicad_config_dir(dst_root: &Path) {
+    let src_root = std::env::var_os("KICAD_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join("kicad"))
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join(".config").join("kicad"))
+                .filter(|p| p.is_dir())
+        });
+    let Some(src_root) = src_root else {
+        return;
+    };
+    fn copy_dir_bounded(src: &Path, dst: &Path, depth: usize) {
+        if depth > 2 {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(src) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            if ft.is_dir() {
+                if create_dir_0700(&dst_path).is_ok() {
+                    copy_dir_bounded(&src_path, &dst_path, depth + 1);
+                }
+            } else if ft.is_file() {
+                if let Ok(bytes) =
+                    read_bounded_regular(&src_path, MAX_REQUEST_BYTES, "kicad config")
+                {
+                    let _ = write_file_create_new(&dst_path, &bytes, 0o600);
+                }
+            }
+        }
+    }
+    copy_dir_bounded(&src_root, dst_root, 0);
+}
+
 fn run_kicad_cli_drc(
     board_path: &Path,
     report_path: &Path,
@@ -2945,6 +3022,38 @@ fn run_kicad_cli_drc(
     (apply::DrcReport, ChildProcessRecord),
     (OperationStatus, String, Option<ChildProcessRecord>),
 > {
+    let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let env_root = board_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".kicad-cli-env-{seq}"));
+    let cli_home = env_root.join("home");
+    let cli_tmp = env_root.join("tmp");
+    let cli_xdg_data = env_root.join("xdg_data");
+    let cli_xdg_config = env_root.join("xdg_config");
+    let cli_xdg_cache = env_root.join("xdg_cache");
+    let cli_xdg_runtime = env_root.join("xdg_runtime");
+    let cli_kicad_config = env_root.join("kicad_config");
+    for d in [
+        &env_root,
+        &cli_home,
+        &cli_tmp,
+        &cli_xdg_data,
+        &cli_xdg_config,
+        &cli_xdg_cache,
+        &cli_xdg_runtime,
+        &cli_kicad_config,
+    ] {
+        if let Err(e) = create_dir_0700(d) {
+            return Err((
+                OperationStatus::ChildProcessError,
+                format!("cannot prepare isolated kicad-cli env {}: {e}", d.display()),
+                None,
+            ));
+        }
+    }
+    seed_kicad_config_dir(&cli_kicad_config);
+
     let mut args: Vec<OsString> = vec![
         "pcb".into(),
         "drc".into(),
@@ -2965,12 +3074,24 @@ fn run_kicad_cli_drc(
     args.push(report_path.as_os_str().to_os_string());
     args.push(board_path.as_os_str().to_os_string());
 
-    let outcome = run_bounded_child(
+    let extra_env: [(&str, &Path); 9] = [
+        ("HOME", &cli_home),
+        ("TMPDIR", &cli_tmp),
+        ("TEMP", &cli_tmp),
+        ("TMP", &cli_tmp),
+        ("XDG_DATA_HOME", &cli_xdg_data),
+        ("XDG_CONFIG_HOME", &cli_xdg_config),
+        ("XDG_CACHE_HOME", &cli_xdg_cache),
+        ("XDG_RUNTIME_DIR", &cli_xdg_runtime),
+        ("KICAD_CONFIG_HOME", &cli_kicad_config),
+    ];
+    let outcome = run_bounded_child_with_env(
         Path::new("kicad-cli"),
         &args,
         deadline,
         max_child_output_bytes,
         stage_lease,
+        &extra_env,
     );
     if outcome.spawn_error.is_some()
         || outcome.record.timed_out
