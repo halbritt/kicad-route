@@ -7,9 +7,9 @@ use kicad_route_engine::{
         },
         export::{
             detect_board_has_copper_zones, detect_unselected_refill_teardrops, export_snapshot,
-            export_snapshot_from_bytes, extract_refilled_copper, resolve_dp_coupled_nets,
-            validate_native_pad_scalars, verify_added_copper_sizes, verify_saved_connectivity,
-            ExportOptions,
+            export_snapshot_from_bytes, extract_refilled_copper, parse_board_copper_snapshot,
+            resolve_dp_coupled_nets, validate_native_pad_scalars, verify_added_copper_sizes,
+            verify_saved_connectivity, ExportOptions,
         },
         format_nm_as_mm, parse_mm_to_nm, parse_mm_to_nm_i128,
         sexpr::{parse_single_root, read_bounded_regular},
@@ -1131,4 +1131,81 @@ fn route_demo_export_apply_and_connectivity_parity() {
         Some(&sel),
     )
     .unwrap();
+}
+
+#[test]
+fn kicad10_attr_teardrop_zone_classification_parity() {
+    let pcb = r#"(kicad_pcb
+  (version 20241229)
+  (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+  (net 1 "SIG")
+  (gr_line (start 0 0) (end 20 0) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000001"))
+  (gr_line (start 20 0) (end 20 10) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000002"))
+  (gr_line (start 20 10) (end 0 10) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000003"))
+  (gr_line (start 0 10) (end 0 0) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000004"))
+  (zone
+    (net "SIG")
+    (layer "F.Cu")
+    (hatch none 0.1)
+    (priority 30000)
+    (attr
+      (teardrop
+        (type padvia)
+      )
+    )
+    (connect_pads yes (clearance 0))
+    (min_thickness 0.0254)
+    (fill yes (island_removal_mode 1))
+    (polygon
+      (pts (xy 2 2) (xy 4 2) (xy 4 4) (xy 2 4))
+    )
+    (filled_polygon
+      (layer "F.Cu")
+      (pts (xy 2 2) (xy 4 2) (xy 4 4) (xy 2 4))
+    )
+  )
+)"#;
+
+    assert!(!detect_board_has_copper_zones(pcb.as_bytes()).unwrap());
+
+    let err = export_snapshot_from_bytes(pcb.as_bytes(), None, None, ExportOptions::default())
+        .expect_err("pre-existing KiCad 10 attr teardrop zone must be rejected");
+    assert!(
+        matches!(err, FormatError::Unsupported(ref msg) if msg.contains("teardrop zones are not represented")),
+        "unexpected error: {err:?}"
+    );
+
+    let snap = parse_board_copper_snapshot(pcb.as_bytes()).unwrap();
+    assert!(
+        snap.zones.is_empty(),
+        "KiCad 10 teardrop zone must not be misclassified as an ordinary copper zone: {:?}",
+        snap.zones
+    );
+    assert_eq!(snap.teardrop_zones.len(), 1);
+    assert_eq!(snap.teardrop_zones[0].0, 1);
+    assert_eq!(snap.teardrop_zones[0].1, "SIG");
+
+    let copper = extract_refilled_copper(pcb.as_bytes(), [1_000_000, -500_000]).unwrap();
+    assert!(
+        copper.zones.is_empty(),
+        "extract_refilled_copper must not emit fallback-UUID zones for KiCad 10 teardrops: {:?}",
+        copper.zones
+    );
+    assert_eq!(copper.teardrops.len(), 1);
+    assert_eq!(copper.teardrops[0].net, 1);
+    assert_eq!(copper.teardrops[0].layer, "F.Cu");
+    assert!(!copper.teardrops[0].id.is_empty());
+    assert_ne!(copper.teardrops[0].id, NIL_UUID);
+
+    let empty_sel = BTreeSet::new();
+    let outside = detect_unselected_refill_teardrops(pcb.as_bytes(), &empty_sel).unwrap();
+    assert_eq!(outside, vec!["SIG".to_owned()]);
 }

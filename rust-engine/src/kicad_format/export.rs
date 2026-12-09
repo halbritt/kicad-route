@@ -724,7 +724,7 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
             }
             "zone" => {
                 let is_rule_area = child.find_child("keepout").is_some();
-                let is_teardrop = child.find_child("teardrop").is_some();
+                let is_teardrop = is_teardrop_zone(child);
                 if !is_rule_area && !is_teardrop && !options.zones_refilled {
                     if child.find_child("filled_polygon").is_none() {
                         return Err(FormatError::fallback(
@@ -3124,12 +3124,20 @@ fn footprint_ref_des(fp: &SexprNode<'_>) -> String {
     String::new()
 }
 
+fn is_teardrop_zone(zone: &SexprNode<'_>) -> bool {
+    zone.find_child("teardrop").is_some()
+        || zone.find_children("attr").any(|a| {
+            a.find_child("teardrop").is_some()
+                || a.children().iter().any(|c| c.as_str() == Some("teardrop"))
+        })
+}
+
 pub fn detect_board_has_copper_zones(board_bytes: &[u8]) -> Result<bool, FormatError> {
     let text = std::str::from_utf8(board_bytes)
         .map_err(|e| FormatError::invalid(format!("board is not valid UTF-8: {e}")))?;
     let root = parse_single_root(text, false)?;
     for z in root.find_children("zone") {
-        if z.find_child("keepout").is_none() && z.find_child("teardrop").is_none() {
+        if z.find_child("keepout").is_none() && !is_teardrop_zone(z) {
             return Ok(true);
         }
     }
@@ -3402,7 +3410,7 @@ pub fn export_snapshot_from_bytes(
 
     for z in root.find_children("zone") {
         let is_ra = z.find_child("keepout").is_some();
-        let is_td = z.find_child("teardrop").is_some();
+        let is_td = is_teardrop_zone(z);
         if is_td {
             return Err(FormatError::unsupported(
                 "teardrop zones are not represented",
@@ -4746,7 +4754,7 @@ pub fn parse_board_copper_snapshot(board_bytes: &[u8]) -> Result<CopperSnapshot,
                 }
             }
         }
-        if z.find_child("teardrop").is_some() {
+        if is_teardrop_zone(z) {
             let net_name = net_table.by_code.get(&net).cloned().unwrap_or_default();
             teardrop_zones.push((net, net_name, layer_fills));
             continue;
