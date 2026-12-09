@@ -115,9 +115,22 @@ unsupported.
 
 `tools/rust_engine_kicad.py` uses installed `pcbnew` only to decode native KiCad
 objects and encode Rust's explicit edit list. It does not select paths, victims,
-IDs, geometry or routing costs. This is justified by KiCad's native Python
-bindings; a Rust KiCad-format reader can replace it later without moving engine
-policy. Applying a plan independently validates the saved native board before
+IDs, geometry or routing costs. Under `--bridge-mode auto` (the default on
+`route-native`), when `--native-bridge` matches the stock compile-time SHA-256 of
+`tools/rust_engine_kicad.py`, `route-native` uses its pure-Rust KiCad S-expression
+bridge (`kicad_format`) for `export` and `apply` directly, running `before`,
+`after`, and `.kicad_dru` probe `kicad-cli pcb drc` checks concurrently when
+`--threads` is 2 or more (`--threads <N|auto>`, or `AGENT_EE_ROUTER_THREADS`).
+Boards with C++-only export constructs (visible copper/mask text, legacy
+`(module ...)` footprints, graphic/footprint/complex `Edge.Cuts`) fall back to
+`tools/rust_engine_kicad.py export` only (`export_backend: "python"`), while
+`apply` still executes in Rust (`apply_backend: "rust"`). `--bridge-mode rust`
+rejects fallback-only exports with exit 2 (`unsupported`), and
+`--bridge-mode python` (or non-stock `--native-bridge` scripts) delegates to the
+Python bridge. When a board contains copper zones, Rust `apply` runs a single
+bounded `tools/rust_engine_kicad.py pour-facts` check across the refilled before
+and candidate boards; boards without copper zones run zero Python calls during
+`apply`. Applying a plan independently validates the saved native board before
 publishing it. New tracks and vias must belong to the nets selected by the
 retained request, and any reported pair or bus must stay inside that selection.
 For a partial route, each selected net must have all its terminal pads

@@ -11,13 +11,22 @@ pub fn initialize_standalone_lifetimes(args: &[std::ffi::OsString]) -> Option<u8
 
 use crate::{
     identity::MAX_REQUEST_BYTES,
-    model::{Input, Limits, Status, RESULT_VERSION},
+    kicad_format::{
+        self, apply, export,
+        sexpr::{self, parse_single_root, SexprNode},
+        sidecars::{
+            clear_drc_exclusions, equivalent_tables, parse_json_object_no_dup_keys,
+            relocated_footprint_table,
+        },
+        FormatError,
+    },
+    model::{Input, Limits, Output, Rules, Status, RESULT_VERSION},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{hash_map::RandomState, HashSet},
-    ffi::OsString,
+    collections::{hash_map::RandomState, BTreeMap, BTreeSet, HashSet},
+    ffi::{OsStr, OsString},
     fs::{self, DirBuilder, File, OpenOptions},
     hash::{BuildHasher, Hasher},
     io::{ErrorKind, Read, Write},
@@ -248,6 +257,21 @@ impl OperationStatus {
     }
 }
 
+const STOCK_NATIVE_BRIDGE_BYTES: &[u8] = include_bytes!("../../tools/rust_engine_kicad.py");
+
+fn stock_bridge_sha256() -> &'static str {
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST.get_or_init(|| sha256_hex(STOCK_NATIVE_BRIDGE_BYTES))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BridgeMode {
+    #[default]
+    Auto,
+    Rust,
+    Python,
+}
+
 #[derive(Clone, Debug)]
 pub struct OperationConfig {
     pub source: PathBuf,
@@ -264,6 +288,8 @@ pub struct OperationConfig {
     pub max_child_output_bytes: usize,
     pub pour_area_loss: Option<f64>,
     pub pour_min_spokes: Option<u32>,
+    pub threads: usize,
+    pub bridge_mode: BridgeMode,
     pub routing_options: crate::model::RoutingOptions,
 }
 
@@ -397,6 +423,18 @@ pub struct OperationResult {
     pub request: RequestRecord,
     pub budgets: BudgetsRecord,
     pub phases: Vec<PhaseRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_fallback_reason: Option<String>,
+    #[serde(default)]
+    pub threads_used: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winning_arm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub routing: Option<RoutingSummary>,
     pub staging: StagingRecord,
@@ -1102,10 +1140,53 @@ fn format_stderr_tail(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(slice).into_owned())
 }
 
+fn has_console_error(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    for raw_line in text.lines() {
+        let mut s = raw_line.trim_start();
+        let b = s.as_bytes();
+        if b.len() >= 9
+            && b[0].is_ascii_digit()
+            && b[1].is_ascii_digit()
+            && b[2] == b':'
+            && b[3].is_ascii_digit()
+            && b[4].is_ascii_digit()
+            && b[5] == b':'
+            && b[6].is_ascii_digit()
+            && b[7].is_ascii_digit()
+            && b[8] == b':'
+        {
+            s = s[9..].trim_start();
+        }
+        if s.len() >= 5 && s[..5].eq_ignore_ascii_case("fatal") {
+            let after_fatal = &s[5..];
+            if after_fatal.starts_with(char::is_whitespace) {
+                s = after_fatal.trim_start();
+            }
+        }
+        if s.len() >= 5 && s[..5].eq_ignore_ascii_case("error") {
+            let rest = &s[5..];
+            if rest
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 struct ChildRunOutcome {
     record: ChildProcessRecord,
     spawn_error: Option<String>,
     output_exceeded: bool,
+    console_error: bool,
+    console_tail: Option<String>,
 }
 
 fn run_bounded_child(
@@ -1157,6 +1238,8 @@ fn run_bounded_child(
                 },
                 spawn_error: Some(format!("failed to spawn {}: {e}", program.display())),
                 output_exceeded: false,
+                console_error: false,
+                console_tail: None,
             };
         }
     };
@@ -1280,6 +1363,19 @@ fn run_bounded_child(
         output_exceeded = true;
     }
 
+    let console_error = has_console_error(&out_cap.bytes) || has_console_error(&err_cap.bytes);
+    let console_tail = if console_error {
+        let mut combined = Vec::new();
+        if !out_cap.bytes.is_empty() {
+            combined.extend_from_slice(&out_cap.bytes);
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(&err_cap.bytes);
+        format_stderr_tail(&combined)
+    } else {
+        None
+    };
+
     ChildRunOutcome {
         record: ChildProcessRecord {
             program: program.display().to_string(),
@@ -1297,6 +1393,8 @@ fn run_bounded_child(
         },
         spawn_error: None,
         output_exceeded,
+        console_error,
+        console_tail,
     }
 }
 
@@ -1455,6 +1553,12 @@ fn run_native_with_hooks(
             wall_elapsed_ms: 0,
         },
         phases: Vec::new(),
+        export_backend: None,
+        apply_backend: None,
+        export_fallback_reason: None,
+        apply_fallback_reason: None,
+        threads_used: 0,
+        winning_arm: None,
         routing: None,
         staging: StagingRecord {
             dir: None,
@@ -1542,6 +1646,7 @@ struct AdmittedSource {
 
 struct AdmittedInputs {
     bridge_path: PathBuf,
+    bridge_is_stock: bool,
     source_path: PathBuf,
     source_bytes: Vec<u8>,
     source_sha256: String,
@@ -1904,6 +2009,9 @@ fn phase_pre_snapshot_admission(
         }
         let bridge_path = resolve_native_bridge(config.native_bridge.as_deref())
             .map_err(|m| (OperationStatus::Invalid, m))?;
+        let bridge_bytes = read_bounded_regular(&bridge_path, MAX_REQUEST_BYTES, "native-bridge")
+            .map_err(BoundedReadError::into_status)?;
+        let bridge_is_stock = sha256_hex(&bridge_bytes) == stock_bridge_sha256();
         result.operation_result_admitted =
             check_operation_result_preflight(config, Some(&bridge_path));
 
@@ -2106,6 +2214,7 @@ fn phase_pre_snapshot_admission(
         Ok(AdmittedInputs {
             destination_companions,
             bridge_path,
+            bridge_is_stock,
             source_path: admitted_source.source_path,
             source_bytes: admitted_source.source_bytes,
             source_sha256: admitted_source.source_sha256,
@@ -2341,6 +2450,7 @@ fn phase_rust_route_with_hook(
     source_sha256: &str,
     staging_dir: &Path,
     deadline: Instant,
+    threads: usize,
     result: &mut OperationResult,
     after_route_hook: Option<&mut dyn FnMut()>,
 ) -> Result<(crate::model::Output, PathBuf), (OperationStatus, String)> {
@@ -2349,8 +2459,12 @@ fn phase_rust_route_with_hook(
         return Err(err);
     }
     let t_route = Instant::now();
-    let route_output = match catch_unwind(AssertUnwindSafe(|| {
-        crate::run_json_with_control(request_bytes, Some(route_control(deadline)))
+    let outcome = match catch_unwind(AssertUnwindSafe(|| {
+        crate::run_json_with_threads_and_control_outcome(
+            request_bytes,
+            Some(route_control(deadline)),
+            threads,
+        )
     })) {
         Ok(out) => out,
         Err(_) => {
@@ -2359,6 +2473,9 @@ fn phase_rust_route_with_hook(
             return Err((OperationStatus::InternalError, msg));
         }
     };
+    result.threads_used = outcome.threads_used;
+    result.winning_arm = outcome.winning_arm;
+    let route_output = outcome.output;
     result.routing = Some(summarize_routing(&route_output));
     if let Some(hook) = after_route_hook {
         hook();
@@ -2413,6 +2530,1506 @@ fn phase_rust_route_with_hook(
     Ok((route_output, staged_plan))
 }
 
+fn format_error_to_op_status(err: FormatError) -> (OperationStatus, String) {
+    match err {
+        FormatError::Invalid(m) | FormatError::Io(m) => (OperationStatus::Invalid, m),
+        FormatError::Unsupported(m) | FormatError::Fallback(_, m) => {
+            (OperationStatus::Unsupported, m)
+        }
+        FormatError::AdmissionExceeded(m) => (OperationStatus::AdmissionExceeded, m),
+        FormatError::NativeValidation(m) => (OperationStatus::NativeValidationFailed, m),
+    }
+}
+
+fn detect_board_has_teardrops(board_bytes: &[u8]) -> Result<bool, (OperationStatus, String)> {
+    let text = std::str::from_utf8(board_bytes).map_err(|e| {
+        (
+            OperationStatus::Invalid,
+            format!("board is not valid UTF-8: {e}"),
+        )
+    })?;
+    let root = parse_single_root(text, false).map_err(format_error_to_op_status)?;
+    let is_enabled_yes = |node: &SexprNode<'_>| -> bool {
+        if let Some(en) = node.find_child("enabled") {
+            return parse_yes_no_flag(en) == Some(true);
+        }
+        parse_yes_no_flag(node).unwrap_or(false)
+    };
+    if root
+        .find_child("general")
+        .and_then(|g| g.find_child("legacy_teardrops"))
+        .and_then(parse_yes_no_flag)
+        == Some(true)
+    {
+        return Ok(true);
+    }
+    for z in root.find_children("zone") {
+        if z.find_child("teardrop").is_some()
+            || z.find_child("attr")
+                .and_then(|a| a.find_child("teardrop"))
+                .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    for fp in root.find_children("footprint") {
+        for pad in fp.find_children("pad") {
+            if pad.find_child("teardrops").is_some_and(is_enabled_yes) {
+                return Ok(true);
+            }
+        }
+        for z in fp.find_children("zone") {
+            if z.find_child("teardrop").is_some()
+                || z.find_child("attr")
+                    .and_then(|a| a.find_child("teardrop"))
+                    .is_some()
+            {
+                return Ok(true);
+            }
+        }
+    }
+    for via in root.find_children("via") {
+        if via.find_child("teardrops").is_some_and(is_enabled_yes) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn detect_unselected_teardrop_nets(
+    saved_board_bytes: &[u8],
+    selected_names: &BTreeSet<String>,
+) -> Result<Vec<String>, (OperationStatus, String)> {
+    let mut outside: BTreeSet<String> =
+        export::detect_unselected_refill_teardrops(saved_board_bytes, selected_names)
+            .map_err(format_error_to_op_status)?
+            .into_iter()
+            .collect();
+    let text = std::str::from_utf8(saved_board_bytes).map_err(|e| {
+        (
+            OperationStatus::Invalid,
+            format!("saved board is not valid UTF-8: {e}"),
+        )
+    })?;
+    let root = parse_single_root(text, false).map_err(format_error_to_op_status)?;
+    let mut net_by_id: BTreeMap<i64, String> = BTreeMap::new();
+    for n in root.find_children("net") {
+        let ch = n.children();
+        if let (Some(id_s), Some(name)) = (
+            ch.first().and_then(|x| x.as_str()),
+            ch.get(1).and_then(|x| x.as_str()),
+        ) {
+            if let Ok(id) = id_s.parse::<i64>() {
+                net_by_id.insert(id, name.to_owned());
+            }
+        }
+    }
+    let check_zone = |z: &SexprNode<'_>, outside: &mut BTreeSet<String>| {
+        let is_td = z.find_child("teardrop").is_some()
+            || z.find_child("attr")
+                .and_then(|a| a.find_child("teardrop"))
+                .is_some();
+        if !is_td {
+            return;
+        }
+        if let Some(nn) = z
+            .find_child("net_name")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+        {
+            if !nn.is_empty() && !selected_names.contains(nn) {
+                outside.insert(nn.to_owned());
+                return;
+            }
+        }
+        if let Some(net_node) = z
+            .find_child("net")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+        {
+            if let Ok(id) = net_node.parse::<i64>() {
+                if id > 0 {
+                    if let Some(name) = net_by_id.get(&id) {
+                        if !name.is_empty() && !selected_names.contains(name) {
+                            outside.insert(name.clone());
+                        }
+                    }
+                }
+            } else if !net_node.is_empty() && !selected_names.contains(net_node) {
+                outside.insert(net_node.to_owned());
+            }
+        }
+    };
+    for z in root.find_children("zone") {
+        check_zone(z, &mut outside);
+    }
+    for fp in root.find_children("footprint") {
+        for z in fp.find_children("zone") {
+            check_zone(z, &mut outside);
+        }
+    }
+    Ok(outside.into_iter().collect())
+}
+
+fn parse_yes_no_flag(node: &SexprNode<'_>) -> Option<bool> {
+    match node.children().first().and_then(|n| n.as_str()) {
+        Some("yes") => Some(true),
+        Some("no") => Some(false),
+        _ => None,
+    }
+}
+
+fn compute_published_fp_lib_table(
+    table: &[u8],
+    canonical_source: &Path,
+    output: &Path,
+) -> Result<Vec<u8>, (OperationStatus, String)> {
+    let source_dir = parent_dir_or_dot(canonical_source);
+    let dest_parent = parent_dir_or_dot(output);
+    let dest_dir = fs::canonicalize(dest_parent).map_err(|e| {
+        (
+            OperationStatus::PublicationRefused,
+            format!(
+                "cannot resolve destination directory {}: {e}",
+                dest_parent.display()
+            ),
+        )
+    })?;
+    let mut desired = relocated_footprint_table(table, source_dir, Some(&dest_dir))
+        .map_err(format_error_to_op_status)?;
+    let incumbent_path = output.with_file_name("fp-lib-table");
+    match fs::symlink_metadata(&incumbent_path) {
+        Ok(_) => {
+            let incumbent = read_bounded_regular(
+                &incumbent_path,
+                MAX_REQUEST_BYTES,
+                "destination footprint library table",
+            )
+            .map_err(|e| (OperationStatus::PublicationRefused, e.into_status().1))?;
+            if incumbent != desired
+                && equivalent_tables(table, source_dir, &incumbent, &dest_dir).unwrap_or(false)
+            {
+                desired = incumbent;
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err((
+                OperationStatus::PublicationRefused,
+                format!("cannot inspect {}: {e}", incumbent_path.display()),
+            ));
+        }
+    }
+    Ok(desired)
+}
+
+fn json_strict_i64(v: &serde_json::Value) -> Option<i64> {
+    match v {
+        serde_json::Value::Number(n) => n.as_i64(),
+        _ => None,
+    }
+}
+
+fn apply_rules_and_limits_to_input(
+    input: &mut Input,
+    rules_bytes: Option<&[u8]>,
+    limits_bytes: Option<&[u8]>,
+) -> Result<(), (OperationStatus, String)> {
+    if let Some(raw) = rules_bytes {
+        let obj = parse_json_object_no_dup_keys(raw).map_err(format_error_to_op_status)?;
+        let required = ["width_nm", "clearance_nm", "grid_nm", "edge_clearance_nm"];
+        let optional = [
+            "hole_clearance_nm",
+            "same_net_hole_clearance_nm",
+            "solder_mask_expansion_nm",
+            "solder_mask_min_width_nm",
+            "solder_mask_to_copper_clearance_nm",
+        ];
+        for key in required {
+            if !obj.contains_key(key) {
+                return Err((
+                    OperationStatus::Invalid,
+                    "all four explicit routing rules are required".to_owned(),
+                ));
+            }
+        }
+        for (key, val) in &obj {
+            let is_req = required.contains(&key.as_str());
+            let is_opt = optional.contains(&key.as_str());
+            if !is_req && !is_opt {
+                return Err((
+                    OperationStatus::Invalid,
+                    "all four explicit routing rules are required".to_owned(),
+                ));
+            }
+            let n = json_strict_i64(val).ok_or_else(|| {
+                (
+                    OperationStatus::Invalid,
+                    if is_req {
+                        "routing rules must be positive integer nanometres".to_owned()
+                    } else {
+                        "optional routing rules must be nonnegative integer nanometres".to_owned()
+                    },
+                )
+            })?;
+            if is_req && n <= 0 {
+                return Err((
+                    OperationStatus::Invalid,
+                    "routing rules must be positive integer nanometres".to_owned(),
+                ));
+            }
+            if is_opt && n < 0 {
+                return Err((
+                    OperationStatus::Invalid,
+                    "optional routing rules must be nonnegative integer nanometres".to_owned(),
+                ));
+            }
+        }
+        let mut r = Rules {
+            width_nm: json_strict_i64(&obj["width_nm"]).unwrap_or(0),
+            clearance_nm: json_strict_i64(&obj["clearance_nm"]).unwrap_or(0),
+            grid_nm: json_strict_i64(&obj["grid_nm"]).unwrap_or(0),
+            edge_clearance_nm: json_strict_i64(&obj["edge_clearance_nm"]).unwrap_or(0),
+            hole_clearance_nm: obj
+                .get("hole_clearance_nm")
+                .and_then(json_strict_i64)
+                .unwrap_or(0),
+            same_net_hole_clearance_nm: obj
+                .get("same_net_hole_clearance_nm")
+                .and_then(json_strict_i64)
+                .unwrap_or(0),
+            solder_mask_expansion_nm: obj
+                .get("solder_mask_expansion_nm")
+                .and_then(json_strict_i64)
+                .unwrap_or(0),
+            solder_mask_min_width_nm: obj
+                .get("solder_mask_min_width_nm")
+                .and_then(json_strict_i64)
+                .unwrap_or(0),
+            solder_mask_to_copper_clearance_nm: obj
+                .get("solder_mask_to_copper_clearance_nm")
+                .and_then(json_strict_i64)
+                .unwrap_or(0),
+        };
+        if let Some(bds) = &input.board_design_settings {
+            for (k, val, floor) in [
+                ("width_nm", r.width_nm, bds.min_track_width_nm),
+                ("clearance_nm", r.clearance_nm, bds.min_clearance_nm),
+                (
+                    "edge_clearance_nm",
+                    r.edge_clearance_nm,
+                    bds.min_edge_clearance_nm,
+                ),
+            ] {
+                if val < floor {
+                    return Err((
+                        OperationStatus::Invalid,
+                        format!("{k}={val} is below native floor {floor}"),
+                    ));
+                }
+            }
+            let has_drills = !input.holes.is_empty()
+                || input.pads.iter().any(|p| p.drill.is_some())
+                || !input.vias.is_empty();
+            if has_drills {
+                r.hole_clearance_nm = r.hole_clearance_nm.max(bds.min_hole_clearance_nm);
+            }
+            if bds.solder_mask_expansion_nm > 0 {
+                r.solder_mask_expansion_nm =
+                    r.solder_mask_expansion_nm.max(bds.solder_mask_expansion_nm);
+            }
+            if bds.solder_mask_min_width_nm > 0 {
+                r.solder_mask_min_width_nm =
+                    r.solder_mask_min_width_nm.max(bds.solder_mask_min_width_nm);
+            }
+            if bds.solder_mask_to_copper_clearance_nm > 0 {
+                r.solder_mask_to_copper_clearance_nm = r
+                    .solder_mask_to_copper_clearance_nm
+                    .max(bds.solder_mask_to_copper_clearance_nm);
+            }
+        }
+        input.rules = r;
+    }
+    if let Some(raw) = limits_bytes {
+        parse_json_object_no_dup_keys(raw).map_err(format_error_to_op_status)?;
+        let limits: Limits = serde_json::from_slice(raw).map_err(|e| {
+            (
+                OperationStatus::Invalid,
+                format!("invalid limits JSON: {e}"),
+            )
+        })?;
+        input.limits = limits;
+    }
+    Ok(())
+}
+
+fn serialize_request_input(
+    input: &Input,
+    has_rules: bool,
+    has_limits: bool,
+) -> Result<Vec<u8>, (OperationStatus, String)> {
+    let mut val = serde_json::to_value(input).map_err(|e| {
+        (
+            OperationStatus::InternalError,
+            format!("cannot serialize exported request JSON: {e}"),
+        )
+    })?;
+    if let Some(obj) = val.as_object_mut() {
+        if !has_rules {
+            obj.remove("rules");
+        }
+        if !has_limits {
+            obj.remove("limits");
+        }
+    }
+    let bytes = serde_json::to_vec(&val).map_err(|e| {
+        (
+            OperationStatus::InternalError,
+            format!("cannot encode exported request JSON: {e}"),
+        )
+    })?;
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err((
+            OperationStatus::AdmissionExceeded,
+            format!("exported JSON exceeds {MAX_REQUEST_BYTES} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn write_drc_sidecars(
+    board_path: &Path,
+    drc_pro_bytes: Option<&[u8]>,
+    dru_bytes: Option<&[u8]>,
+    fp_table_bytes: Option<&[u8]>,
+) -> Result<(), (OperationStatus, String)> {
+    if let Some(table) = fp_table_bytes {
+        let tbl_path = board_path.with_file_name("fp-lib-table");
+        write_file_create_new(&tbl_path, table, 0o644).map_err(|e| {
+            (
+                OperationStatus::ChildProcessError,
+                format!("cannot write DRC fp-lib-table {}: {e}", tbl_path.display()),
+            )
+        })?;
+    }
+    if let Some(pro) = drc_pro_bytes {
+        let pro_path = board_path.with_extension("kicad_pro");
+        write_file_create_new(&pro_path, pro, 0o644).map_err(|e| {
+            (
+                OperationStatus::ChildProcessError,
+                format!("cannot write DRC .kicad_pro {}: {e}", pro_path.display()),
+            )
+        })?;
+    }
+    if let Some(dru) = dru_bytes {
+        let dru_path = board_path.with_extension("kicad_dru");
+        write_file_create_new(&dru_path, dru, 0o644).map_err(|e| {
+            (
+                OperationStatus::ChildProcessError,
+                format!("cannot write DRC .kicad_dru {}: {e}", dru_path.display()),
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn run_kicad_cli_drc(
+    board_path: &Path,
+    report_path: &Path,
+    refill_zones: bool,
+    save_board: bool,
+    deadline: Instant,
+    max_child_output_bytes: usize,
+    stage_lease: Option<&std::process::ChildStdin>,
+) -> Result<
+    (apply::DrcReport, ChildProcessRecord),
+    (OperationStatus, String, Option<ChildProcessRecord>),
+> {
+    let mut args: Vec<OsString> = vec![
+        "pcb".into(),
+        "drc".into(),
+        "--format".into(),
+        "json".into(),
+        "--severity-all".into(),
+        "--all-track-errors".into(),
+        "--units".into(),
+        "mm".into(),
+    ];
+    if refill_zones {
+        args.push("--refill-zones".into());
+    }
+    if save_board {
+        args.push("--save-board".into());
+    }
+    args.push("--output".into());
+    args.push(report_path.as_os_str().to_os_string());
+    args.push(board_path.as_os_str().to_os_string());
+
+    let outcome = run_bounded_child(
+        Path::new("kicad-cli"),
+        &args,
+        deadline,
+        max_child_output_bytes,
+        stage_lease,
+    );
+    if outcome.spawn_error.is_some()
+        || outcome.record.timed_out
+        || outcome.record.cancelled
+        || outcome.output_exceeded
+        || outcome.record.signal.is_some()
+        || outcome.record.exit_code != Some(0)
+    {
+        let (st, msg) = parse_child_failure(&outcome, "native DRC");
+        let mapped = match st {
+            OperationStatus::Cancelled
+            | OperationStatus::OperationTimeout
+            | OperationStatus::ChildOutputExceeded => st,
+            _ => OperationStatus::NativeValidationFailed,
+        };
+        return Err((mapped, msg, Some(outcome.record)));
+    }
+    if outcome.console_error {
+        let tail = outcome.console_tail.as_deref().unwrap_or("console error");
+        return Err((
+            OperationStatus::NativeValidationFailed,
+            format!("native DRC emitted console error: {tail}"),
+            Some(outcome.record),
+        ));
+    }
+    let bytes =
+        read_bounded_regular(report_path, MAX_REQUEST_BYTES, "native DRC report").map_err(|e| {
+            (
+                OperationStatus::NativeValidationFailed,
+                format!("native DRC report unavailable: {}", e.into_status().1),
+                Some(outcome.record.clone()),
+            )
+        })?;
+    let parsed = apply::parse_drc_report(&bytes).map_err(|e| {
+        let msg = match e {
+            FormatError::NativeValidation(m) => m,
+            other => format!("native DRC did not produce a valid result: {other}"),
+        };
+        (
+            OperationStatus::NativeValidationFailed,
+            msg,
+            Some(outcome.record.clone()),
+        )
+    })?;
+    Ok((parsed, outcome.record))
+}
+
+struct SavedBeforeDrc {
+    board_path: PathBuf,
+    board_bytes: Vec<u8>,
+    report: apply::DrcReport,
+    child: Option<ChildProcessRecord>,
+}
+
+struct RustExportStep {
+    request_bytes: Vec<u8>,
+    staged_request: PathBuf,
+    published_table: Option<Vec<u8>>,
+    input_has_zones: bool,
+    child: Option<ChildProcessRecord>,
+}
+
+enum RustExportOutcome {
+    Exported(RustExportStep),
+    Fallback {
+        reason: kicad_format::FallbackReason,
+        detail: String,
+    },
+}
+
+fn prepare_drc_pro_bytes(
+    project_bytes: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, (OperationStatus, String)> {
+    match project_bytes {
+        Some(raw) => clear_drc_exclusions(raw)
+            .map(Some)
+            .map_err(format_error_to_op_status),
+        None => Ok(None),
+    }
+}
+
+fn prepare_before_drc_in_dir(
+    before_dir: &Path,
+    admitted: &AdmittedInputs,
+    drc_pro_bytes: Option<&[u8]>,
+    refill_zones: bool,
+    save_board: bool,
+    deadline: Instant,
+    max_child_output_bytes: usize,
+    stage_lease: Option<&std::process::ChildStdin>,
+) -> Result<SavedBeforeDrc, (OperationStatus, String, Option<ChildProcessRecord>)> {
+    fs::create_dir_all(before_dir).map_err(|e| {
+        (
+            OperationStatus::ChildProcessError,
+            format!("cannot create before DRC directory: {e}"),
+            None,
+        )
+    })?;
+    let source_name = admitted
+        .source_path
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("source.kicad_pcb"));
+    let before_board = before_dir.join(source_name);
+    write_file_create_new(&before_board, &admitted.source_bytes, 0o644).map_err(|e| {
+        (
+            OperationStatus::ChildProcessError,
+            format!("cannot write before DRC board: {e}"),
+            None,
+        )
+    })?;
+    let before_fp = if let Some(tbl) = admitted.footprint_table.as_deref() {
+        let src_dir = parent_dir_or_dot(&admitted.source_path);
+        let rel = relocated_footprint_table(tbl, src_dir, Some(before_dir)).map_err(|e| {
+            let (st, msg) = format_error_to_op_status(e);
+            (st, msg, None)
+        })?;
+        Some(rel)
+    } else {
+        None
+    };
+    write_drc_sidecars(
+        &before_board,
+        drc_pro_bytes,
+        admitted.dru_bytes.as_deref(),
+        before_fp.as_deref(),
+    )
+    .map_err(|(st, msg)| (st, msg, None))?;
+    let report_path = before_dir.join("before-drc.json");
+    let (report, child) = run_kicad_cli_drc(
+        &before_board,
+        &report_path,
+        refill_zones,
+        save_board,
+        deadline,
+        max_child_output_bytes,
+        stage_lease,
+    )?;
+    let board_bytes = if save_board {
+        read_bounded_regular(&before_board, MAX_CANDIDATE_BYTES, "refilled source board").map_err(
+            |e| {
+                let (st, msg) = e.into_status();
+                (st, msg, Some(child.clone()))
+            },
+        )?
+    } else {
+        admitted.source_bytes.clone()
+    };
+    Ok(SavedBeforeDrc {
+        board_path: before_board,
+        board_bytes,
+        report,
+        child: Some(child),
+    })
+}
+
+fn run_rust_export(
+    config: &OperationConfig,
+    admitted: &AdmittedInputs,
+    staging_dir: &Path,
+    deadline: Instant,
+    stage_lease: Option<&std::process::ChildStdin>,
+    saved_before_drc: &mut Option<SavedBeforeDrc>,
+) -> Result<RustExportOutcome, (OperationStatus, String, Option<ChildProcessRecord>)> {
+    let text = std::str::from_utf8(&admitted.source_bytes).map_err(|e| {
+        (
+            OperationStatus::Invalid,
+            format!("source board is not valid UTF-8: {e}"),
+            None,
+        )
+    })?;
+    let root = sexpr::parse_single_root(text, false).map_err(|e| {
+        let (st, msg) = format_error_to_op_status(e);
+        (st, msg, None)
+    })?;
+    if let Err(err) = export::precheck_board(
+        &root,
+        export::ExportOptions {
+            max_expansions: config.max_expansions,
+            zones_refilled: true,
+        },
+    ) {
+        return match err {
+            FormatError::Fallback(reason, detail) => {
+                Ok(RustExportOutcome::Fallback { reason, detail })
+            }
+            other => {
+                let (st, msg) = format_error_to_op_status(other);
+                Err((st, msg, None))
+            }
+        };
+    }
+
+    let published_table = if let Some(tbl) = admitted.footprint_table.as_deref() {
+        let bytes = compute_published_fp_lib_table(tbl, &admitted.source_path, &config.output)
+            .map_err(|(st, msg)| (st, msg, None))?;
+        companions::inspect(
+            &config.output,
+            admitted.project_bytes.as_deref(),
+            admitted.dru_bytes.as_deref(),
+            Some(&bytes),
+            admitted.destination_companions,
+        )
+        .map_err(|msg| (OperationStatus::PublicationRefused, msg, None))?;
+        Some(bytes)
+    } else {
+        None
+    };
+
+    let has_copper_zones =
+        export::detect_board_has_copper_zones(&admitted.source_bytes).map_err(|e| {
+            let (st, msg) = format_error_to_op_status(e);
+            (st, msg, None)
+        })?;
+    let mut export_child = None;
+    let export_board_bytes: &[u8] = if has_copper_zones {
+        let drc_pro_bytes = prepare_drc_pro_bytes(admitted.project_bytes.as_deref())
+            .map_err(|(st, msg)| (st, msg, None))?;
+        let before_dir = staging_dir.join("before-drc");
+        let saved = prepare_before_drc_in_dir(
+            &before_dir,
+            admitted,
+            drc_pro_bytes.as_deref(),
+            true,
+            true,
+            deadline,
+            config.max_child_output_bytes,
+            stage_lease,
+        )?;
+        export_child = saved.child.clone();
+        *saved_before_drc = Some(saved);
+        &saved_before_drc
+            .as_ref()
+            .expect("saved before drc")
+            .board_bytes
+    } else {
+        &admitted.source_bytes
+    };
+
+    let mut exp = match export::export_snapshot_from_bytes(
+        export_board_bytes,
+        admitted.project_bytes.as_deref(),
+        admitted.dru_bytes.as_deref(),
+        export::ExportOptions {
+            max_expansions: config.max_expansions,
+            zones_refilled: has_copper_zones,
+        },
+    ) {
+        Ok(res) => res,
+        Err(FormatError::Fallback(reason, detail)) => {
+            return Ok(RustExportOutcome::Fallback { reason, detail });
+        }
+        Err(other) => {
+            let (st, msg) = format_error_to_op_status(other);
+            return Err((st, msg, export_child));
+        }
+    };
+    exp.input.source_id = admitted.source_sha256.clone();
+    apply_rules_and_limits_to_input(
+        &mut exp.input,
+        admitted.rules_bytes.as_deref(),
+        admitted.limits_bytes.as_deref(),
+    )
+    .map_err(|(st, msg)| (st, msg, export_child.clone()))?;
+    if config.routing_options != crate::model::RoutingOptions::default() {
+        exp.input.routing_options = Some(config.routing_options.clone());
+    }
+    let request_bytes = serialize_request_input(
+        &exp.input,
+        admitted.rules_bytes.is_some(),
+        admitted.limits_bytes.is_some(),
+    )
+    .map_err(|(st, msg)| (st, msg, export_child.clone()))?;
+    let staged_request = staging_dir.join("request.json");
+    write_file_create_new(&staged_request, &request_bytes, 0o600).map_err(|e| {
+        (
+            OperationStatus::InternalError,
+            format!("cannot write staged request.json: {e}"),
+            export_child.clone(),
+        )
+    })?;
+    let input_has_zones = !exp.input.zones.is_empty();
+    Ok(RustExportOutcome::Exported(RustExportStep {
+        request_bytes,
+        staged_request,
+        published_table,
+        input_has_zones,
+        child: export_child,
+    }))
+}
+
+#[derive(Deserialize)]
+struct PourFactsFailure {
+    kind: String,
+    #[serde(default)]
+    pad: Option<String>,
+    #[serde(default)]
+    net_layer: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PourFactsReport {
+    passed: bool,
+    #[serde(default)]
+    failures: Vec<PourFactsFailure>,
+}
+
+fn run_pour_facts_check(
+    config: &OperationConfig,
+    bridge_path: &Path,
+    before_board: &Path,
+    candidate_board: &Path,
+    output_path: &Path,
+    deadline: Instant,
+    stage_lease: Option<&std::process::ChildStdin>,
+) -> Result<ChildProcessRecord, (OperationStatus, String, Option<ChildProcessRecord>)> {
+    let mut args: Vec<OsString> = vec![
+        "-B".into(),
+        bridge_path.as_os_str().to_os_string(),
+        "pour-facts".into(),
+        before_board.as_os_str().to_os_string(),
+        candidate_board.as_os_str().to_os_string(),
+        output_path.as_os_str().to_os_string(),
+    ];
+    if let Some(pct) = config.pour_area_loss {
+        args.push("--pour-area-loss".into());
+        args.push(format!("{pct}").into());
+    }
+    if let Some(min_spokes) = config.pour_min_spokes {
+        args.push("--pour-min-spokes".into());
+        args.push(min_spokes.to_string().into());
+    }
+    let outcome = run_bounded_child(
+        &config.python,
+        &args,
+        deadline,
+        config.max_child_output_bytes,
+        stage_lease,
+    );
+    if outcome.spawn_error.is_some()
+        || outcome.record.timed_out
+        || outcome.record.cancelled
+        || outcome.output_exceeded
+        || outcome.record.signal.is_some()
+        || outcome.record.exit_code != Some(0)
+    {
+        let (st, msg) = parse_child_failure(&outcome, "pour_integrity");
+        return Err((st, msg, Some(outcome.record)));
+    }
+    let bytes =
+        read_bounded_regular(output_path, MAX_REQUEST_BYTES, "pour-facts report").map_err(|e| {
+            (
+                OperationStatus::ChildProcessError,
+                e.into_status().1,
+                Some(outcome.record.clone()),
+            )
+        })?;
+    let report: PourFactsReport = serde_json::from_slice(&bytes).map_err(|e| {
+        (
+            OperationStatus::ChildProcessError,
+            format!("invalid pour-facts report: {e}"),
+            Some(outcome.record.clone()),
+        )
+    })?;
+    if !report.passed {
+        let summary = report
+            .failures
+            .iter()
+            .take(5)
+            .map(|f| {
+                format!(
+                    "{}:{}",
+                    f.kind,
+                    f.pad
+                        .as_deref()
+                        .or(f.net_layer.as_deref())
+                        .unwrap_or("unknown")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err((
+            OperationStatus::NativeValidationFailed,
+            format!("pour_integrity failed: {summary}"),
+            Some(outcome.record),
+        ));
+    }
+    Ok(outcome.record)
+}
+
+fn build_refilled_copper(
+    saved_board_bytes: &[u8],
+    shift: [i64; 2],
+    introduced: &BTreeMap<String, usize>,
+    opens: &[serde_json::Value],
+) -> Result<Option<refill::RefilledCopper>, (OperationStatus, String)> {
+    let mut thermals: Vec<serde_json::Value> = Vec::new();
+    let mut nonthermal_count = 0usize;
+    for (key, count) in introduced {
+        let parsed: serde_json::Value = serde_json::from_str(key).map_err(|e| {
+            (
+                OperationStatus::InternalError,
+                format!("invalid DRC violation key: {e}"),
+            )
+        })?;
+        if parsed.get("type").and_then(|v| v.as_str()) == Some("starved_thermal") {
+            thermals.push(parsed);
+        } else {
+            nonthermal_count += *count;
+        }
+    }
+    if opens.is_empty() && (thermals.is_empty() || nonthermal_count > 0) {
+        return Ok(None);
+    }
+    let data = export::extract_refilled_copper(saved_board_bytes, shift)
+        .map_err(format_error_to_op_status)?;
+    let mut thermal_contacts = BTreeSet::new();
+    if !thermals.is_empty() {
+        let snap = export::parse_board_copper_snapshot(saved_board_bytes)
+            .map_err(format_error_to_op_status)?;
+        let zone_ids: BTreeSet<&str> = data.zones.keys().map(|s| s.as_str()).collect();
+        let pad_ids: BTreeSet<&str> = snap.pads.iter().map(|p| p.id.as_str()).collect();
+        for finding in thermals.iter().chain(opens.iter()) {
+            let mut f_zones = Vec::new();
+            let mut f_pads = Vec::new();
+            if let Some(items) = finding.get("items").and_then(|v| v.as_array()) {
+                for item in items {
+                    if let Some(uid) = item.get("uuid").and_then(|v| v.as_str()) {
+                        if zone_ids.contains(uid) {
+                            f_zones.push(uid);
+                        }
+                        if pad_ids.contains(uid) {
+                            f_pads.push(uid);
+                        }
+                    }
+                }
+            }
+            for z in f_zones {
+                for p in &f_pads {
+                    thermal_contacts.insert((z.to_owned(), (*p).to_owned()));
+                }
+            }
+        }
+    }
+    Ok(Some(refill::RefilledCopper {
+        zones: data.zones,
+        teardrops: data.teardrops,
+        introduced_violations: nonthermal_count,
+        thermal_contacts,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rust_apply_validate(
+    config: &OperationConfig,
+    op_id: &str,
+    admitted: &AdmittedInputs,
+    staging_dir: &Path,
+    deadline: Instant,
+    stage_lease: Option<&std::process::ChildStdin>,
+    request_bytes: &[u8],
+    req_sha: &str,
+    published_table: Option<&[u8]>,
+    route_output: &mut Output,
+    saved_before_drc: &mut Option<SavedBeforeDrc>,
+    result: &mut OperationResult,
+) -> Result<Vec<u8>, (OperationStatus, String)> {
+    let t_phase = Instant::now();
+    let fail = |result: &mut OperationResult,
+                t: Instant,
+                status: OperationStatus,
+                msg: String,
+                child: Option<ChildProcessRecord>| {
+        push_failed_phase(
+            result,
+            "native_apply_validate",
+            t.elapsed(),
+            msg.clone(),
+            child,
+        );
+        Err((status, msg))
+    };
+
+    if let Some(pct) = config.pour_area_loss {
+        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+            return fail(
+                result,
+                t_phase,
+                OperationStatus::UsageRefused,
+                "pour area loss percentage must be finite and in 0..=100".to_owned(),
+                None,
+            );
+        }
+    }
+    if let Some(spokes) = config.pour_min_spokes {
+        if spokes > 16 {
+            return fail(
+                result,
+                t_phase,
+                OperationStatus::UsageRefused,
+                "pour min spokes must be an integer in 0..=16".to_owned(),
+                None,
+            );
+        }
+    }
+    if route_output.version != RESULT_VERSION
+        || route_output.status != Status::Complete
+        || route_output.request_sha256.as_deref() != Some(req_sha)
+        || route_output.source_id != admitted.source_sha256
+    {
+        return fail(
+            result,
+            t_phase,
+            OperationStatus::InternalError,
+            "routing plan metadata does not match request or source".to_owned(),
+            None,
+        );
+    }
+    if !route_output.removed_track_ids.is_empty() {
+        return fail(
+            result,
+            t_phase,
+            OperationStatus::Unsupported,
+            "this slice cannot remove input copper".to_owned(),
+            None,
+        );
+    }
+    if let Err(err) = parse_json_object_no_dup_keys(request_bytes) {
+        let (st, msg) = format_error_to_op_status(err);
+        return fail(result, t_phase, st, msg, None);
+    }
+    let parsed_input: Input = match serde_json::from_slice(request_bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            return fail(
+                result,
+                t_phase,
+                OperationStatus::Invalid,
+                format!("expected request is not valid Input JSON: {e}"),
+                None,
+            );
+        }
+    };
+    let mut rules_input = parsed_input.clone();
+    let eff_rules = match crate::rules::resolve_effective_rules(&mut rules_input) {
+        Ok(r) => r,
+        Err(f) => {
+            return fail(
+                result,
+                t_phase,
+                map_routing_status(f.status),
+                f.reason,
+                None,
+            );
+        }
+    };
+    if let Err(err) = export::verify_added_copper_sizes(
+        &rules_input,
+        &eff_rules,
+        &route_output.added_tracks,
+        &route_output.added_vias,
+        &route_output.diff_pairs,
+    ) {
+        let (st, msg) = format_error_to_op_status(err);
+        return fail(result, t_phase, st, msg, None);
+    }
+
+    let net_names: BTreeMap<u32, String> = parsed_input
+        .nets
+        .iter()
+        .filter(|n| n.id != 0)
+        .map(|n| (n.id, n.name.clone()))
+        .collect();
+    let selected_codes =
+        match apply::selected_net_codes(&net_names, parsed_input.routing_options.as_ref()) {
+            Ok(s) => s,
+            Err(err) => {
+                let (st, msg) = format_error_to_op_status(err);
+                return fail(result, t_phase, st, msg, None);
+            }
+        };
+    let selected_names: Option<BTreeSet<String>> = selected_codes.as_ref().map(|codes| {
+        codes
+            .iter()
+            .filter_map(|c| net_names.get(c).cloned())
+            .collect()
+    });
+    let has_copper_zones = match export::detect_board_has_copper_zones(&admitted.source_bytes) {
+        Ok(b) => b,
+        Err(err) => {
+            let (st, msg) = format_error_to_op_status(err);
+            return fail(result, t_phase, st, msg, None);
+        }
+    };
+    let has_teardrops = match detect_board_has_teardrops(&admitted.source_bytes) {
+        Ok(b) => b,
+        Err((st, msg)) => return fail(result, t_phase, st, msg, None),
+    };
+    let needs_refill = has_copper_zones || has_teardrops;
+    let drc_pro_bytes = match prepare_drc_pro_bytes(admitted.project_bytes.as_deref()) {
+        Ok(b) => b,
+        Err((st, msg)) => return fail(result, t_phase, st, msg, None),
+    };
+    let dest_name = config
+        .output
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("candidate.kicad_pcb"));
+    let pub_dir = parent_dir_or_dot(&config.output);
+
+    let mut applied = match apply::apply_edits_to_pcb_bytes(
+        &admitted.source_bytes,
+        route_output,
+        request_bytes,
+    ) {
+        Ok(a) => a,
+        Err(err) => {
+            let (st, msg) = format_error_to_op_status(err);
+            return fail(result, t_phase, st, msg, None);
+        }
+    };
+
+    let mut request_refill = has_copper_zones;
+    let mut attempt = 0usize;
+    loop {
+        let t_apply = Instant::now();
+        if let Err((st, msg)) = check_cancel_or_deadline(deadline) {
+            return fail(result, t_apply, st, msg, None);
+        }
+        let attempt_dir = staging_dir.join(format!("apply-validate-{attempt}"));
+        let after_dir = attempt_dir.join("after");
+        if let Err(e) = fs::create_dir_all(&after_dir) {
+            return fail(
+                result,
+                t_apply,
+                OperationStatus::ChildProcessError,
+                format!("cannot create apply DRC directory: {e}"),
+                None,
+            );
+        }
+        let temporary = after_dir.join(dest_name);
+        if let Err(e) = write_file_create_new(&temporary, &applied.bytes, 0o644) {
+            return fail(
+                result,
+                t_apply,
+                OperationStatus::ChildProcessError,
+                format!("cannot write candidate DRC board: {e}"),
+                None,
+            );
+        }
+        let after_fp = if let Some(pub_tbl) = published_table {
+            match relocated_footprint_table(pub_tbl, pub_dir, Some(&after_dir)) {
+                Ok(b) => Some(b),
+                Err(err) => {
+                    let (st, msg) = format_error_to_op_status(err);
+                    return fail(result, t_apply, st, msg, None);
+                }
+            }
+        } else {
+            None
+        };
+        if let Err((st, msg)) = write_drc_sidecars(
+            &temporary,
+            drc_pro_bytes.as_deref(),
+            admitted.dru_bytes.as_deref(),
+            after_fp.as_deref(),
+        ) {
+            return fail(result, t_apply, st, msg, None);
+        }
+
+        let probe_setup = if let Some(dru) = admitted.dru_bytes.as_deref() {
+            let probe =
+                match apply::generate_dru_probe(&applied.bytes, dru, &format!("{op_id}-{attempt}"))
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let (st, msg) = format_error_to_op_status(err);
+                        return fail(result, t_apply, st, msg, None);
+                    }
+                };
+            let probe_dir = attempt_dir.join("dru-probe");
+            if let Err(e) = fs::create_dir_all(&probe_dir) {
+                return fail(
+                    result,
+                    t_apply,
+                    OperationStatus::ChildProcessError,
+                    format!("cannot create dru probe directory: {e}"),
+                    None,
+                );
+            }
+            let probe_board = probe_dir.join(dest_name);
+            if let Err(e) = write_file_create_new(&probe_board, &probe.board_bytes, 0o644) {
+                return fail(
+                    result,
+                    t_apply,
+                    OperationStatus::ChildProcessError,
+                    format!("cannot write dru probe board: {e}"),
+                    None,
+                );
+            }
+            let probe_fp = if let Some(pub_tbl) = published_table {
+                match relocated_footprint_table(pub_tbl, pub_dir, Some(&probe_dir)) {
+                    Ok(b) => Some(b),
+                    Err(err) => {
+                        let (st, msg) = format_error_to_op_status(err);
+                        return fail(result, t_apply, st, msg, None);
+                    }
+                }
+            } else {
+                None
+            };
+            if let Err((st, msg)) = write_drc_sidecars(
+                &probe_board,
+                drc_pro_bytes.as_deref(),
+                Some(&probe.dru_bytes),
+                probe_fp.as_deref(),
+            ) {
+                return fail(result, t_apply, st, msg, None);
+            }
+            let probe_report_path = probe_dir.join("rules.json");
+            Some((probe, probe_board, probe_report_path))
+        } else {
+            None
+        };
+
+        let after_report_path = after_dir.join("after-drc.json");
+        let need_before = saved_before_drc.is_none();
+        let before_dir = attempt_dir.join("before");
+        let run_parallel = config.threads >= 2
+            && (u8::from(need_before) + 1 + u8::from(probe_setup.is_some())) >= 2;
+
+        let mut before_res = None;
+        let mut probe_res = None;
+        let after_res = if run_parallel {
+            std::thread::scope(|s| {
+                let b_handle = if need_before {
+                    Some(s.spawn(|| {
+                        prepare_before_drc_in_dir(
+                            &before_dir,
+                            admitted,
+                            drc_pro_bytes.as_deref(),
+                            needs_refill,
+                            needs_refill,
+                            deadline,
+                            config.max_child_output_bytes,
+                            stage_lease,
+                        )
+                    }))
+                } else {
+                    None
+                };
+                let p_handle = probe_setup.as_ref().map(|(_, p_board, p_rep)| {
+                    s.spawn(move || {
+                        run_kicad_cli_drc(
+                            p_board,
+                            p_rep,
+                            false,
+                            false,
+                            deadline,
+                            config.max_child_output_bytes,
+                            stage_lease,
+                        )
+                    })
+                });
+                let a_res = run_kicad_cli_drc(
+                    &temporary,
+                    &after_report_path,
+                    needs_refill,
+                    needs_refill,
+                    deadline,
+                    config.max_child_output_bytes,
+                    stage_lease,
+                );
+                if let Some(h) = b_handle {
+                    before_res = Some(h.join().unwrap_or_else(|_| {
+                        Err((
+                            OperationStatus::InternalError,
+                            "before DRC worker panicked".to_owned(),
+                            None,
+                        ))
+                    }));
+                }
+                if let Some(h) = p_handle {
+                    probe_res = Some(h.join().unwrap_or_else(|_| {
+                        Err((
+                            OperationStatus::InternalError,
+                            "dru probe DRC worker panicked".to_owned(),
+                            None,
+                        ))
+                    }));
+                }
+                a_res
+            })
+        } else {
+            if need_before {
+                before_res = Some(prepare_before_drc_in_dir(
+                    &before_dir,
+                    admitted,
+                    drc_pro_bytes.as_deref(),
+                    needs_refill,
+                    needs_refill,
+                    deadline,
+                    config.max_child_output_bytes,
+                    stage_lease,
+                ));
+            }
+            if let Some((_, p_board, p_rep)) = &probe_setup {
+                probe_res = Some(run_kicad_cli_drc(
+                    p_board,
+                    p_rep,
+                    false,
+                    false,
+                    deadline,
+                    config.max_child_output_bytes,
+                    stage_lease,
+                ));
+            }
+            run_kicad_cli_drc(
+                &temporary,
+                &after_report_path,
+                needs_refill,
+                needs_refill,
+                deadline,
+                config.max_child_output_bytes,
+                stage_lease,
+            )
+        };
+
+        if let Some(res) = before_res {
+            match res {
+                Ok(saved) => *saved_before_drc = Some(saved),
+                Err((st, msg, child)) => return fail(result, t_apply, st, msg, child),
+            }
+        }
+        if let (Some((probe, _, _)), Some(res)) = (&probe_setup, probe_res) {
+            let (probe_report, probe_child) = match res {
+                Ok(r) => r,
+                Err((st, msg, child)) => return fail(result, t_apply, st, msg, child),
+            };
+            if let Err(err) = apply::verify_dru_probe_report(
+                &probe_report,
+                &probe.marker,
+                &probe.probe_track_uuid,
+            ) {
+                let (st, msg) = format_error_to_op_status(err);
+                return fail(result, t_apply, st, msg, Some(probe_child));
+            }
+        }
+        let (after_report, after_child) = match after_res {
+            Ok(r) => r,
+            Err((st, msg, child)) => return fail(result, t_apply, st, msg, child),
+        };
+        let saved_candidate_bytes = if needs_refill {
+            match read_bounded_regular(&temporary, MAX_CANDIDATE_BYTES, "refilled candidate board")
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    let (st, msg) = e.into_status();
+                    return fail(result, t_apply, st, msg, Some(after_child));
+                }
+            }
+        } else {
+            applied.bytes.clone()
+        };
+        if needs_refill {
+            if let Some(sel_names) = selected_names.as_ref() {
+                match detect_unselected_teardrop_nets(&saved_candidate_bytes, sel_names) {
+                    Ok(outside) if !outside.is_empty() => {
+                        return fail(
+                            result,
+                            t_apply,
+                            OperationStatus::NativeValidationFailed,
+                            format!(
+                                "native refill added teardrop copper outside the --nets selection: {}",
+                                outside.join(", ")
+                            ),
+                            Some(after_child),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err((st, msg)) => {
+                        return fail(result, t_apply, st, msg, Some(after_child));
+                    }
+                }
+            }
+        }
+
+        let before_ref = saved_before_drc.as_ref().expect("before DRC computed");
+        let introduced = apply::diff_violations(&before_ref.report, &after_report);
+        let before_opens = match apply::extract_unconnected_pairs(&before_ref.report) {
+            Ok(p) => p,
+            Err(err) => {
+                let (st, msg) = format_error_to_op_status(err);
+                return fail(result, t_apply, st, msg, Some(after_child));
+            }
+        };
+        let after_opens = match apply::extract_unconnected_pairs(&after_report) {
+            Ok(p) => p,
+            Err(err) => {
+                let (st, msg) = format_error_to_op_status(err);
+                return fail(result, t_apply, st, msg, Some(after_child));
+            }
+        };
+        let conn_res = export::verify_saved_connectivity(
+            &before_ref.board_bytes,
+            &saved_candidate_bytes,
+            &before_opens,
+            &after_opens,
+            selected_names.as_ref(),
+        );
+
+        let is_selected_open = matches!(
+            &conn_res,
+            Err(FormatError::NativeValidation(m))
+                if m.contains("still has ") || m.contains("still reports open connections on selected nets")
+        );
+        let wants_refill_feedback = request_refill
+            && has_copper_zones
+            && ((is_selected_open && !after_report.unconnected_items.is_empty())
+                || (conn_res.is_ok() && !introduced.is_empty()));
+        if wants_refill_feedback {
+            let refilled_opt = build_refilled_copper(
+                &saved_candidate_bytes,
+                applied.centering_shift,
+                &introduced,
+                &after_report.unconnected_items,
+            );
+            if let Ok(Some(measured)) = refilled_opt {
+                let err_msg = match &conn_res {
+                    Err(err) => format_error_to_op_status(err.clone()).1,
+                    Ok(()) => "candidate introduces native DRC violations after refill".to_owned(),
+                };
+                push_failed_phase(
+                    result,
+                    "native_apply_validate",
+                    t_apply.elapsed(),
+                    err_msg,
+                    Some(after_child),
+                );
+                if let Err((st, msg)) = check_cancel_or_deadline(deadline) {
+                    return Err((st, msg));
+                }
+                let t_repair = Instant::now();
+                let repair_res = refill::repair_with_threads(
+                    parsed_input.clone(),
+                    measured,
+                    route_output,
+                    route_control(deadline),
+                    config.threads,
+                );
+                result.routing = Some(summarize_routing(route_output));
+                if let Err((st, msg)) = repair_res {
+                    push_failed_phase(
+                        result,
+                        "rust_refill_repair",
+                        t_repair.elapsed(),
+                        msg.clone(),
+                        None,
+                    );
+                    return Err((st, msg));
+                }
+                applied = match apply::apply_edits_to_pcb_bytes(
+                    &admitted.source_bytes,
+                    route_output,
+                    request_bytes,
+                ) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        let (st, msg) = format_error_to_op_status(err);
+                        push_failed_phase(
+                            result,
+                            "rust_refill_repair",
+                            t_repair.elapsed(),
+                            msg.clone(),
+                            None,
+                        );
+                        return Err((st, msg));
+                    }
+                };
+                result.phases.push(PhaseRecord {
+                    phase: "rust_refill_repair".into(),
+                    status: "ok".into(),
+                    elapsed_ms: t_repair.elapsed().as_millis() as u64,
+                    detail: None,
+                    child: None,
+                });
+                request_refill = false;
+                attempt += 1;
+                continue;
+            }
+        }
+
+        if let Err(err) = conn_res {
+            let (st, msg) = format_error_to_op_status(err);
+            return fail(result, t_apply, st, msg, Some(after_child));
+        }
+        if !introduced.is_empty() {
+            let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
+            for (finding, count) in &introduced {
+                let kind = serde_json::from_str::<serde_json::Value>(finding)
+                    .ok()
+                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                *by_type.entry(kind).or_insert(0) += count;
+            }
+            let summary = by_type
+                .into_iter()
+                .map(|(k, c)| format!("{k} ({c})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return fail(
+                result,
+                t_apply,
+                OperationStatus::NativeValidationFailed,
+                format!("candidate introduces native DRC violations: {summary}"),
+                Some(after_child),
+            );
+        }
+
+        let partial_net_filter = !config.routing_options.net_filters.is_empty();
+        let unconnected_bad = if partial_net_filter {
+            after_report.unconnected_items.len() > before_ref.report.unconnected_items.len()
+        } else {
+            !after_report.unconnected_items.is_empty()
+        };
+        if unconnected_bad {
+            return fail(
+                result,
+                t_apply,
+                OperationStatus::NativeValidationFailed,
+                "candidate still has unconnected items after native DRC".to_owned(),
+                Some(after_child),
+            );
+        }
+
+        if has_copper_zones {
+            let pour_report_path = attempt_dir.join("pour-facts.json");
+            if let Err((st, msg, child)) = run_pour_facts_check(
+                config,
+                &admitted.bridge_path,
+                &before_ref.board_path,
+                &temporary,
+                &pour_report_path,
+                deadline,
+                stage_lease,
+            ) {
+                return fail(result, t_apply, st, msg, child.or(Some(after_child)));
+            }
+        }
+
+        result.phases.push(PhaseRecord {
+            phase: "native_apply_validate".to_owned(),
+            status: "ok".to_owned(),
+            elapsed_ms: t_apply.elapsed().as_millis() as u64,
+            detail: None,
+            child: Some(after_child),
+        });
+        return Ok(saved_candidate_bytes);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_staged_phases(
     config: &OperationConfig,
@@ -2433,18 +4050,6 @@ fn execute_staged_phases(
         push_failed_phase(result, "native_export", Duration::ZERO, err.1.clone(), None);
         return Err(err);
     }
-    let staged_request = staging_dir.join("request.json");
-    let mut export_args: Vec<OsString> = vec![
-        "-B".into(),
-        admitted.bridge_path.as_os_str().to_os_string(),
-        "export".into(),
-        staged_source.as_os_str().to_os_string(),
-        staged_request.as_os_str().to_os_string(),
-        "--max-expansions".into(),
-        config.max_expansions.to_string().into(),
-        "--original-source".into(),
-        config.source.as_os_str().to_os_string(),
-    ];
     let output_table = staging_dir.join("publish-fp-lib-table");
     let footprint_options: Vec<OsString> = if admitted.footprint_table.is_some() {
         vec![
@@ -2458,115 +4063,225 @@ fn execute_staged_phases(
     } else {
         Vec::new()
     };
-    export_args.extend_from_slice(&footprint_options);
-    if let Some(rp) = staged_rules {
-        export_args.push("--rules".into());
-        export_args.push(rp.as_os_str().to_os_string());
-    }
-    if let Some(pp) = staged_project {
-        if config.project.is_some() {
-            export_args.push("--project".into());
-            export_args.push(pp.as_os_str().to_os_string());
-        }
-    }
-    if let Some(lp) = staged_limits {
-        export_args.push("--limits".into());
-        export_args.push(lp.as_os_str().to_os_string());
-    }
-    let t_exp = Instant::now();
-    let exp_outcome = run_bounded_child(
-        &config.python,
-        &export_args,
-        deadline,
-        config.max_child_output_bytes,
-        stage_lease,
-    );
-    let exp_ok = exp_outcome.spawn_error.is_none()
-        && !exp_outcome.record.timed_out
-        && !exp_outcome.record.cancelled
-        && !exp_outcome.output_exceeded
-        && exp_outcome.record.signal.is_none()
-        && exp_outcome.record.exit_code == Some(0);
-    if !exp_ok {
-        let (st, msg) = parse_child_failure(&exp_outcome, "native_export");
-        result.phases.push(PhaseRecord {
-            phase: "native_export".to_owned(),
-            status: "failed".to_owned(),
-            elapsed_ms: t_exp.elapsed().as_millis() as u64,
-            detail: Some(msg.clone()),
-            child: Some(exp_outcome.record),
-        });
-        return Err((st, msg));
-    }
-    if let Err(msg) = verify_regular_non_symlink(&staged_request, "exported request.json") {
-        let m = format!("native_export did not produce a valid request artifact: {msg}");
-        result.phases.push(PhaseRecord {
-            phase: "native_export".to_owned(),
-            status: "failed".to_owned(),
-            elapsed_ms: t_exp.elapsed().as_millis() as u64,
-            detail: Some(m.clone()),
-            child: Some(exp_outcome.record),
-        });
-        return Err((OperationStatus::ChildProcessError, m));
-    }
-    let published_table = if admitted.footprint_table.is_some() {
-        let table: Result<Vec<u8>, (OperationStatus, String)> = (|| {
-            let label = "prepared footprint library table";
-            verify_regular_non_symlink(&output_table, label)
-                .map_err(|message| (OperationStatus::ChildProcessError, message))?;
-            let bytes = read_bounded_regular(&output_table, MAX_REQUEST_BYTES, label)
-                .map_err(|e| (OperationStatus::ChildProcessError, e.into_status().1))?;
-            companions::inspect(
-                &config.output,
-                admitted.project_bytes.as_deref(),
-                admitted.dru_bytes.as_deref(),
-                Some(&bytes),
-                admitted.destination_companions,
-            )
-            .map_err(|message| (OperationStatus::PublicationRefused, message))?;
-            Ok(bytes)
-        })();
-        match table {
-            Ok(bytes) => Some(bytes),
-            Err((status, reason)) => {
-                push_failed_phase(
-                    result,
-                    "native_export",
-                    t_exp.elapsed(),
-                    reason.clone(),
-                    Some(exp_outcome.record),
-                );
-                return Err((status, reason));
+    let use_rust_bridge = admitted.bridge_is_stock && config.bridge_mode != BridgeMode::Python;
+    let mut saved_before_drc: Option<SavedBeforeDrc> = None;
+    let mut run_python_export = !use_rust_bridge;
+
+    let (mut staged_request, mut request_bytes, published_table, mut input_has_zones) =
+        if use_rust_bridge {
+            let t_exp = Instant::now();
+            match run_rust_export(
+                config,
+                admitted,
+                staging_dir,
+                deadline,
+                stage_lease,
+                &mut saved_before_drc,
+            ) {
+                Ok(RustExportOutcome::Exported(step)) => {
+                    result.export_backend = Some("rust".to_owned());
+                    result.export_fallback_reason = None;
+                    result.phases.push(PhaseRecord {
+                        phase: "native_export".to_owned(),
+                        status: "ok".to_owned(),
+                        elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                        detail: None,
+                        child: step.child,
+                    });
+                    (
+                        step.staged_request,
+                        step.request_bytes,
+                        step.published_table,
+                        step.input_has_zones,
+                    )
+                }
+                Ok(RustExportOutcome::Fallback { reason, detail }) => {
+                    if config.bridge_mode == BridgeMode::Rust {
+                        push_failed_phase(
+                            result,
+                            "native_export",
+                            t_exp.elapsed(),
+                            detail.clone(),
+                            None,
+                        );
+                        return Err((OperationStatus::Unsupported, detail));
+                    }
+                    result.export_fallback_reason = Some(reason.as_str().to_owned());
+                    run_python_export = true;
+                    (PathBuf::new(), Vec::new(), None, false)
+                }
+                Err((st, msg, child)) => {
+                    push_failed_phase(result, "native_export", t_exp.elapsed(), msg.clone(), child);
+                    return Err((st, msg));
+                }
             }
-        }
-    } else {
-        None
-    };
-    let mut staged_request = staged_request;
-    let mut request_bytes =
-        match read_bounded_regular(&staged_request, MAX_REQUEST_BYTES, "exported request.json") {
-            Ok(b) => b,
-            Err(err) => {
-                let (st, msg) = err.into_status();
-                result.phases.push(PhaseRecord {
-                    phase: "native_export".to_owned(),
-                    status: "failed".to_owned(),
-                    elapsed_ms: t_exp.elapsed().as_millis() as u64,
-                    detail: Some(msg.clone()),
-                    child: Some(exp_outcome.record),
-                });
-                return Err((st, msg));
-            }
+        } else {
+            (PathBuf::new(), Vec::new(), None, false)
         };
 
-    let mut input_has_zones = false;
-    let has_custom_routing_options =
-        config.routing_options != crate::model::RoutingOptions::default();
-    match serde_json::from_slice::<Input>(&request_bytes) {
-        Ok(mut parsed_input) => {
-            if parsed_input.source_id != admitted.source_sha256 {
-                let msg =
-                    "exported request source_id does not match staged source snapshot".to_owned();
+    if run_python_export {
+        result.export_backend = Some("python".to_owned());
+        let py_request = staging_dir.join("request.json");
+        let mut export_args: Vec<OsString> = vec![
+            "-B".into(),
+            admitted.bridge_path.as_os_str().to_os_string(),
+            "export".into(),
+            staged_source.as_os_str().to_os_string(),
+            py_request.as_os_str().to_os_string(),
+            "--max-expansions".into(),
+            config.max_expansions.to_string().into(),
+            "--original-source".into(),
+            config.source.as_os_str().to_os_string(),
+        ];
+        export_args.extend_from_slice(&footprint_options);
+        if let Some(rp) = staged_rules {
+            export_args.push("--rules".into());
+            export_args.push(rp.as_os_str().to_os_string());
+        }
+        if let Some(pp) = staged_project {
+            if config.project.is_some() {
+                export_args.push("--project".into());
+                export_args.push(pp.as_os_str().to_os_string());
+            }
+        }
+        if let Some(lp) = staged_limits {
+            export_args.push("--limits".into());
+            export_args.push(lp.as_os_str().to_os_string());
+        }
+        let t_exp = Instant::now();
+        let exp_outcome = run_bounded_child(
+            &config.python,
+            &export_args,
+            deadline,
+            config.max_child_output_bytes,
+            stage_lease,
+        );
+        let exp_ok = exp_outcome.spawn_error.is_none()
+            && !exp_outcome.record.timed_out
+            && !exp_outcome.record.cancelled
+            && !exp_outcome.output_exceeded
+            && exp_outcome.record.signal.is_none()
+            && exp_outcome.record.exit_code == Some(0);
+        if !exp_ok {
+            let (st, msg) = parse_child_failure(&exp_outcome, "native_export");
+            result.phases.push(PhaseRecord {
+                phase: "native_export".to_owned(),
+                status: "failed".to_owned(),
+                elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                detail: Some(msg.clone()),
+                child: Some(exp_outcome.record),
+            });
+            return Err((st, msg));
+        }
+        if let Err(msg) = verify_regular_non_symlink(&py_request, "exported request.json") {
+            let m = format!("native_export did not produce a valid request artifact: {msg}");
+            result.phases.push(PhaseRecord {
+                phase: "native_export".to_owned(),
+                status: "failed".to_owned(),
+                elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                detail: Some(m.clone()),
+                child: Some(exp_outcome.record),
+            });
+            return Err((OperationStatus::ChildProcessError, m));
+        }
+        let py_pub_table = if admitted.footprint_table.is_some() {
+            let table: Result<Vec<u8>, (OperationStatus, String)> = (|| {
+                let label = "prepared footprint library table";
+                verify_regular_non_symlink(&output_table, label)
+                    .map_err(|message| (OperationStatus::ChildProcessError, message))?;
+                let bytes = read_bounded_regular(&output_table, MAX_REQUEST_BYTES, label)
+                    .map_err(|e| (OperationStatus::ChildProcessError, e.into_status().1))?;
+                companions::inspect(
+                    &config.output,
+                    admitted.project_bytes.as_deref(),
+                    admitted.dru_bytes.as_deref(),
+                    Some(&bytes),
+                    admitted.destination_companions,
+                )
+                .map_err(|message| (OperationStatus::PublicationRefused, message))?;
+                Ok(bytes)
+            })();
+            match table {
+                Ok(bytes) => Some(bytes),
+                Err((status, reason)) => {
+                    push_failed_phase(
+                        result,
+                        "native_export",
+                        t_exp.elapsed(),
+                        reason.clone(),
+                        Some(exp_outcome.record),
+                    );
+                    return Err((status, reason));
+                }
+            }
+        } else {
+            None
+        };
+        staged_request = py_request;
+        request_bytes =
+            match read_bounded_regular(&staged_request, MAX_REQUEST_BYTES, "exported request.json")
+            {
+                Ok(b) => b,
+                Err(err) => {
+                    let (st, msg) = err.into_status();
+                    result.phases.push(PhaseRecord {
+                        phase: "native_export".to_owned(),
+                        status: "failed".to_owned(),
+                        elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                        detail: Some(msg.clone()),
+                        child: Some(exp_outcome.record),
+                    });
+                    return Err((st, msg));
+                }
+            };
+        let has_custom_routing_options =
+            config.routing_options != crate::model::RoutingOptions::default();
+        match serde_json::from_slice::<Input>(&request_bytes) {
+            Ok(mut parsed_input) => {
+                if parsed_input.source_id != admitted.source_sha256 {
+                    let msg = "exported request source_id does not match staged source snapshot"
+                        .to_owned();
+                    result.phases.push(PhaseRecord {
+                        phase: "native_export".to_owned(),
+                        status: "failed".to_owned(),
+                        elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                        detail: Some(msg.clone()),
+                        child: Some(exp_outcome.record),
+                    });
+                    return Err((OperationStatus::ChildProcessError, msg));
+                }
+                input_has_zones = !parsed_input.zones.is_empty();
+                if has_custom_routing_options {
+                    parsed_input.routing_options = Some(config.routing_options.clone());
+                    let updated_bytes = serde_json::to_vec(&parsed_input).map_err(|e| {
+                        let msg = format!("failed to serialize request with routing_options: {e}");
+                        result.phases.push(PhaseRecord {
+                            phase: "native_export".to_owned(),
+                            status: "failed".to_owned(),
+                            elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                            detail: Some(msg.clone()),
+                            child: Some(exp_outcome.record.clone()),
+                        });
+                        (OperationStatus::ChildProcessError, msg)
+                    })?;
+                    let opts_request = staging_dir.join("request-opts.json");
+                    fs::write(&opts_request, &updated_bytes).map_err(|e| {
+                        let msg = format!("failed to write staged request-opts.json: {e}");
+                        result.phases.push(PhaseRecord {
+                            phase: "native_export".to_owned(),
+                            status: "failed".to_owned(),
+                            elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                            detail: Some(msg.clone()),
+                            child: Some(exp_outcome.record.clone()),
+                        });
+                        (OperationStatus::ChildProcessError, msg)
+                    })?;
+                    staged_request = opts_request;
+                    request_bytes = updated_bytes;
+                }
+            }
+            Err(e) if has_custom_routing_options => {
+                let msg = format!("failed to parse exported request.json for routing_options: {e}");
                 result.phases.push(PhaseRecord {
                     phase: "native_export".to_owned(),
                     status: "failed".to_owned(),
@@ -2576,60 +4291,60 @@ fn execute_staged_phases(
                 });
                 return Err((OperationStatus::ChildProcessError, msg));
             }
-            input_has_zones = !parsed_input.zones.is_empty();
-            if has_custom_routing_options {
-                parsed_input.routing_options = Some(config.routing_options.clone());
-                let updated_bytes = serde_json::to_vec(&parsed_input).map_err(|e| {
-                    let msg = format!("failed to serialize request with routing_options: {e}");
-                    result.phases.push(PhaseRecord {
-                        phase: "native_export".to_owned(),
-                        status: "failed".to_owned(),
-                        elapsed_ms: t_exp.elapsed().as_millis() as u64,
-                        detail: Some(msg.clone()),
-                        child: Some(exp_outcome.record.clone()),
-                    });
-                    (OperationStatus::ChildProcessError, msg)
-                })?;
-                let opts_request = staging_dir.join("request-opts.json");
-                fs::write(&opts_request, &updated_bytes).map_err(|e| {
-                    let msg = format!("failed to write staged request-opts.json: {e}");
-                    result.phases.push(PhaseRecord {
-                        phase: "native_export".to_owned(),
-                        status: "failed".to_owned(),
-                        elapsed_ms: t_exp.elapsed().as_millis() as u64,
-                        detail: Some(msg.clone()),
-                        child: Some(exp_outcome.record.clone()),
-                    });
-                    (OperationStatus::ChildProcessError, msg)
-                })?;
-                staged_request = opts_request;
-                request_bytes = updated_bytes;
-            }
+            Err(_) => {}
         }
-        Err(e) if has_custom_routing_options => {
-            let msg = format!("failed to parse exported request.json for routing_options: {e}");
-            result.phases.push(PhaseRecord {
-                phase: "native_export".to_owned(),
-                status: "failed".to_owned(),
-                elapsed_ms: t_exp.elapsed().as_millis() as u64,
-                detail: Some(msg.clone()),
-                child: Some(exp_outcome.record),
-            });
-            return Err((OperationStatus::ChildProcessError, msg));
-        }
-        Err(_) => {}
+        result.phases.push(PhaseRecord {
+            phase: "native_export".to_owned(),
+            status: "ok".to_owned(),
+            elapsed_ms: t_exp.elapsed().as_millis() as u64,
+            detail: result.export_fallback_reason.clone(),
+            child: Some(exp_outcome.record),
+        });
+        let _ = published_table;
+        // Bind python-exported published_table cleanly:
+        let req_sha = sha256_hex(&request_bytes);
+        result.request.request_sha256 = Some(req_sha.clone());
+        result.request.request_bytes = Some(request_bytes.len() as u64);
+        result.request.request_json = String::from_utf8(request_bytes.clone()).ok();
+
+        // Phase 4: rust_route
+        let (mut route_output, staged_plan) = phase_rust_route_with_hook(
+            &request_bytes,
+            &req_sha,
+            &admitted.source_sha256,
+            staging_dir,
+            deadline,
+            config.threads,
+            result,
+            None,
+        )?;
+        return execute_phase5_and_publish(
+            config,
+            op_id,
+            deadline,
+            admitted,
+            staging_dir,
+            stage_lease,
+            staged_source,
+            &staged_request,
+            &request_bytes,
+            &req_sha,
+            &footprint_options,
+            py_pub_table,
+            input_has_zones,
+            use_rust_bridge,
+            &mut saved_before_drc,
+            &mut route_output,
+            staged_plan,
+            result,
+            hooks,
+        );
     }
+
     let req_sha = sha256_hex(&request_bytes);
     result.request.request_sha256 = Some(req_sha.clone());
     result.request.request_bytes = Some(request_bytes.len() as u64);
     result.request.request_json = String::from_utf8(request_bytes.clone()).ok();
-    result.phases.push(PhaseRecord {
-        phase: "native_export".to_owned(),
-        status: "ok".to_owned(),
-        elapsed_ms: t_exp.elapsed().as_millis() as u64,
-        detail: None,
-        child: Some(exp_outcome.record),
-    });
 
     // Phase 4: rust_route
     let (mut route_output, staged_plan) = phase_rust_route_with_hook(
@@ -2638,10 +4353,55 @@ fn execute_staged_phases(
         &admitted.source_sha256,
         staging_dir,
         deadline,
+        config.threads,
         result,
         None,
     )?;
+    execute_phase5_and_publish(
+        config,
+        op_id,
+        deadline,
+        admitted,
+        staging_dir,
+        stage_lease,
+        staged_source,
+        &staged_request,
+        &request_bytes,
+        &req_sha,
+        &footprint_options,
+        published_table,
+        input_has_zones,
+        use_rust_bridge,
+        &mut saved_before_drc,
+        &mut route_output,
+        staged_plan,
+        result,
+        hooks,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn execute_phase5_and_publish(
+    config: &OperationConfig,
+    op_id: &str,
+    deadline: Instant,
+    admitted: &AdmittedInputs,
+    staging_dir: &Path,
+    stage_lease: Option<&std::process::ChildStdin>,
+    staged_source: &Path,
+    staged_request: &Path,
+    request_bytes: &[u8],
+    req_sha: &str,
+    footprint_options: &[OsString],
+    published_table: Option<Vec<u8>>,
+    input_has_zones: bool,
+    use_rust_apply: bool,
+    saved_before_drc: &mut Option<SavedBeforeDrc>,
+    route_output: &mut Output,
+    staged_plan: PathBuf,
+    result: &mut OperationResult,
+    hooks: &mut Option<CommitHooks<'_>>,
+) -> Result<(), (OperationStatus, String)> {
     // Phase 5: native_apply_validate
     if let Err(err) = check_cancel_or_deadline(deadline) {
         push_failed_phase(
@@ -2667,186 +4427,225 @@ fn execute_staged_phases(
         );
         return Err((OperationStatus::OperationTimeout, msg));
     }
-    let drc_timeout_secs = ((remaining_ms as f64) / 1000.0).max(0.05);
-    let staged_candidate = staging_dir
-        .join("output")
-        .join(config.output.file_name().expect("admitted output filename"))
-        .with_extension("kicad_pcb");
-    let staged_report = staging_dir.join("apply-report.json");
-    let mut apply_options: Vec<OsString> = vec![
-        "--request".into(),
-        staged_request.as_os_str().to_os_string(),
-        "--original-source".into(),
-        config.source.as_os_str().to_os_string(),
-        "--drc-timeout".into(),
-        format!("{drc_timeout_secs:.3}").into(),
-        "--validation-report".into(),
-        staged_report.as_os_str().to_os_string(),
-    ];
-    apply_options.extend_from_slice(&footprint_options);
-    if let Some(pct) = config.pour_area_loss {
-        apply_options.push("--pour-area-loss".into());
-        apply_options.push(format!("{pct}").into());
-    }
-    if let Some(min_spokes) = config.pour_min_spokes {
-        apply_options.push("--pour-min-spokes".into());
-        apply_options.push(min_spokes.to_string().into());
-    }
-    let mut current_plan = staged_plan;
-    let refill_file = staging_dir.join("refilled-copper.json");
-    // Reuse the original routing options in the repair. The bridge requests
-    // measured fill only for opens that the selected nets may reconnect.
-    let mut request_refill = input_has_zones;
-    let (apply_outcome, t_apply) = loop {
-        let t_apply = Instant::now();
-        let mut apply_args: Vec<OsString> = vec![
-            "-B".into(),
-            admitted.bridge_path.as_os_str().to_owned(),
-            "apply".into(),
-            staged_source.as_os_str().to_owned(),
-            current_plan.as_os_str().to_owned(),
-            staged_candidate.as_os_str().to_owned(),
-        ];
-        apply_args.extend_from_slice(&apply_options);
-        if request_refill {
-            apply_args.extend(["--refill-state".into(), refill_file.as_os_str().to_owned()]);
-        }
-        let outcome = run_bounded_child(
-            &config.python,
-            &apply_args,
+    let candidate_bytes = if use_rust_apply {
+        result.apply_backend = Some("rust".to_owned());
+        run_rust_apply_validate(
+            config,
+            op_id,
+            admitted,
+            staging_dir,
             deadline,
-            config.max_child_output_bytes,
             stage_lease,
-        );
-        if outcome.spawn_error.is_none()
-            && !outcome.record.timed_out
-            && !outcome.record.cancelled
-            && !outcome.output_exceeded
-            && outcome.record.signal.is_none()
-            && outcome.record.exit_code == Some(0)
-        {
-            break (outcome, t_apply);
-        }
-        let (status, reason) = parse_child_failure(&outcome, "native_apply_validate");
-        push_failed_phase(
+            request_bytes,
+            req_sha,
+            published_table.as_deref(),
+            route_output,
+            saved_before_drc,
             result,
-            "native_apply_validate",
-            t_apply.elapsed(),
-            reason.clone(),
-            Some(outcome.record),
-        );
-        // Only the first native apply is asked for readback. On its second
-        // invocation the original source and native acceptance checks still apply.
-        if !request_refill
-            || status != OperationStatus::NativeValidationFailed
-            || !refill_file.is_file()
-        {
-            return Err((status, reason));
+        )?
+    } else {
+        result.apply_backend = Some("python".to_owned());
+        let drc_timeout_secs = ((remaining_ms as f64) / 1000.0).max(0.05);
+        let staged_candidate = staging_dir
+            .join("output")
+            .join(config.output.file_name().expect("admitted output filename"))
+            .with_extension("kicad_pcb");
+        let staged_report = staging_dir.join("apply-report.json");
+        let mut apply_options: Vec<OsString> = vec![
+            "--request".into(),
+            staged_request.as_os_str().to_os_string(),
+            "--original-source".into(),
+            config.source.as_os_str().to_os_string(),
+            "--drc-timeout".into(),
+            format!("{drc_timeout_secs:.3}").into(),
+            "--validation-report".into(),
+            staged_report.as_os_str().to_os_string(),
+        ];
+        apply_options.extend_from_slice(&footprint_options);
+        if let Some(pct) = config.pour_area_loss {
+            apply_options.push("--pour-area-loss".into());
+            apply_options.push(format!("{pct}").into());
         }
-        check_cancel_or_deadline(deadline)?;
-        let t_repair = Instant::now();
-        let attempt = (|| {
-            let bytes = read_bounded_regular(&refill_file, MAX_REQUEST_BYTES, "native refill data")
-                .map_err(|e| e.into_status())?;
-            let measured = serde_json::from_slice(&bytes).map_err(|e| {
-                (
-                    OperationStatus::ChildProcessError,
-                    format!("invalid native refill data: {e}"),
-                )
-            })?;
-            let input = serde_json::from_slice(&request_bytes).map_err(|e| {
-                (
-                    OperationStatus::InternalError,
-                    format!("cannot read original routing request: {e}"),
-                )
-            })?;
-            refill::repair(input, measured, &mut route_output, route_control(deadline))?;
-            check_cancel_or_deadline(deadline)?;
-            let repair_plan = staging_dir.join("refill-plan.json");
-            let plan_bytes = serde_json::to_vec(&route_output).map_err(|e| {
-                (
-                    OperationStatus::InternalError,
-                    format!("cannot encode repaired plan: {e}"),
-                )
-            })?;
-            write_file_create_new(&repair_plan, &plan_bytes, 0o600).map_err(|e| {
-                (
-                    OperationStatus::InternalError,
-                    format!("cannot stage repaired plan: {e}"),
-                )
-            })?;
-            Ok(repair_plan)
-        })();
-        result.routing = Some(summarize_routing(&route_output));
-        match attempt {
-            Ok(plan) => {
-                current_plan = plan;
-                request_refill = false;
-                result.phases.push(PhaseRecord {
-                    phase: "rust_refill_repair".into(),
-                    status: "ok".into(),
-                    elapsed_ms: t_repair.elapsed().as_millis() as u64,
-                    detail: None,
-                    child: None,
-                });
+        if let Some(min_spokes) = config.pour_min_spokes {
+            apply_options.push("--pour-min-spokes".into());
+            apply_options.push(min_spokes.to_string().into());
+        }
+        let mut current_plan = staged_plan;
+        let refill_file = staging_dir.join("refilled-copper.json");
+        // Reuse the original routing options in the repair. The bridge requests
+        // measured fill only for opens that the selected nets may reconnect.
+        let mut request_refill = input_has_zones;
+        let (apply_outcome, t_apply) = loop {
+            let t_apply = Instant::now();
+            let mut apply_args: Vec<OsString> = vec![
+                "-B".into(),
+                admitted.bridge_path.as_os_str().to_owned(),
+                "apply".into(),
+                staged_source.as_os_str().to_owned(),
+                current_plan.as_os_str().to_owned(),
+                staged_candidate.as_os_str().to_owned(),
+            ];
+            apply_args.extend_from_slice(&apply_options);
+            if request_refill {
+                apply_args.extend(["--refill-state".into(), refill_file.as_os_str().to_owned()]);
             }
-            Err((status, reason)) => {
-                push_failed_phase(
-                    result,
-                    "rust_refill_repair",
-                    t_repair.elapsed(),
-                    reason.clone(),
-                    None,
-                );
+            let outcome = run_bounded_child(
+                &config.python,
+                &apply_args,
+                deadline,
+                config.max_child_output_bytes,
+                stage_lease,
+            );
+            if outcome.spawn_error.is_none()
+                && !outcome.record.timed_out
+                && !outcome.record.cancelled
+                && !outcome.output_exceeded
+                && outcome.record.signal.is_none()
+                && outcome.record.exit_code == Some(0)
+            {
+                break (outcome, t_apply);
+            }
+            let (status, reason) = parse_child_failure(&outcome, "native_apply_validate");
+            push_failed_phase(
+                result,
+                "native_apply_validate",
+                t_apply.elapsed(),
+                reason.clone(),
+                Some(outcome.record),
+            );
+            // Only the first native apply is asked for readback. On its second
+            // invocation the original source and native acceptance checks still apply.
+            if !request_refill
+                || status != OperationStatus::NativeValidationFailed
+                || !refill_file.is_file()
+            {
                 return Err((status, reason));
             }
+            check_cancel_or_deadline(deadline)?;
+            let t_repair = Instant::now();
+            let attempt = (|| {
+                let bytes =
+                    read_bounded_regular(&refill_file, MAX_REQUEST_BYTES, "native refill data")
+                        .map_err(|e| e.into_status())?;
+                let measured = serde_json::from_slice(&bytes).map_err(|e| {
+                    (
+                        OperationStatus::ChildProcessError,
+                        format!("invalid native refill data: {e}"),
+                    )
+                })?;
+                let input = serde_json::from_slice(&request_bytes).map_err(|e| {
+                    (
+                        OperationStatus::InternalError,
+                        format!("cannot read original routing request: {e}"),
+                    )
+                })?;
+                refill::repair_with_threads(
+                    input,
+                    measured,
+                    route_output,
+                    route_control(deadline),
+                    config.threads,
+                )?;
+                check_cancel_or_deadline(deadline)?;
+                let repair_plan = staging_dir.join("refill-plan.json");
+                let plan_bytes = serde_json::to_vec(&route_output).map_err(|e| {
+                    (
+                        OperationStatus::InternalError,
+                        format!("cannot encode repaired plan: {e}"),
+                    )
+                })?;
+                write_file_create_new(&repair_plan, &plan_bytes, 0o600).map_err(|e| {
+                    (
+                        OperationStatus::InternalError,
+                        format!("cannot stage repaired plan: {e}"),
+                    )
+                })?;
+                Ok(repair_plan)
+            })();
+            result.routing = Some(summarize_routing(&route_output));
+            match attempt {
+                Ok(plan) => {
+                    current_plan = plan;
+                    request_refill = false;
+                    result.phases.push(PhaseRecord {
+                        phase: "rust_refill_repair".into(),
+                        status: "ok".into(),
+                        elapsed_ms: t_repair.elapsed().as_millis() as u64,
+                        detail: None,
+                        child: None,
+                    });
+                }
+                Err((status, reason)) => {
+                    push_failed_phase(
+                        result,
+                        "rust_refill_repair",
+                        t_repair.elapsed(),
+                        reason.clone(),
+                        None,
+                    );
+                    return Err((status, reason));
+                }
+            }
+        };
+        if let Err(msg) = verify_regular_non_symlink(&staged_candidate, "candidate board") {
+            let m = format!("native_apply_validate did not produce candidate board: {msg}");
+            result.phases.push(PhaseRecord {
+                phase: "native_apply_validate".to_owned(),
+                status: "failed".to_owned(),
+                elapsed_ms: t_apply.elapsed().as_millis() as u64,
+                detail: Some(m.clone()),
+                child: Some(apply_outcome.record),
+            });
+            return Err((OperationStatus::ChildProcessError, m));
         }
-    };
-    if let Err(msg) = verify_regular_non_symlink(&staged_candidate, "candidate board") {
-        let m = format!("native_apply_validate did not produce candidate board: {msg}");
-        result.phases.push(PhaseRecord {
-            phase: "native_apply_validate".to_owned(),
-            status: "failed".to_owned(),
-            elapsed_ms: t_apply.elapsed().as_millis() as u64,
-            detail: Some(m.clone()),
-            child: Some(apply_outcome.record),
-        });
-        return Err((OperationStatus::ChildProcessError, m));
-    }
-    let candidate_bytes =
-        match read_bounded_regular(&staged_candidate, MAX_CANDIDATE_BYTES, "candidate board") {
-            Ok(b) => b,
-            Err(err) => {
-                let (st, msg) = err.into_status();
-                result.phases.push(PhaseRecord {
-                    phase: "native_apply_validate".to_owned(),
-                    status: "failed".to_owned(),
-                    elapsed_ms: t_apply.elapsed().as_millis() as u64,
-                    detail: Some(msg.clone()),
-                    child: Some(apply_outcome.record),
-                });
-                return Err((st, msg));
-            }
-        };
-    let candidate_sha256 = sha256_hex(&candidate_bytes);
-    let candidate_bytes_len = candidate_bytes.len() as u64;
+        let candidate_bytes =
+            match read_bounded_regular(&staged_candidate, MAX_CANDIDATE_BYTES, "candidate board") {
+                Ok(b) => b,
+                Err(err) => {
+                    let (st, msg) = err.into_status();
+                    result.phases.push(PhaseRecord {
+                        phase: "native_apply_validate".to_owned(),
+                        status: "failed".to_owned(),
+                        elapsed_ms: t_apply.elapsed().as_millis() as u64,
+                        detail: Some(msg.clone()),
+                        child: Some(apply_outcome.record),
+                    });
+                    return Err((st, msg));
+                }
+            };
+        let candidate_sha256 = sha256_hex(&candidate_bytes);
+        let candidate_bytes_len = candidate_bytes.len() as u64;
 
-    if let Err(msg) = verify_regular_non_symlink(&staged_report, "apply-report.json") {
-        let m = format!("native_apply_validate did not produce apply-report.json: {msg}");
-        result.phases.push(PhaseRecord {
-            phase: "native_apply_validate".to_owned(),
-            status: "failed".to_owned(),
-            elapsed_ms: t_apply.elapsed().as_millis() as u64,
-            detail: Some(m.clone()),
-            child: Some(apply_outcome.record),
-        });
-        return Err((OperationStatus::ChildProcessError, m));
-    }
-    let report_bytes =
-        match read_bounded_regular(&staged_report, MAX_REQUEST_BYTES, "apply-report.json") {
-            Ok(b) => b,
-            Err(err) => {
-                let (st, msg) = err.into_status();
+        if let Err(msg) = verify_regular_non_symlink(&staged_report, "apply-report.json") {
+            let m = format!("native_apply_validate did not produce apply-report.json: {msg}");
+            result.phases.push(PhaseRecord {
+                phase: "native_apply_validate".to_owned(),
+                status: "failed".to_owned(),
+                elapsed_ms: t_apply.elapsed().as_millis() as u64,
+                detail: Some(m.clone()),
+                child: Some(apply_outcome.record),
+            });
+            return Err((OperationStatus::ChildProcessError, m));
+        }
+        let report_bytes =
+            match read_bounded_regular(&staged_report, MAX_REQUEST_BYTES, "apply-report.json") {
+                Ok(b) => b,
+                Err(err) => {
+                    let (st, msg) = err.into_status();
+                    result.phases.push(PhaseRecord {
+                        phase: "native_apply_validate".to_owned(),
+                        status: "failed".to_owned(),
+                        elapsed_ms: t_apply.elapsed().as_millis() as u64,
+                        detail: Some(msg.clone()),
+                        child: Some(apply_outcome.record),
+                    });
+                    return Err((st, msg));
+                }
+            };
+        let report: ApplyValidationReport = match serde_json::from_slice(&report_bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("malformed apply-report.json: {e}");
                 result.phases.push(PhaseRecord {
                     phase: "native_apply_validate".to_owned(),
                     status: "failed".to_owned(),
@@ -2854,13 +4653,31 @@ fn execute_staged_phases(
                     detail: Some(msg.clone()),
                     child: Some(apply_outcome.record),
                 });
-                return Err((st, msg));
+                return Err((OperationStatus::ChildProcessError, msg));
             }
         };
-    let report: ApplyValidationReport = match serde_json::from_slice(&report_bytes) {
-        Ok(r) => r,
-        Err(e) => {
-            let msg = format!("malformed apply-report.json: {e}");
+        let partial_net_filter = !config.routing_options.net_filters.is_empty();
+        let unconnected_bad = if partial_net_filter {
+            report
+                .before_unconnected_count
+                .is_none_or(|b| report.after_unconnected_count > b)
+        } else {
+            report.after_unconnected_count != 0
+        };
+        if report.schema != APPLY_REPORT_SCHEMA
+            || report.version != APPLY_REPORT_VERSION
+            || report.source_id != admitted.source_sha256
+            || report.request_sha256 != req_sha
+            || report.candidate_sha256 != candidate_sha256
+            || report.candidate_bytes != candidate_bytes_len
+            || unconnected_bad
+            || report.introduced_violation_count != 0
+            || report.added_track_count != route_output.added_tracks.len()
+            || report.added_via_count != route_output.added_vias.len()
+            || ((input_has_zones || report.has_copper_zones)
+                && (!report.pour_integrity_checked || !report.pour_integrity_passed))
+        {
+            let msg = "apply-report.json failed consistency or native validation checks".to_owned();
             result.phases.push(PhaseRecord {
                 phase: "native_apply_validate".to_owned(),
                 status: "failed".to_owned(),
@@ -2868,47 +4685,19 @@ fn execute_staged_phases(
                 detail: Some(msg.clone()),
                 child: Some(apply_outcome.record),
             });
-            return Err((OperationStatus::ChildProcessError, msg));
+            return Err((OperationStatus::NativeValidationFailed, msg));
         }
-    };
-    let partial_net_filter = !config.routing_options.net_filters.is_empty();
-    let unconnected_bad = if partial_net_filter {
-        report
-            .before_unconnected_count
-            .is_none_or(|b| report.after_unconnected_count > b)
-    } else {
-        report.after_unconnected_count != 0
-    };
-    if report.schema != APPLY_REPORT_SCHEMA
-        || report.version != APPLY_REPORT_VERSION
-        || report.source_id != admitted.source_sha256
-        || report.request_sha256 != req_sha
-        || report.candidate_sha256 != candidate_sha256
-        || report.candidate_bytes != candidate_bytes_len
-        || unconnected_bad
-        || report.introduced_violation_count != 0
-        || report.added_track_count != route_output.added_tracks.len()
-        || report.added_via_count != route_output.added_vias.len()
-        || ((input_has_zones || report.has_copper_zones)
-            && (!report.pour_integrity_checked || !report.pour_integrity_passed))
-    {
-        let msg = "apply-report.json failed consistency or native validation checks".to_owned();
         result.phases.push(PhaseRecord {
             phase: "native_apply_validate".to_owned(),
-            status: "failed".to_owned(),
+            status: "ok".to_owned(),
             elapsed_ms: t_apply.elapsed().as_millis() as u64,
-            detail: Some(msg.clone()),
+            detail: None,
             child: Some(apply_outcome.record),
         });
-        return Err((OperationStatus::NativeValidationFailed, msg));
-    }
-    result.phases.push(PhaseRecord {
-        phase: "native_apply_validate".to_owned(),
-        status: "ok".to_owned(),
-        elapsed_ms: t_apply.elapsed().as_millis() as u64,
-        detail: None,
-        child: Some(apply_outcome.record),
-    });
+        candidate_bytes
+    };
+    let candidate_sha256 = sha256_hex(&candidate_bytes);
+    let candidate_bytes_len = candidate_bytes.len() as u64;
 
     // Phase 6: final_publish
     if let Err(err) = check_cancel_or_deadline(deadline) {
@@ -3114,7 +4903,39 @@ fn execute_staged_phases(
     Ok(())
 }
 
-const USAGE_MSG: &str = "usage: kicad-route-engine route-native <SOURCE.kicad_pcb> <OUTPUT.kicad_pcb> [--rules <RULES.json>] [--project <PROJECT.kicad_pro>] [--limits <LIMITS.json>] [--max-expansions <N>] [--grid-step <MM>] [--layer-policy-json <JSON>] [--operation-result <OP_RESULT.json>] [--save-request <REQUEST.json>] [--native-bridge <RUST_ENGINE_KICAD.py>] [--python <PYTHON_BIN>] [--timeout-ms <MS>] [--max-child-output-bytes <BYTES>] [--pour-area-loss <PCT>] [--pour-min-spokes <N>] [--diff-pairs <auto|P,N>] [--pair-layers <LAYER...>] [--no-short-pair-deferral] [--diff-pair-intra-match] [--length-match-tolerance <MM>] [--meander-amplitude <MM>] [--length-match-group <SPEC...>] [--length-match-group-json <JSON>] [--group-match-tolerance <MM>] [--group-delay-tolerance <PS>] [--group-meander-amplitude <MM>] [--group-meander-spacing <WIDTHS>] [--pair-impedance <OHM>] [--impedance-tolerance <PCT>] [--impedance-reference <NET>] [--impedance-uncoupled <MM>] [--ac-couple-chain-json <JSON>] [--ac-match-tolerance <MM>] [--ac-meander-amplitude <MM>] [--bus] [--bus-detection-radius <MM>] [--bus-attraction-radius <MM>] [--bus-attraction-bonus <N>] [--bus-min-nets <N>] [--protect <none|existing|human|locked>] [--nets <NET...>]";
+const USAGE_MSG: &str = "usage: kicad-route-engine route-native <SOURCE.kicad_pcb> <OUTPUT.kicad_pcb> [--rules <RULES.json>] [--project <PROJECT.kicad_pro>] [--limits <LIMITS.json>] [--max-expansions <N>] [--threads <N|auto>] [--bridge-mode <auto|rust|python>] [--grid-step <MM>] [--layer-policy-json <JSON>] [--operation-result <OP_RESULT.json>] [--save-request <REQUEST.json>] [--native-bridge <RUST_ENGINE_KICAD.py>] [--python <PYTHON_BIN>] [--timeout-ms <MS>] [--max-child-output-bytes <BYTES>] [--pour-area-loss <PCT>] [--pour-min-spokes <N>] [--diff-pairs <auto|P,N>] [--pair-layers <LAYER...>] [--no-short-pair-deferral] [--diff-pair-intra-match] [--length-match-tolerance <MM>] [--meander-amplitude <MM>] [--length-match-group <SPEC...>] [--length-match-group-json <JSON>] [--group-match-tolerance <MM>] [--group-delay-tolerance <PS>] [--group-meander-amplitude <MM>] [--group-meander-spacing <WIDTHS>] [--pair-impedance <OHM>] [--impedance-tolerance <PCT>] [--impedance-reference <NET>] [--impedance-uncoupled <MM>] [--ac-couple-chain-json <JSON>] [--ac-match-tolerance <MM>] [--ac-meander-amplitude <MM>] [--bus] [--bus-detection-radius <MM>] [--bus-attraction-radius <MM>] [--bus-attraction-bonus <N>] [--bus-min-nets <N>] [--protect <none|existing|human|locked>] [--nets <NET...>]";
+
+fn auto_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+}
+
+fn parse_threads_spec(raw: &str, label: &str) -> Result<usize, String> {
+    if raw == "auto" {
+        return Ok(auto_threads());
+    }
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{label} must be 'auto' or a positive integer >= 1"));
+    }
+    let parsed: usize = raw
+        .parse()
+        .map_err(|_| format!("{label} integer value out of range"))?;
+    if parsed == 0 {
+        return Err(format!("{label} must be at least 1"));
+    }
+    Ok(parsed)
+}
+
+fn parse_bridge_mode(raw: &str) -> Result<BridgeMode, String> {
+    match raw {
+        "auto" => Ok(BridgeMode::Auto),
+        "rust" => Ok(BridgeMode::Rust),
+        "python" => Ok(BridgeMode::Python),
+        _ => Err("--bridge-mode must be one of: auto, rust, python".to_owned()),
+    }
+}
 
 fn take_flag_value(
     args: &[OsString],
@@ -3243,6 +5064,8 @@ pub fn parse_cli_args(args: &[OsString]) -> Result<OperationConfig, String> {
     let mut max_child_output_bytes: Option<usize> = None;
     let mut pour_area_loss: Option<f64> = None;
     let mut pour_min_spokes: Option<u32> = None;
+    let mut threads: Option<usize> = None;
+    let mut bridge_mode: Option<BridgeMode> = None;
     let mut routing_options = crate::model::RoutingOptions::default();
     let mut bus = crate::model::BusOptions::default();
     let mut bus_flags = HashSet::new();
@@ -3865,6 +5688,22 @@ pub fn parse_cli_args(args: &[OsString]) -> Result<OperationConfig, String> {
                             routing_options.protect_mode = Some(mode);
                             last_variadic_target = None;
                         }
+                        "--threads" => {
+                            if threads.is_some() {
+                                return Err("duplicate --threads flag".to_owned());
+                            }
+                            let val = take_flag_str(args, &mut i, inline, flag)?;
+                            threads = Some(parse_threads_spec(&val, "--threads")?);
+                            last_variadic_target = None;
+                        }
+                        "--bridge-mode" => {
+                            if bridge_mode.is_some() {
+                                return Err("duplicate --bridge-mode flag".to_owned());
+                            }
+                            let val = take_flag_str(args, &mut i, inline, flag)?;
+                            bridge_mode = Some(parse_bridge_mode(&val)?);
+                            last_variadic_target = None;
+                        }
                         "--nets" => {
                             let items = take_variadic_strs(args, &mut i, inline, flag)?;
                             routing_options.net_filters.extend(items);
@@ -3905,6 +5744,16 @@ pub fn parse_cli_args(args: &[OsString]) -> Result<OperationConfig, String> {
     let mut pos_iter = positional.into_iter();
     let source = pos_iter.next().unwrap();
     let output = pos_iter.next().unwrap();
+    let resolved_threads = match threads {
+        Some(n) => n,
+        None => match std::env::var("AGENT_EE_ROUTER_THREADS") {
+            Ok(val) => parse_threads_spec(val.trim(), "AGENT_EE_ROUTER_THREADS")?,
+            Err(std::env::VarError::NotPresent) => auto_threads(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err("AGENT_EE_ROUTER_THREADS must be valid UTF-8".to_owned());
+            }
+        },
+    };
     Ok(OperationConfig {
         source,
         output,
@@ -3920,6 +5769,8 @@ pub fn parse_cli_args(args: &[OsString]) -> Result<OperationConfig, String> {
         max_child_output_bytes: max_child_output_bytes.unwrap_or(DEFAULT_MAX_CHILD_OUTPUT_BYTES),
         pour_area_loss,
         pour_min_spokes,
+        threads: resolved_threads,
+        bridge_mode: bridge_mode.unwrap_or(BridgeMode::Auto),
         routing_options,
     })
 }
@@ -3965,6 +5816,12 @@ fn usage_error_result(reason: String) -> OperationResult {
             wall_elapsed_ms: 0,
         },
         phases: Vec::new(),
+        export_backend: None,
+        apply_backend: None,
+        export_fallback_reason: None,
+        apply_fallback_reason: None,
+        threads_used: 0,
+        winning_arm: None,
         routing: None,
         staging: StagingRecord {
             dir: None,
@@ -4245,6 +6102,8 @@ elif cmd == "apply":
             max_child_output_bytes: DEFAULT_MAX_CHILD_OUTPUT_BYTES,
             pour_area_loss: None,
             pour_min_spokes: None,
+            threads: 1,
+            bridge_mode: BridgeMode::Auto,
             routing_options: crate::model::RoutingOptions::default(),
         }
     }
@@ -4492,6 +6351,7 @@ elif cmd == "apply":
                 &source_sha,
                 &dir,
                 deadline,
+                1,
                 &mut res,
                 Some(&mut hook),
             )
@@ -4522,6 +6382,7 @@ elif cmd == "apply":
             footprint_table: None,
             source_path: PathBuf::from("source.kicad_pcb"),
             bridge_path: bridge,
+            bridge_is_stock: false,
             source_bytes: b"(kicad_pcb)".to_vec(),
             source_sha256: sha256_hex(b"(kicad_pcb)"),
             rules_bytes: Some(b"{}".to_vec()),
@@ -4912,5 +6773,41 @@ elif cmd == "apply":
             let os: Vec<OsString> = bad.into_iter().map(OsString::from).collect();
             assert!(parse_cli_args(&os).is_err());
         }
+    }
+
+    #[test]
+    fn cli_parses_threads_and_bridge_mode_and_stock_hash() {
+        let _guard = UNIT_SIGNAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let args = |extra: &[&str]| -> Vec<OsString> {
+            let mut v = vec!["src.kicad_pcb", "out.kicad_pcb"];
+            v.extend_from_slice(extra);
+            v.into_iter().map(OsString::from).collect()
+        };
+        let cfg_auto = parse_cli_args(&args(&["--threads", "auto", "--bridge-mode", "auto"]))
+            .expect("auto flags should parse");
+        assert!((1..=8).contains(&cfg_auto.threads));
+        assert_eq!(cfg_auto.bridge_mode, BridgeMode::Auto);
+
+        let cfg_num = parse_cli_args(&args(&["--threads", "3", "--bridge-mode", "rust"]))
+            .expect("explicit flags should parse");
+        assert_eq!(cfg_num.threads, 3);
+        assert_eq!(cfg_num.bridge_mode, BridgeMode::Rust);
+
+        let cfg_py = parse_cli_args(&args(&["--bridge-mode=python", "--threads=2"]))
+            .expect("inline flags should parse");
+        assert_eq!(cfg_py.threads, 2);
+        assert_eq!(cfg_py.bridge_mode, BridgeMode::Python);
+
+        for bad in [
+            vec!["--threads", "0"],
+            vec!["--threads", "-1"],
+            vec!["--threads", "bogus"],
+            vec!["--threads", "1", "--threads", "2"],
+            vec!["--bridge-mode", "cpp"],
+            vec!["--bridge-mode", "auto", "--bridge-mode", "rust"],
+        ] {
+            assert!(parse_cli_args(&args(&bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(stock_bridge_sha256(), sha256_hex(STOCK_NATIVE_BRIDGE_BYTES));
     }
 }

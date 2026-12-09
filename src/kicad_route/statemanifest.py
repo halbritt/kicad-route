@@ -249,6 +249,33 @@ def collect_java(freerouting):
             "version": java_full_version(java[0]) if java else None, "required": need}
 
 
+def collect_rust_engine(state=None):
+    """Additive capability metadata for the pure-Rust router/bridge binary."""
+    threads_default = max(1, min(os.cpu_count() or 1, 8))
+    info = {
+        "threads_default": threads_default,
+        "rust_bridge_supported": True,
+    }
+    candidates = [Path(__file__).resolve().parents[2] / "rust-engine"]
+    if state is not None:
+        state_rust = Path(state) / "rust-engine"
+        if state_rust not in candidates:
+            candidates.insert(0, state_rust)
+    for rust_root in candidates:
+        found = False
+        for profile in ("release", "debug"):
+            candidate = rust_root / "target" / profile / "kicad-route-engine"
+            if candidate.is_file() and not candidate.is_symlink():
+                sha = _sha(candidate)
+                if sha:
+                    info["binary_sha256"] = sha
+                    found = True
+                    break
+        if found:
+            break
+    return info
+
+
 def collect(state=None, build_router_log=None, written_by="state-manifest", previous=None, generation=None):
     """The manifest for what is installed under state now. Downloads nothing.
     A determinism record from `previous` is kept when its build is still the one installed."""
@@ -267,6 +294,7 @@ def collect(state=None, build_router_log=None, written_by="state-manifest", prev
         "java": collect_java(fr),
         "kicad": {"kicad_cli": kicad_cli_identity(), "pcbnew_build_version": pcbnew_build_version(),
                   "pcbnew_python": str(common.PCBNEW_PYTHON)},
+        "rust_engine": collect_rust_engine(state),
         "determinism": {},
     }
     for backend, rec in ((previous or {}).get("determinism") or {}).items():

@@ -38,10 +38,15 @@ rust-engine/target/release/kicad-route-engine route-native SOURCE.kicad_pcb OUTP
 ```
 
 Rust stages the input, routes the requested nets and publishes after native
-KiCad validation. The operation result on stdout records the phase that
-failed or the board that was published. Read both the process exit code and
-the result. Run `route-native --help` on the executable for options covering
-rules, limits, pair routing and length matching.
+KiCad validation. Pass `--threads <N|auto>` (or set `AGENT_EE_ROUTER_THREADS`,
+defaulting `auto` to `min(available_parallelism, 8)`) to control portfolio-arm
+parallelism and concurrent `kicad-cli` DRC checks, and `--bridge-mode <auto|rust|python>`
+(default `auto`) to select pure-Rust KiCad export/apply vs the Python `pcbnew`
+bridge. The operation result on stdout records `export_backend`,
+`apply_backend`, `threads_used`, `winning_arm`, the phase that failed, or the
+board that was published. Read both the process exit code and the result. Run
+`route-native --help` on the executable for options covering rules, limits, pair
+routing and length matching.
 
 If the source has a KiCad project or custom rule file, the router publishes
 each one beside the PCB under the output basename. For example,

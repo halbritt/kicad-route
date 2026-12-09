@@ -2189,9 +2189,25 @@ def test_route_native_end_to_end_under_guarded_cli(native_board, guarded_cli):
     assert op_b['request']['request_sha256'] == op_a['request']['request_sha256']
     assert op_b['publication']['output_sha256'] == op_a['publication']['output_sha256']
 
+    assert op_a['export_backend'] == 'rust'
+    assert op_a['apply_backend'] == 'rust'
+    assert op_a['threads_used'] >= 1
+    assert not audit_log.exists()
+
+    # --bridge-mode python exercises tools/rust_engine_kicad.py under guarded_cli.
+    output_c = native_board.with_name('native-routed-python.kicad_pcb')
+    res_c = run([
+        str(engine), 'route-native', str(native_board), str(output_c),
+        '--rules', str(rules_path),
+        '--bridge-mode', 'python',
+    ], check=False)
+    assert res_c.returncode == 0, res_c.stderr
+    op_c = json.loads(res_c.stdout)
+    assert op_c['export_backend'] == 'python'
+    assert op_c['apply_backend'] == 'python'
     observed = [json.loads(line) for line in audit_log.read_text().splitlines()]
-    assert sum(row.get('guard_started', False) for row in observed) >= 4
-    assert sum(row.get('allowed', False) for row in observed) >= 4
+    assert sum(row.get('guard_started', False) for row in observed) >= 2
+    assert sum(row.get('allowed', False) for row in observed) >= 2
     assert all(row.get('allowed', True) for row in observed)
 
 
@@ -2714,7 +2730,7 @@ def test_route_native_budget_exhaustion_and_residue_immunity(
         '--rules', str(rules_path),
     ]
     if kind == 'max_expansions':
-        cmd.extend(['--max-expansions', '1'])
+        cmd.extend(['--max-expansions', '1', '--threads', '1'])
     else:
         limits_path = native_board.with_name('limits-zero.json')
         limits_path.write_text(json.dumps({'max_work': 0}))
@@ -2738,8 +2754,9 @@ def test_route_native_budget_exhaustion_and_residue_immunity(
     ], check=False)
     assert res_ok.returncode == 0, res_ok.stderr
     assert clean_out.exists()
-    observed = [json.loads(line) for line in audit_log.read_text().splitlines()]
-    assert all(row.get('allowed', True) for row in observed)
+    if audit_log.exists():
+        observed = [json.loads(line) for line in audit_log.read_text().splitlines()]
+        assert all(row.get('allowed', True) for row in observed)
 
 
 def _add_rect_outline(poly_set, x0, y0, x1, y1):
@@ -5592,3 +5609,147 @@ def test_roundtrip_drc_marker_location(kind):
     assert key(finding) != key({**finding, 'items': [{**item, 'pos': moved['pos']}, marker]})
     assert key(finding) != key({**finding, 'description': 'worse measured value'})
     assert key(finding) != key({**finding, 'severity': 'error'})
+
+
+def test_route_native_m3_threads_bridge_mode_and_content_hash(native_board, guarded_cli, tmp_path):
+    run, audit_log = guarded_cli
+    engine = _built_rust_engine(run)
+    rules_path = native_board.with_name('rules.json')
+    rules_path.write_text(json.dumps(RULES))
+
+    out = tmp_path / 'm3-rust.kicad_pcb'
+    res = run([
+        str(engine), 'route-native', str(native_board), str(out),
+        '--rules', str(rules_path),
+        '--threads', '2',
+        '--bridge-mode', 'auto',
+    ], check=False)
+    assert res.returncode == 0, res.stderr
+    op = json.loads(res.stdout)
+    assert op['export_backend'] == 'rust'
+    assert op['apply_backend'] == 'rust'
+    assert op['threads_used'] == 2
+    assert op['winning_arm'] is not None
+    assert not audit_log.exists()
+
+    # Non-stock native-bridge content falls back to full subprocess execution.
+    copied_bridge = tmp_path / 'modified_bridge.py'
+    copied_bridge.write_text(
+        (ROOT / 'tools/rust_engine_kicad.py').read_text() + '\n# modified-content-sentinel\n'
+    )
+    out_mod = tmp_path / 'm3-modified-bridge.kicad_pcb'
+    res_mod = run([
+        str(engine), 'route-native', str(native_board), str(out_mod),
+        '--rules', str(rules_path),
+        '--native-bridge', str(copied_bridge),
+    ], check=False)
+    assert res_mod.returncode == 0, res_mod.stderr
+    op_mod = json.loads(res_mod.stdout)
+    assert op_mod['export_backend'] == 'python'
+    assert op_mod['apply_backend'] == 'python'
+
+    for bad_args in (['--threads', '0'], ['--bridge-mode', 'bogus']):
+        bad = run([
+            str(engine), 'route-native', str(native_board), str(tmp_path / 'bad.kicad_pcb'),
+            '--rules', str(rules_path), *bad_args,
+        ], check=False)
+        assert bad.returncode == 8
+
+
+def test_route_native_decoupled_python_export_rust_apply_on_copper_text(native_board, guarded_cli, tmp_path):
+    run, _ = guarded_cli
+    engine = _built_rust_engine(run)
+    rules_path = native_board.with_name('rules.json')
+    rules_path.write_text(json.dumps(RULES))
+
+    board_text = native_board.read_text()
+    copper_text_node = '\n  (gr_text "M3TXT" (at 10 2 0) (layer "F.Cu") (effects (font (size 1 1) (thickness 0.15))))\n'
+    idx = board_text.rfind(')')
+    native_board.write_text(board_text[:idx] + copper_text_node + board_text[idx:])
+
+    refused = run([
+        str(engine), 'route-native', str(native_board), str(tmp_path / 'refused.kicad_pcb'),
+        '--rules', str(rules_path),
+        '--bridge-mode', 'rust',
+    ], check=False)
+    assert refused.returncode == 2
+
+    out = tmp_path / 'decoupled.kicad_pcb'
+    res = run([
+        str(engine), 'route-native', str(native_board), str(out),
+        '--rules', str(rules_path),
+        '--bridge-mode', 'auto',
+    ], check=False)
+    assert res.returncode == 0, res.stderr
+    op = json.loads(res.stdout)
+    assert op['export_backend'] == 'python'
+    assert op['export_fallback_reason'] == 'copper_or_mask_text'
+    assert op['apply_backend'] == 'rust'
+    assert out.exists()
+
+
+def test_pour_facts_cli_and_zoned_route_native(native_board, guarded_cli, tmp_path):
+    run, audit_log = guarded_cli
+    engine = _built_rust_engine(run)
+    board = pcbnew.LoadBoard(str(native_board))
+    zone = pcbnew.ZONE(board)
+    zone.SetLayer(pcbnew.F_Cu)
+    sig_net = next(n for n in board.GetNetsByNetcode().values() if n.GetNetname() == 'SIGNAL')
+    zone.SetNet(sig_net)
+    _add_rect_outline(zone.Outline(), 16_000_000, 14_000_000, 19_000_000, 17_000_000)
+    board.Add(zone)
+    zoned_src = tmp_path / 'zoned.kicad_pcb'
+    assert pcbnew.SaveBoard(str(zoned_src), board)
+    rules_path = tmp_path / 'rules.json'
+    rules_path.write_text(json.dumps(RULES))
+
+    # Direct pour-facts subcommand test on identical board
+    pour_out = tmp_path / 'pour-out.json'
+    pf_res = run([
+        '/usr/bin/python3', str(ROOT / 'tools/rust_engine_kicad.py'),
+        'pour-facts', str(zoned_src), str(zoned_src), str(pour_out),
+        '--pour-area-loss', '5.0', '--pour-min-spokes', '2',
+    ], check=False)
+    assert pf_res.returncode == 0, pf_res.stderr
+    pf_doc = json.loads(pour_out.read_text())
+    assert pf_doc['passed'] is True
+    assert pf_doc['failures'] == []
+
+    # End-to-end zoned route-native under Rust export & apply + pour-facts
+    out_zoned = tmp_path / 'zoned-routed.kicad_pcb'
+    res = run([
+        str(engine), 'route-native', str(zoned_src), str(out_zoned),
+        '--rules', str(rules_path),
+        '--threads', '2',
+    ], check=False)
+    assert res.returncode == 0, res.stderr
+    op = json.loads(res.stdout)
+    assert op['export_backend'] == 'rust'
+    assert op['apply_backend'] == 'rust'
+    assert out_zoned.exists()
+    observed = [json.loads(line) for line in audit_log.read_text().splitlines()]
+    assert any(row.get('allowed') for row in observed)
+
+
+def test_route_native_nets_partial_connectivity_under_rust_bridge(native_board, guarded_cli, tmp_path):
+    run, audit_log = guarded_cli
+    engine = _built_rust_engine(run)
+    rules_path = native_board.with_name('rules.json')
+    rules_path.write_text(json.dumps(RULES))
+
+    out = tmp_path / 'partial-nets.kicad_pcb'
+    res = run([
+        str(engine), 'route-native', str(native_board), str(out),
+        '--rules', str(rules_path),
+        '--nets', 'SIGNAL',
+        '--threads', '2',
+        '--bridge-mode', 'auto',
+    ], check=False)
+    assert res.returncode == 0, res.stderr
+    op = json.loads(res.stdout)
+    assert op['export_backend'] == 'rust'
+    assert op['apply_backend'] == 'rust'
+    assert not audit_log.exists()
+    board = pcbnew.LoadBoard(str(out))
+    board.BuildConnectivity()
+    assert board.GetConnectivity().GetUnconnectedCount(False) == 0

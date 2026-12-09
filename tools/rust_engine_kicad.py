@@ -3836,6 +3836,30 @@ def measure_layer_policy(source, candidate, area_loss, reference):
         return result
 
 
+def pour_facts(before_board: Path, candidate_board: Path, *,
+               pour_area_loss: float | None = None,
+               pour_min_spokes: int | None = None) -> dict:
+    """Compare pour area and thermal spoke integrity across two already-refilled boards."""
+    if pour_area_loss is not None and (not math.isfinite(pour_area_loss) or not 0.0 <= pour_area_loss <= 100.0):
+        raise ValueError('pour area loss percentage must be finite and in 0..=100')
+    if pour_min_spokes is not None and (type(pour_min_spokes) is not int or not 0 <= pour_min_spokes <= 16):
+        raise ValueError('pour min spokes must be an integer in 0..=16')
+    read_bounded(before_board)
+    read_bounded(candidate_board)
+    before = pcbnew.LoadBoard(str(before_board))
+    if before is None:
+        raise NativeValidationError(f'KiCad could not reload board for pour facts: {before_board}')
+    after = pcbnew.LoadBoard(str(candidate_board))
+    if after is None:
+        raise NativeValidationError(f'KiCad could not reload board for pour facts: {candidate_board}')
+    ref_pour = _extract_pour_facts(before_board, before)
+    cand_pour = _extract_pour_facts(candidate_board, after)
+    pour_ok, pour_failures = _compare_pour_facts(
+        ref_pour, cand_pour, area_loss_pct=pour_area_loss, min_spokes=pour_min_spokes
+    )
+    return {'passed': bool(pour_ok), 'failures': pour_failures}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -3877,6 +3901,14 @@ def main():
     measure.add_argument('output', type=Path)
     measure.add_argument('--pour-area-loss', type=float, required=True)
     measure.add_argument('--reference-spec', type=json.loads)
+    pour = sub.add_parser('pour-facts', help='compare pour integrity across two already-refilled boards')
+    pour.add_argument('before', type=Path)
+    pour.add_argument('candidate', type=Path)
+    pour.add_argument('output', type=Path)
+    pour.add_argument('--pour-area-loss', type=float, default=None,
+                      help='fail pour_integrity if any net/layer loses more than PCT percent fill area')
+    pour.add_argument('--pour-min-spokes', type=int, default=None,
+                      help='tighten minimum thermal spoke requirement to max(board_min, N)')
     args = parser.parse_args()
     try:
         if args.command == 'export':
@@ -3888,6 +3920,13 @@ def main():
             write_request(result, args.output)
         elif args.command == 'measure-layer-policy':
             facts = measure_layer_policy(args.source, args.candidate, args.pour_area_loss, args.reference_spec)
+            write_request(facts, args.output)
+        elif args.command == 'pour-facts':
+            if os.path.lexists(args.output):
+                raise FileExistsError(f'pour-facts output already exists: {args.output}')
+            facts = pour_facts(args.before, args.candidate,
+                               pour_area_loss=args.pour_area_loss,
+                               pour_min_spokes=args.pour_min_spokes)
             write_request(facts, args.output)
         else:
             apply_plan(args.board, read_object(args.plan), args.output,

@@ -5,20 +5,31 @@ use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 pub(super) struct RefilledCopper {
-    zones: BTreeMap<String, Vec<ZoneLayerFill>>,
-    teardrops: Vec<CopperGraphic>,
-    introduced_violations: usize,
+    pub(super) zones: BTreeMap<String, Vec<ZoneLayerFill>>,
+    pub(super) teardrops: Vec<CopperGraphic>,
+    pub(super) introduced_violations: usize,
     #[serde(default)]
-    thermal_contacts: std::collections::BTreeSet<(String, String)>,
+    pub(super) thermal_contacts: std::collections::BTreeSet<(String, String)>,
 }
 
 /// Rejoin components on the measured fill. Previous edits become fixed copper in
 /// the second search. Only a complete combined plan can go back to native apply.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn repair(
+    input: Input,
+    copper: RefilledCopper,
+    first: &mut Output,
+    control: crate::budget::RouteControl,
+) -> Result<(), (OperationStatus, String)> {
+    repair_with_threads(input, copper, first, control, 1)
+}
+
+pub(super) fn repair_with_threads(
     mut input: Input,
     mut copper: RefilledCopper,
     first: &mut Output,
     control: crate::budget::RouteControl,
+    threads: usize,
 ) -> Result<(), (OperationStatus, String)> {
     if copper.introduced_violations > 0 {
         return Err((
@@ -60,7 +71,12 @@ pub(super) fn repair(
     };
     let extra = match remainder {
         Ok(()) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::run_with_thermal_contacts(input, Some(control), &copper.thermal_contacts)
+            crate::run_with_thermal_contacts_and_threads(
+                input,
+                Some(control),
+                &copper.thermal_contacts,
+                threads,
+            )
         }))
         .map_err(|_| {
             (

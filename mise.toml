@@ -73,13 +73,14 @@ exec mise run host:exec -- --timeout "${HOST_TEST_TIMEOUT:-100m}" -- env PYTHOND
 ' sh'''
 
 [tasks.build]
-description = "Incrementally build rust_router into .venv-krt and refresh manifest.json (~3s, no network or full-corpus update)"
+description = "Incrementally build rust_router into .venv-krt, kicad-route-engine release binary, and refresh manifest.json"
 run = '''sh -eu -c '
 if [ ! -x .venv-krt/bin/python ] || ! .venv-krt/bin/python -c "import numpy, scipy, shapely" >/dev/null 2>&1; then
   uv venv --allow-existing .venv-krt --python /usr/bin/python3
   uv pip install --python .venv-krt/bin/python -r src/kicad_route/router/requirements.txt
 fi
 mise run host:exec -- .venv-krt/bin/python src/kicad_route/router/build_router.py --target-dir build/rust-router
+mise run host:exec -- cargo build --release --locked --offline --manifest-path rust-engine/Cargo.toml
 /usr/bin/python3 -c "
 import json, pathlib
 p = pathlib.Path(\"manifest.json\")

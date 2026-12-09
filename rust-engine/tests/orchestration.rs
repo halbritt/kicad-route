@@ -1875,3 +1875,124 @@ fn closed_stdout_or_stderr_after_publication_keeps_a_documented_exit_status() {
     assert_eq!(refused, reference);
     assert_ne!(refused, Some(101));
 }
+
+#[test]
+fn route_native_cli_threads_env_bridge_mode_and_stock_hash_detection() {
+    let ws = Workspace::new("m3-cli-contract");
+    let source = ws.write("board.kicad_pcb", b"(kicad_pcb)");
+    let stub = write_stub_bridge(&ws, "stub.py", &standard_stub_script("", ""));
+
+    // Invalid --threads / --bridge-mode / AGENT_EE_ROUTER_THREADS -> exit 8
+    for (args, env_val) in [
+        (vec!["--threads", "0"], None),
+        (vec!["--threads", "nope"], None),
+        (vec!["--bridge-mode", "unknown"], None),
+        (vec![], Some("0")),
+        (vec![], Some("abc")),
+    ] {
+        let out_path = ws.path(&format!(
+            "bad_{}.kicad_pcb",
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut cmd = Command::new(engine_bin());
+        cmd.arg("route-native")
+            .arg(&source)
+            .arg(&out_path)
+            .arg("--native-bridge")
+            .arg(&stub)
+            .args(&args);
+        if let Some(v) = env_val {
+            cmd.env("AGENT_EE_ROUTER_THREADS", v);
+        } else {
+            cmd.env_remove("AGENT_EE_ROUTER_THREADS");
+        }
+        let status = cmd.output().unwrap();
+        assert_eq!(
+            status.status.code(),
+            Some(8),
+            "args={args:?} env={env_val:?}"
+        );
+    }
+
+    // Modified stub (non-stock content) runs through Python even with --bridge-mode auto
+    let out_stub = ws.path("stub_out.kicad_pcb");
+    let op_stub = ws.path("stub_op.json");
+    let run_stub = Command::new(engine_bin())
+        .args([
+            "route-native",
+            source.to_str().unwrap(),
+            out_stub.to_str().unwrap(),
+            "--native-bridge",
+            stub.to_str().unwrap(),
+            "--operation-result",
+            op_stub.to_str().unwrap(),
+            "--threads",
+            "2",
+        ])
+        .env("AGENT_EE_ROUTER_THREADS", "5")
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_stub.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_stub.stderr)
+    );
+    let op_doc: Value = serde_json::from_slice(&fs::read(&op_stub).unwrap()).unwrap();
+    assert_eq!(op_doc["export_backend"], "python");
+    assert_eq!(op_doc["apply_backend"], "python");
+    assert_eq!(op_doc["threads_used"], 2);
+    assert!(op_doc["winning_arm"].as_str().is_some());
+
+    // AGENT_EE_ROUTER_THREADS applies when --threads is omitted
+    let out_env = ws.path("env_out.kicad_pcb");
+    let op_env = ws.path("env_op.json");
+    let run_env = Command::new(engine_bin())
+        .args([
+            "route-native",
+            source.to_str().unwrap(),
+            out_env.to_str().unwrap(),
+            "--native-bridge",
+            stub.to_str().unwrap(),
+            "--operation-result",
+            op_env.to_str().unwrap(),
+        ])
+        .env("AGENT_EE_ROUTER_THREADS", "3")
+        .output()
+        .unwrap();
+    assert_eq!(run_env.status.code(), Some(0));
+    let op_env_doc: Value = serde_json::from_slice(&fs::read(&op_env).unwrap()).unwrap();
+    assert_eq!(op_env_doc["threads_used"], 3);
+
+    // Exact copy of stock tools/rust_engine_kicad.py triggers Rust bridge detection;
+    // --bridge-mode rust refuses a copper-text board with exit 2 without executing Python.
+    let stock_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("tools/rust_engine_kicad.py");
+    let stock_copy = ws.path("copied_stock_bridge.py");
+    fs::copy(&stock_src, &stock_copy).unwrap();
+    let copper_text_board = ws.write(
+        "copper_text.kicad_pcb",
+        b"(kicad_pcb (version 20240108) (generator pcbnew) (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal)) (gr_text \"HI\" (at 0 0) (layer \"F.Cu\")))",
+    );
+    let out_rust_refused = ws.path("rust_refused.kicad_pcb");
+    let op_rust_refused = ws.path("rust_refused_op.json");
+    let run_refused = Command::new(engine_bin())
+        .args([
+            "route-native",
+            copper_text_board.to_str().unwrap(),
+            out_rust_refused.to_str().unwrap(),
+            "--native-bridge",
+            stock_copy.to_str().unwrap(),
+            "--bridge-mode",
+            "rust",
+            "--operation-result",
+            op_rust_refused.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(run_refused.status.code(), Some(2));
+    let op_ref_doc: Value = serde_json::from_slice(&fs::read(&op_rust_refused).unwrap()).unwrap();
+    assert_eq!(op_ref_doc["status"], "unsupported");
+}
