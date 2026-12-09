@@ -1,0 +1,5057 @@
+//! Pure-Rust KiCad `.kicad_pcb` parser & `model::Input` exporter with exact `i128` geometry.
+
+use super::{
+    parse_decimal_scaled_i128, parse_mm_to_nm, parse_mm_to_nm_i128, parse_uuid_bytes,
+    sexpr::{parse_single_root, read_bounded_regular, tokenize, SexprNode, TokenKind},
+    sidecars::resolve_sidecars,
+    uuid_v5, FallbackReason, FormatError, ENGINE_MAX_NM, MAX_DOCUMENT_BYTES, UUID_NAMESPACE_OID,
+    UUID_NAMESPACE_URL,
+};
+use crate::{
+    components::Copper,
+    geometry,
+    model::{
+        BoardOutline, Bounds, ComponentInfo, CopperGraphic, DrillShape, GraphicShape, Hole, Input,
+        Limits, MaskAperture, Net, OutlinePolygon, Pad, PadZoneConnection, Point, RuleArea, Rules,
+        Shape, StackupKind, StackupLayer, Track, Via, ViaKind, Zone, ZoneConnection, ZoneFillMode,
+        ZoneIslandRemoval, ZoneLayerFill, INPUT_VERSION,
+    },
+    rules::{parse_kicad_pro, BoardDesignSettings, DruItemKind, EffectiveRules, NetClassDef},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    path::Path,
+};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExportOptions {
+    pub max_expansions: u64,
+    /// When true (e.g. caller already ran `kicad-cli pcb drc --refill-zones --save-board`),
+    /// copper zones with `(fill yes)` and no `(filled_polygon ...)` are accepted as empty fills
+    /// rather than triggering `FallbackReason::MissingZoneFills`.
+    pub zones_refilled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportResult {
+    pub input: Input,
+    /// Shift added to raw KiCad board coordinates so everything fits within `[-ENGINE_MAX_NM, ENGINE_MAX_NM]`.
+    pub centering_shift: [i64; 2],
+    pub has_copper_zones: bool,
+    pub has_teardrops: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RefilledCopperData {
+    pub zones: BTreeMap<String, Vec<ZoneLayerFill>>,
+    pub teardrops: Vec<CopperGraphic>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn check_decimal_scalar(
+    raw: &str,
+    min_nm: i128,
+    max_nm: i128,
+    strict_gt_min: bool,
+    require_exact_nm: bool,
+    message: &str,
+) -> Result<i64, FormatError> {
+    let nm = parse_mm_to_nm_i128(raw, require_exact_nm).map_err(|e| match e {
+        FormatError::Invalid(m) if m.contains("exact integer nanometres") => {
+            FormatError::invalid(m)
+        }
+        _ => FormatError::invalid(message),
+    })?;
+    let too_small = if strict_gt_min {
+        nm <= min_nm
+    } else {
+        nm < min_nm
+    };
+    if too_small || nm > max_nm {
+        return Err(FormatError::invalid(message));
+    }
+    i64::try_from(nm).map_err(|_| FormatError::invalid(message))
+}
+
+/// Pure-Rust parity with `tools/rust_engine_kicad.py::validate_native_pad_scalars`.
+pub fn validate_native_pad_scalars(body: &[u8]) -> Result<(), FormatError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|e| FormatError::invalid(format!("native board is not valid UTF-8: {e}")))?;
+    let tokens = tokenize(text, false)?;
+    #[derive(Clone)]
+    struct Frame {
+        head: Option<String>,
+        values: Vec<String>,
+        in_pad_descendant: bool,
+        in_pad_direct: bool,
+        saw_size: bool,
+        in_drill_direct: bool,
+    }
+    let mut stack: Vec<Frame> = Vec::new();
+    for tok in tokens {
+        match tok.kind {
+            TokenKind::LParen => {
+                let (in_pad_desc, in_pad_dir, in_drill_dir) = if let Some(top) = stack.last() {
+                    let h = top.head.as_deref();
+                    (
+                        h == Some("pad") || top.in_pad_descendant,
+                        h == Some("pad"),
+                        h == Some("drill"),
+                    )
+                } else {
+                    (false, false, false)
+                };
+                stack.push(Frame {
+                    head: None,
+                    values: Vec::new(),
+                    in_pad_descendant: in_pad_desc,
+                    in_pad_direct: in_pad_dir,
+                    saw_size: false,
+                    in_drill_direct: in_drill_dir,
+                });
+            }
+            TokenKind::RParen => {
+                let frame = stack
+                    .pop()
+                    .ok_or_else(|| FormatError::invalid("unbalanced native board expression"))?;
+                let head = frame.head.as_deref().unwrap_or("");
+                if frame.in_pad_descendant && head == "drill" {
+                    let pad_attrib = stack
+                        .iter()
+                        .rev()
+                        .find(|f| f.head.as_deref() == Some("pad"))
+                        .and_then(|f| f.values.get(1).map(String::as_str));
+                    let drill_vals = if frame.values.first().map(String::as_str) == Some("oval") {
+                        &frame.values[1..]
+                    } else {
+                        &frame.values[..]
+                    };
+                    if drill_vals.is_empty() {
+                        if pad_attrib == Some("smd") && frame.saw_size {
+                            continue;
+                        }
+                        if !matches!(pad_attrib, Some("thru_hole" | "np_thru_hole")) {
+                            return Err(FormatError::unsupported(
+                                "drilled pads are not represented",
+                            ));
+                        }
+                        return Err(FormatError::invalid(
+                            "pad drill dimensions must be declared explicitly",
+                        ));
+                    }
+                    if !matches!(pad_attrib, Some("thru_hole" | "np_thru_hole")) {
+                        return Err(FormatError::unsupported("drilled pads are not represented"));
+                    }
+                    if !(1..=2).contains(&drill_vals.len()) {
+                        return Err(FormatError::invalid(
+                            "pad drill dimensions must be declared explicitly",
+                        ));
+                    }
+                    for v in drill_vals {
+                        check_decimal_scalar(
+                            v,
+                            0,
+                            200_000_000,
+                            true,
+                            true,
+                            "pad drill dimensions must be finite positive scalars <= 200 mm",
+                        )?;
+                    }
+                    continue;
+                }
+                if frame.in_pad_descendant && frame.in_drill_direct && head == "offset" {
+                    if frame.values.len() != 2 {
+                        return Err(FormatError::invalid(
+                            "drill offset requires two coordinates",
+                        ));
+                    }
+                    for v in &frame.values {
+                        check_decimal_scalar(
+                            v,
+                            -200_000_000,
+                            200_000_000,
+                            false,
+                            true,
+                            "drill offset must be finite scalars within +/-200 mm",
+                        )?;
+                    }
+                    if let Some(parent) = stack.last_mut() {
+                        if parent.head.as_deref() == Some("drill") {
+                            parent.saw_size = true;
+                        }
+                    }
+                    continue;
+                }
+                if frame.in_pad_descendant && head == "padstack" {
+                    return Err(FormatError::unsupported(
+                        "custom pad stacks are not represented",
+                    ));
+                }
+                if frame.in_pad_descendant && matches!(head, "chamfer" | "chamfer_ratio") {
+                    return Err(FormatError::unsupported(
+                        "chamfered pads are not represented",
+                    ));
+                }
+                if head == "pad" && !frame.saw_size {
+                    return Err(FormatError::invalid(
+                        "pad dimensions must be declared explicitly",
+                    ));
+                }
+                if !frame.in_pad_direct || !matches!(head, "size" | "roundrect_rratio") {
+                    continue;
+                }
+                if head == "size" {
+                    if frame.values.len() != 2 {
+                        return Err(FormatError::invalid(
+                            "pad dimensions must be positive and at most 200 mm",
+                        ));
+                    }
+                    for v in &frame.values {
+                        check_decimal_scalar(
+                            v,
+                            0,
+                            200_000_000,
+                            true,
+                            true,
+                            "pad dimensions must be positive and at most 200 mm",
+                        )?;
+                    }
+                    if let Some(parent) = stack.last_mut() {
+                        parent.saw_size = true;
+                    }
+                } else {
+                    // roundrect_rratio: 0..=0.5 (scale by 1e9 so exact decimal comparison works)
+                    if frame.values.len() != 1 {
+                        return Err(FormatError::invalid(
+                            "rounded pad radius ratio must be between zero and one half",
+                        ));
+                    }
+                    let scaled = parse_decimal_scaled_i128(&frame.values[0], 9).map_err(|_| {
+                        FormatError::invalid("pad dimensions/radius must be finite numeric scalars")
+                    })?;
+                    if !(0..=500_000_000).contains(&scaled) {
+                        return Err(FormatError::invalid(
+                            "rounded pad radius ratio must be between zero and one half",
+                        ));
+                    }
+                }
+            }
+            TokenKind::Atom(s) => {
+                if let Some(top) = stack.last_mut() {
+                    if top.head.is_none() {
+                        top.head = Some(s.to_owned());
+                    } else if top.head.as_deref() == Some("pad")
+                        || (top.in_pad_direct
+                            && matches!(
+                                top.head.as_deref(),
+                                Some("size" | "roundrect_rratio" | "drill")
+                            ))
+                        || (top.in_drill_direct && top.head.as_deref() == Some("offset"))
+                    {
+                        top.values.push(s.to_owned());
+                    }
+                }
+            }
+            TokenKind::Str(s) => {
+                if let Some(top) = stack.last_mut() {
+                    if top.head.is_none() {
+                        top.head = Some(s.into_owned());
+                    } else if top.head.as_deref() == Some("pad")
+                        || (top.in_pad_direct
+                            && matches!(
+                                top.head.as_deref(),
+                                Some("size" | "roundrect_rratio" | "drill")
+                            ))
+                        || (top.in_drill_direct && top.head.as_deref() == Some("offset"))
+                    {
+                        top.values.push(s.into_owned());
+                    }
+                }
+            }
+        }
+    }
+    if !stack.is_empty() {
+        return Err(FormatError::invalid("unbalanced native board expression"));
+    }
+    Ok(())
+}
+
+fn is_copper_layer_name(name: &str) -> bool {
+    name == "F.Cu"
+        || name == "B.Cu"
+        || name
+            .strip_prefix("In")
+            .and_then(|s| s.strip_suffix(".Cu"))
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| (1..=30).contains(&n))
+}
+
+fn cu_layer_order(name: &str) -> Option<u32> {
+    if name == "F.Cu" {
+        Some(0)
+    } else if name == "B.Cu" {
+        Some(31)
+    } else {
+        name.strip_prefix("In")
+            .and_then(|s| s.strip_suffix(".Cu"))
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|&n| (1..=30).contains(&n))
+    }
+}
+
+fn is_mask_layer_name(name: &str) -> bool {
+    matches!(name, "F.Mask" | "B.Mask")
+}
+
+fn parse_uuid_node(node: &SexprNode<'_>) -> Option<String> {
+    if let Some(u) = node.find_child("uuid") {
+        let s = u.children().first()?.as_str()?;
+        let lower = s.to_ascii_lowercase();
+        if parse_uuid_bytes(&lower).is_some() || lower == "00000000-0000-0000-0000-000000000000" {
+            return Some(lower);
+        }
+    }
+    if let Some(t) = node.find_child("tstamp") {
+        let s = t.children().first()?.as_str()?.to_ascii_lowercase();
+        if parse_uuid_bytes(&s).is_some() || s == "00000000-0000-0000-0000-000000000000" {
+            return Some(s);
+        }
+        let hex: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        if !hex.is_empty() && hex.len() <= 12 {
+            return Some(format!("00000000-0000-0000-0000-{hex:0>12}"));
+        }
+    }
+    None
+}
+
+fn parse_at_node(node: &SexprNode<'_>) -> Result<(Point, i64), FormatError> {
+    let ch = node.children();
+    if ch.len() < 2 {
+        return Err(FormatError::invalid("(at ...) requires x and y"));
+    }
+    let x = parse_mm_to_nm(ch[0].as_str().unwrap_or(""), false)?;
+    let y = parse_mm_to_nm(ch[1].as_str().unwrap_or(""), false)?;
+    let mdeg = if let Some(ang) = ch.get(2).and_then(|n| n.as_str()) {
+        let v = parse_decimal_scaled_i128(ang, 3)?;
+        i64::try_from(v).map_err(|_| FormatError::invalid("angle out of range"))?
+    } else {
+        0
+    };
+    Ok(([x, y], mdeg))
+}
+
+fn parse_xy_pair(node: &SexprNode<'_>) -> Result<Point, FormatError> {
+    let ch = node.children();
+    if ch.len() < 2 {
+        return Err(FormatError::invalid("coordinate pair requires x and y"));
+    }
+    let x = parse_mm_to_nm(ch[0].as_str().unwrap_or(""), false)?;
+    let y = parse_mm_to_nm(ch[1].as_str().unwrap_or(""), false)?;
+    Ok([x, y])
+}
+
+fn parse_yes_no_flag(node: &SexprNode<'_>) -> Option<bool> {
+    let ch = node.children();
+    match ch.first().and_then(|n| n.as_str()) {
+        Some("yes") => Some(true),
+        Some("no") => Some(false),
+        _ => None,
+    }
+}
+
+fn is_locked_node(node: &SexprNode<'_>) -> bool {
+    if let Some(l) = node.find_child("locked") {
+        return parse_yes_no_flag(l).unwrap_or(true);
+    }
+    node.children().iter().any(|c| c.is_atom("locked"))
+}
+
+fn transform_pt_i128(local_x: i128, local_y: i128, origin: Point, mdeg: i64) -> Point {
+    let norm = mdeg.rem_euclid(360_000);
+    let (rx, ry) = match norm {
+        0 => (local_x, local_y),
+        90_000 => (local_y, -local_x),
+        180_000 => (-local_x, -local_y),
+        270_000 => (-local_y, local_x),
+        _ => {
+            let rad = (norm as f64) * std::f64::consts::PI / 180_000.0;
+            let (s, c) = rad.sin_cos();
+            let xf = (local_x as f64) * c + (local_y as f64) * s;
+            let yf = -(local_x as f64) * s + (local_y as f64) * c;
+            (xf.round() as i128, yf.round() as i128)
+        }
+    };
+    [
+        (i128::from(origin[0]) + rx) as i64,
+        (i128::from(origin[1]) + ry) as i64,
+    ]
+}
+
+fn transform_pt(local: Point, origin: Point, mdeg: i64) -> Point {
+    transform_pt_i128(i128::from(local[0]), i128::from(local[1]), origin, mdeg)
+}
+
+fn cross_i128(a: Point, b: Point, c: Point) -> i128 {
+    i128::from(b[0] - a[0]) * i128::from(c[1] - b[1])
+        - i128::from(b[1] - a[1]) * i128::from(c[0] - b[0])
+}
+
+fn dot_i128(a: Point, b: Point, c: Point) -> i128 {
+    i128::from(b[0] - a[0]) * i128::from(c[0] - b[0])
+        + i128::from(b[1] - a[1]) * i128::from(c[1] - b[1])
+}
+
+fn simplify_ring(pts: &[Point]) -> Vec<Point> {
+    let mut dedup: Vec<Point> = Vec::with_capacity(pts.len());
+    for &pt in pts {
+        if dedup.last() != Some(&pt) {
+            dedup.push(pt);
+        }
+    }
+    if dedup.len() > 1 && dedup.first() == dedup.last() {
+        dedup.pop();
+    }
+    dedup
+}
+
+fn is_collinear_ring(pts: &[Point], check_area: bool) -> bool {
+    let n = pts.len();
+    if n < 3 {
+        return true;
+    }
+    let (a, b) = (pts[0], pts[1]);
+    if (2..n).all(|i| cross_i128(a, b, pts[i]) == 0) {
+        return true;
+    }
+    if !check_area {
+        return false;
+    }
+    let mut area2: i128 = 0;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        area2 += i128::from(pts[i][0]) * i128::from(pts[j][1])
+            - i128::from(pts[j][0]) * i128::from(pts[i][1]);
+    }
+    area2 == 0
+}
+
+fn orient_ccw_convex(raw_pts: &[Point]) -> (Vec<Point>, bool) {
+    let mut pts = simplify_ring(raw_pts);
+    if pts.len() < 3 {
+        return (pts, false);
+    }
+    let mut area2: i128 = 0;
+    for i in 0..pts.len() {
+        let j = (i + 1) % pts.len();
+        area2 += i128::from(pts[i][0]) * i128::from(pts[j][1])
+            - i128::from(pts[j][0]) * i128::from(pts[i][1]);
+    }
+    if area2 == 0 {
+        return (pts, false);
+    }
+    if area2 < 0 {
+        pts.reverse();
+    }
+    let mut cleaned = Vec::with_capacity(pts.len());
+    let n = pts.len();
+    for i in 0..n {
+        let a = pts[(i + n - 1) % n];
+        let b = pts[i];
+        let c = pts[(i + 1) % n];
+        if cross_i128(a, b, c) == 0 && dot_i128(a, b, c) >= 0 {
+            continue;
+        }
+        cleaned.push(b);
+    }
+    if cleaned.len() < 3 {
+        return (cleaned, false);
+    }
+    let m = cleaned.len();
+    for i in 0..m {
+        if cross_i128(cleaned[i], cleaned[(i + 1) % m], cleaned[(i + 2) % m]) <= 0 {
+            return (cleaned, false);
+        }
+    }
+    (cleaned, true)
+}
+
+fn check_arc_points(start: Point, mid: Point, end: Point, label: &str) -> Result<(), FormatError> {
+    if start == mid
+        || mid == end
+        || start == end
+        || (cross_i128(start, mid, end) == 0 && dot_i128(start, mid, end) <= 0)
+    {
+        return Err(FormatError::unsupported(format!(
+            "degenerate {label} is not represented"
+        )));
+    }
+    Ok(())
+}
+
+fn node_is_hidden_text(node: &SexprNode<'_>) -> bool {
+    if let Some(h) = node.find_child("hide") {
+        return parse_yes_no_flag(h).unwrap_or(true);
+    }
+    if node.children().iter().any(|c| c.is_atom("hide")) {
+        return true;
+    }
+    if let Some(effects) = node.find_child("effects") {
+        if let Some(h) = effects.find_child("hide") {
+            return parse_yes_no_flag(h).unwrap_or(true);
+        }
+        if effects.children().iter().any(|c| c.is_atom("hide")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn node_layer_name<'a>(node: &'a SexprNode<'a>) -> Option<&'a str> {
+    node.find_child("layer")?.children().first()?.as_str()
+}
+
+fn footprint_allows_soldermask_bridges(fp: &SexprNode<'_>, board_allows: bool) -> bool {
+    if board_allows {
+        return true;
+    }
+    if let Some(attr) = fp.find_child("attr") {
+        if attr
+            .children()
+            .iter()
+            .any(|c| c.as_str() == Some("allow_soldermask_bridges"))
+        {
+            return true;
+        }
+    }
+    if let Some(n) = fp.find_child("allow_soldermask_bridges") {
+        if parse_yes_no_flag(n) == Some(true) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Pre-check a `.kicad_pcb` AST for C++-only features that require `pcbnew` fallback under
+/// `--bridge-mode auto` (or `Unsupported` under `--bridge-mode rust`).
+pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<(), FormatError> {
+    if root.head() != Some("kicad_pcb") {
+        return Err(FormatError::invalid("expected (kicad_pcb ...) root"));
+    }
+    let board_allows_bridges = root
+        .find_child("setup")
+        .and_then(|s| s.find_child("allow_soldermask_bridges_in_footprints"))
+        .and_then(parse_yes_no_flag)
+        .unwrap_or(false);
+
+    for child in root.children() {
+        let tag = child.head().unwrap_or("");
+        match tag {
+            "module" => {
+                return Err(FormatError::fallback(
+                    FallbackReason::LegacyModuleFormat,
+                    "legacy (module ...) format requires Python/pcbnew export",
+                ));
+            }
+            "gr_text" | "gr_text_box" => {
+                if let Some(layer) = node_layer_name(child) {
+                    if !node_is_hidden_text(child)
+                        && (is_copper_layer_name(layer) || is_mask_layer_name(layer))
+                    {
+                        return Err(FormatError::fallback(
+                            FallbackReason::CopperOrMaskText,
+                            format!("visible {tag} on {layer} uses KiCad stroke font glyphs"),
+                        ));
+                    }
+                    if layer == "Edge.Cuts" {
+                        return Err(FormatError::fallback(
+                            FallbackReason::ComplexEdgeCutsOutline,
+                            "text on Edge.Cuts requires Python/pcbnew export",
+                        ));
+                    }
+                }
+            }
+            "gr_rect" if node_layer_name(child) == Some("Edge.Cuts") => {
+                return Err(FormatError::fallback(
+                    FallbackReason::EdgeCutsGraphicPrimitive,
+                    "(gr_rect) on Edge.Cuts requires Python/pcbnew export",
+                ));
+            }
+            "gr_arc" | "gr_circle" | "gr_poly" | "gr_bezier" | "gr_curve"
+                if node_layer_name(child) == Some("Edge.Cuts") =>
+            {
+                return Err(FormatError::fallback(
+                    FallbackReason::ComplexEdgeCutsOutline,
+                    format!("{tag} on Edge.Cuts requires Python/pcbnew export"),
+                ));
+            }
+            "footprint" => {
+                let allow_bridges =
+                    footprint_allows_soldermask_bridges(child, board_allows_bridges);
+                for fp_child in child.children() {
+                    let ft = fp_child.head().unwrap_or("");
+                    match ft {
+                        "fp_text" | "fp_text_box" | "property" => {
+                            if let Some(layer) = node_layer_name(fp_child) {
+                                if !node_is_hidden_text(fp_child)
+                                    && (is_copper_layer_name(layer)
+                                        || (is_mask_layer_name(layer) && !allow_bridges))
+                                {
+                                    return Err(FormatError::fallback(
+                                        FallbackReason::CopperOrMaskText,
+                                        format!(
+                                            "visible footprint {ft} on {layer} requires Python/pcbnew export"
+                                        ),
+                                    ));
+                                }
+                                if layer == "Edge.Cuts" {
+                                    return Err(FormatError::fallback(
+                                        FallbackReason::FootprintEdgeCuts,
+                                        "footprint text on Edge.Cuts requires Python/pcbnew export",
+                                    ));
+                                }
+                            }
+                        }
+                        "fp_line" | "fp_rect" | "fp_arc" | "fp_circle" | "fp_poly"
+                        | "fp_bezier" | "fp_curve" => {
+                            if node_layer_name(fp_child) == Some("Edge.Cuts") {
+                                return Err(FormatError::fallback(
+                                    FallbackReason::FootprintEdgeCuts,
+                                    format!(
+                                        "footprint {ft} on Edge.Cuts requires Python/pcbnew export"
+                                    ),
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "zone" => {
+                let is_rule_area = child.find_child("keepout").is_some();
+                let is_teardrop = child.find_child("teardrop").is_some();
+                if !is_rule_area && !is_teardrop && !options.zones_refilled {
+                    if child.find_child("filled_polygon").is_none() {
+                        return Err(FormatError::fallback(
+                            FallbackReason::MissingZoneFills,
+                            "copper zone is missing (filled_polygon ...) without prior refill",
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+struct LayerInfo {
+    cu_layers: Vec<String>,
+    cu_set: HashSet<String>,
+    has_f_mask: bool,
+    has_b_mask: bool,
+    aliases: BTreeMap<String, String>,
+}
+
+fn parse_layers(root: &SexprNode<'_>) -> Result<LayerInfo, FormatError> {
+    let layers_node = root
+        .find_child("layers")
+        .ok_or_else(|| FormatError::unsupported("board is missing (layers ...)"))?;
+    let mut cu_entries: Vec<(u32, String)> = Vec::new();
+    let mut cu_set = HashSet::new();
+    let mut has_f_mask = false;
+    let mut has_b_mask = false;
+    let mut aliases = BTreeMap::new();
+
+    for item in layers_node.children() {
+        let Some(list) = item.as_list() else {
+            continue;
+        };
+        if list.len() < 3 {
+            continue;
+        }
+        let Some(canon) = list[1].as_str() else {
+            continue;
+        };
+        let layer_type = list[2].as_str().unwrap_or("");
+        let display = list.get(3).and_then(|n| n.as_str());
+        if layer_type == "signal"
+            || layer_type == "power"
+            || layer_type == "mixed"
+            || layer_type == "jumper"
+            || is_copper_layer_name(canon)
+        {
+            if let Some(order) = cu_layer_order(canon) {
+                if cu_set.insert(canon.to_owned()) {
+                    cu_entries.push((order, canon.to_owned()));
+                }
+                if let Some(disp) = display {
+                    if disp != canon && !disp.is_empty() {
+                        aliases.insert(canon.to_owned(), disp.to_owned());
+                    }
+                }
+            } else {
+                return Err(FormatError::unsupported(format!(
+                    "unsupported inner copper layer in stackup: {canon}"
+                )));
+            }
+        } else if canon == "F.Mask" || canon == "B.Mask" {
+            if canon == "F.Mask" {
+                has_f_mask = true;
+            } else {
+                has_b_mask = true;
+            }
+            if let Some(disp) = display {
+                if disp != canon && !disp.is_empty() {
+                    aliases.insert(canon.to_owned(), disp.to_owned());
+                }
+            }
+        }
+    }
+
+    cu_entries.sort_by_key(|(ord, _)| *ord);
+    let cu_layers: Vec<String> = cu_entries.into_iter().map(|(_, name)| name).collect();
+    if !(2..=32).contains(&cu_layers.len()) {
+        return Err(FormatError::unsupported(
+            "board copper stackup must have 2 to 32 layers",
+        ));
+    }
+    if cu_layers.first().map(String::as_str) != Some("F.Cu")
+        || cu_layers.last().map(String::as_str) != Some("B.Cu")
+    {
+        return Err(FormatError::unsupported(
+            "board copper stackup must start at F.Cu and end at B.Cu",
+        ));
+    }
+    Ok(LayerInfo {
+        cu_layers,
+        cu_set,
+        has_f_mask,
+        has_b_mask,
+        aliases,
+    })
+}
+
+fn parse_stackup(root: &SexprNode<'_>) -> Result<Vec<StackupLayer>, FormatError> {
+    let Some(setup) = root.find_child("setup") else {
+        return Ok(Vec::new());
+    };
+    let Some(stackup) = setup.find_child("stackup") else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for child in stackup.find_children("layer") {
+        let Some(name) = child.children().first().and_then(|n| n.as_str()) else {
+            continue;
+        };
+        let mut kind = StackupKind::Other;
+        let mut thickness_nm = 0i64;
+        let mut epsilon_r = None;
+        let mut material = None;
+        for sub in &child.children()[1..] {
+            let Some(tag) = sub.head() else {
+                continue;
+            };
+            let Some(val) = sub.children().first().and_then(|n| n.as_str()) else {
+                continue;
+            };
+            match tag {
+                "type" => {
+                    let low = val.to_ascii_lowercase();
+                    kind = if low == "copper" {
+                        StackupKind::Copper
+                    } else if low == "core" {
+                        StackupKind::Core
+                    } else if low == "prepreg" {
+                        StackupKind::Prepreg
+                    } else if low.contains("mask") {
+                        StackupKind::SolderMask
+                    } else {
+                        StackupKind::Other
+                    };
+                }
+                "thickness" => {
+                    if let Ok(nm) = parse_mm_to_nm(val, false) {
+                        if nm >= 0 {
+                            thickness_nm = nm;
+                        }
+                    }
+                }
+                "epsilon_r" => {
+                    if let Ok(er) = val.parse::<f64>() {
+                        if er.is_finite() && er > 0.0 {
+                            epsilon_r = Some(er);
+                        }
+                    }
+                }
+                "material" => {
+                    material = Some(val.to_owned());
+                }
+                _ => {}
+            }
+        }
+        out.push(StackupLayer {
+            name: name.to_owned(),
+            kind,
+            thickness_nm,
+            epsilon_r,
+            material,
+        });
+    }
+    Ok(out)
+}
+
+fn try_rectangular_edge_cuts(edges: &[(Point, Point)]) -> Option<Bounds> {
+    if edges.len() != 4 {
+        return None;
+    }
+    let mut edge_set: BTreeSet<(Point, Point)> = BTreeSet::new();
+    let mut xs: BTreeSet<i64> = BTreeSet::new();
+    let mut ys: BTreeSet<i64> = BTreeSet::new();
+    for &(a, b) in edges {
+        if a == b {
+            return None;
+        }
+        let norm = if a <= b { (a, b) } else { (b, a) };
+        edge_set.insert(norm);
+        xs.insert(a[0]);
+        xs.insert(b[0]);
+        ys.insert(a[1]);
+        ys.insert(b[1]);
+    }
+    if edge_set.len() != 4 || xs.len() != 2 || ys.len() != 2 {
+        return None;
+    }
+    let x0 = *xs.iter().next()?;
+    let x1 = *xs.iter().nth(1)?;
+    let y0 = *ys.iter().next()?;
+    let y1 = *ys.iter().nth(1)?;
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let mut expected = BTreeSet::new();
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 4];
+        expected.insert(if a <= b { (a, b) } else { (b, a) });
+    }
+    if edge_set == expected {
+        Some(Bounds {
+            min: [x0, y0],
+            max: [x1, y1],
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_board_bounds_and_outline(
+    root: &SexprNode<'_>,
+) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
+    let mut edges: Vec<(Point, Point)> = Vec::new();
+    for gr in root.find_children("gr_line") {
+        if node_layer_name(gr) != Some("Edge.Cuts") {
+            continue;
+        }
+        let s_node = gr
+            .find_child("start")
+            .ok_or_else(|| FormatError::invalid("gr_line missing start"))?;
+        let e_node = gr
+            .find_child("end")
+            .ok_or_else(|| FormatError::invalid("gr_line missing end"))?;
+        let a = parse_xy_pair(s_node)?;
+        let b = parse_xy_pair(e_node)?;
+        if a != b {
+            edges.push((a, b));
+        }
+    }
+    if edges.is_empty() {
+        return Err(FormatError::unsupported(
+            "board outline is missing, open, or invalid",
+        ));
+    }
+    if let Some(rect) = try_rectangular_edge_cuts(&edges) {
+        return Ok((rect, None));
+    }
+
+    // Chain gr_line endpoints into closed simple rings.
+    let mut adj: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
+    for (idx, &(a, b)) in edges.iter().enumerate() {
+        adj.entry(a).or_default().push(idx);
+        adj.entry(b).or_default().push(idx);
+    }
+    if adj.values().any(|v| v.len() != 2) {
+        return Err(FormatError::fallback(
+            FallbackReason::ComplexEdgeCutsOutline,
+            "Edge.Cuts outline has open or branched vertices",
+        ));
+    }
+
+    let mut used = vec![false; edges.len()];
+    let mut rings: Vec<Vec<Point>> = Vec::new();
+    for start_edge in 0..edges.len() {
+        if used[start_edge] {
+            continue;
+        }
+        let mut ring = Vec::new();
+        let start_pt = edges[start_edge].0;
+        let mut cur_edge = start_edge;
+        let mut cur_pt = start_pt;
+        loop {
+            used[cur_edge] = true;
+            ring.push(cur_pt);
+            let (a, b) = edges[cur_edge];
+            let next_pt = if cur_pt == a { b } else { a };
+            if next_pt == start_pt {
+                break;
+            }
+            let inc = &adj[&next_pt];
+            let next_edge = if inc[0] == cur_edge { inc[1] } else { inc[0] };
+            if used[next_edge] {
+                return Err(FormatError::fallback(
+                    FallbackReason::ComplexEdgeCutsOutline,
+                    "Edge.Cuts outline contains self-touching cycles",
+                ));
+            }
+            cur_edge = next_edge;
+            cur_pt = next_pt;
+        }
+        let simplified = simplify_ring(&ring);
+        if simplified.len() < 3
+            || is_collinear_ring(&simplified, true)
+            || !geometry::is_valid_simple_ring(&simplified)
+        {
+            return Err(FormatError::fallback(
+                FallbackReason::ComplexEdgeCutsOutline,
+                "Edge.Cuts outline polygon is degenerate or self-intersecting",
+            ));
+        }
+        rings.push(simplified);
+    }
+
+    // Check pairwise non-crossing and classify outer polygons vs holes by nesting depth.
+    for i in 0..rings.len() {
+        for j in (i + 1)..rings.len() {
+            if geometry::rings_cross(&rings[i], &rings[j]) {
+                return Err(FormatError::fallback(
+                    FallbackReason::ComplexEdgeCutsOutline,
+                    "Edge.Cuts outline rings cross",
+                ));
+            }
+        }
+    }
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    for ring in &rings {
+        for &[x, y] in ring {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+
+    let mut parent: Vec<Option<usize>> = vec![None; rings.len()];
+    let mut depth: Vec<usize> = vec![0; rings.len()];
+    for i in 0..rings.len() {
+        let mut containers = Vec::new();
+        for j in 0..rings.len() {
+            if i != j && geometry::point_in_simple_polygon(rings[i][0], &rings[j]) {
+                containers.push(j);
+            }
+        }
+        depth[i] = containers.len();
+        if !containers.is_empty() {
+            // Pick the tightest container (smallest |area|).
+            let best = containers.into_iter().min_by_key(|&j| {
+                let r = &rings[j];
+                let mut a2: i128 = 0;
+                for k in 0..r.len() {
+                    let nk = (k + 1) % r.len();
+                    a2 += i128::from(r[k][0]) * i128::from(r[nk][1])
+                        - i128::from(r[nk][0]) * i128::from(r[k][1]);
+                }
+                a2.abs()
+            });
+            parent[i] = best;
+        }
+    }
+
+    let mut outer_idx_map: HashMap<usize, usize> = HashMap::new();
+    let mut polygons: Vec<OutlinePolygon> = Vec::new();
+    for (i, ring) in rings.iter().enumerate() {
+        if depth[i] % 2 == 0 {
+            outer_idx_map.insert(i, polygons.len());
+            polygons.push(OutlinePolygon {
+                outer: ring.clone(),
+                holes: Vec::new(),
+            });
+        }
+    }
+    for (i, ring) in rings.iter().enumerate() {
+        if depth[i] % 2 == 1 {
+            let p_idx = parent[i]
+                .and_then(|p| outer_idx_map.get(&p).copied())
+                .ok_or_else(|| {
+                    FormatError::fallback(
+                        FallbackReason::ComplexEdgeCutsOutline,
+                        "Edge.Cuts nested island outline requires Python/pcbnew export",
+                    )
+                })?;
+            polygons[p_idx].holes.push(ring.clone());
+        }
+    }
+    if polygons.is_empty() {
+        return Err(FormatError::unsupported(
+            "board outline is missing, open, or invalid",
+        ));
+    }
+    Ok((
+        Bounds {
+            min: [min_x, min_y],
+            max: [max_x, max_y],
+        },
+        Some(BoardOutline { polygons }),
+    ))
+}
+struct NetTable {
+    legacy_explicit_nets: bool,
+    by_code: BTreeMap<u32, String>,
+    by_name: HashMap<String, u32>,
+    next_code: u32,
+}
+
+impl NetTable {
+    fn new(root: &SexprNode<'_>) -> Result<Self, FormatError> {
+        let mut by_code = BTreeMap::new();
+        let mut by_name = HashMap::new();
+        let mut legacy_explicit = false;
+        let mut max_code = 0u32;
+
+        for net_node in root.find_children("net") {
+            let ch = net_node.children();
+            if ch.len() >= 2 {
+                if let Some(code_str) = ch[0].as_str() {
+                    if let Ok(code) = code_str.parse::<u32>() {
+                        let name = ch[1].as_str().unwrap_or("").to_owned();
+                        legacy_explicit = true;
+                        by_code.insert(code, name.clone());
+                        if !name.is_empty() {
+                            by_name.insert(name, code);
+                        }
+                        max_code = max_code.max(code);
+                    }
+                }
+            }
+        }
+        by_code.entry(0).or_insert_with(String::new);
+
+        Ok(Self {
+            legacy_explicit_nets: legacy_explicit,
+            by_code,
+            by_name,
+            next_code: max_code + 1,
+        })
+    }
+
+    fn resolve_net_node(&mut self, parent: &SexprNode<'_>) -> Result<u32, FormatError> {
+        let Some(net_node) = parent.find_child("net") else {
+            return Ok(0);
+        };
+        let ch = net_node.children();
+        if ch.is_empty() {
+            return Ok(0);
+        }
+        if ch.len() == 1 {
+            let tok = ch[0].as_str().unwrap_or("");
+            if self.legacy_explicit_nets {
+                if let Ok(code) = tok.parse::<u32>() {
+                    if self.by_code.contains_key(&code) {
+                        return Ok(code);
+                    }
+                }
+            }
+            if tok.is_empty() {
+                return Ok(0);
+            }
+            if let Some(&code) = self.by_name.get(tok) {
+                return Ok(code);
+            }
+            let code = self.next_code;
+            self.next_code += 1;
+            self.by_code.insert(code, tok.to_owned());
+            self.by_name.insert(tok.to_owned(), code);
+            Ok(code)
+        } else {
+            let code_str = ch[0].as_str().unwrap_or("0");
+            let code = code_str
+                .parse::<u32>()
+                .map_err(|_| FormatError::invalid(format!("invalid net code: {code_str:?}")))?;
+            let name = ch[1].as_str().unwrap_or("");
+            if code == 0 {
+                return Ok(0);
+            }
+            self.by_code.entry(code).or_insert_with(|| name.to_owned());
+            if !name.is_empty() {
+                self.by_name.entry(name.to_owned()).or_insert(code);
+            }
+            Ok(code)
+        }
+    }
+}
+
+fn expand_pad_layer_tokens<'a>(tokens: &[&'a str], cu_layers: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |name: String| {
+        if seen.insert(name.clone()) {
+            out.push(name);
+        }
+    };
+    for &tok in tokens {
+        match tok {
+            "*.Cu" => {
+                for l in cu_layers {
+                    push(l.clone());
+                }
+            }
+            "F&B.Cu" => {
+                if cu_layers.iter().any(|l| l == "F.Cu") {
+                    push("F.Cu".to_owned());
+                }
+                if cu_layers.iter().any(|l| l == "B.Cu") {
+                    push("B.Cu".to_owned());
+                }
+            }
+            "*.Mask" => {
+                push("F.Mask".to_owned());
+                push("B.Mask".to_owned());
+            }
+            "*.Paste" => {
+                push("F.Paste".to_owned());
+                push("B.Paste".to_owned());
+            }
+            "*.SilkS" | "*.Silkscreen" => {
+                push("F.SilkS".to_owned());
+                push("B.SilkS".to_owned());
+            }
+            "F.Silkscreen" => push("F.SilkS".to_owned()),
+            "B.Silkscreen" => push("B.SilkS".to_owned()),
+            other => push(other.to_owned()),
+        }
+    }
+    out
+}
+
+fn parse_zone_connection_code(code: &str) -> Result<PadZoneConnection, FormatError> {
+    match code {
+        "0" => Ok(PadZoneConnection::None),
+        "1" => Ok(PadZoneConnection::Thermal),
+        "2" => Ok(PadZoneConnection::Solid),
+        "3" => Ok(PadZoneConnection::ThtThermal),
+        _ => Err(FormatError::unsupported(format!(
+            "unsupported zone pad connection mode: {code}"
+        ))),
+    }
+}
+
+fn parse_pad_drill(
+    pad_node: &SexprNode<'_>,
+    pad_at: Point,
+    pad_mdeg: i64,
+) -> Result<Option<(DrillShape, Point)>, FormatError> {
+    let Some(drill_node) = pad_node.find_child("drill") else {
+        return Ok(None);
+    };
+    let mut offset = [0i64, 0i64];
+    let mut oval = false;
+    let mut dims: Vec<i64> = Vec::new();
+    for ch in drill_node.children() {
+        if ch.head() == Some("offset") {
+            let oc = ch.children();
+            if oc.len() != 2 {
+                return Err(FormatError::invalid(
+                    "drill offset requires two coordinates",
+                ));
+            }
+            offset = [
+                parse_mm_to_nm(oc[0].as_str().unwrap_or(""), true)?,
+                parse_mm_to_nm(oc[1].as_str().unwrap_or(""), true)?,
+            ];
+            continue;
+        }
+        if let Some(s) = ch.as_str() {
+            if s == "oval" {
+                oval = true;
+            } else {
+                dims.push(parse_mm_to_nm(s, true)?);
+            }
+        }
+    }
+    if dims.is_empty() {
+        return Ok(None);
+    }
+    let dx = dims[0];
+    let dy = dims.get(1).copied().unwrap_or(dx);
+    if dx <= 0 || dy <= 0 {
+        return Err(FormatError::invalid(
+            "pad drill dimensions must be positive",
+        ));
+    }
+    let shape = if !oval && dx == dy {
+        DrillShape::Circle { diameter_nm: dx }
+    } else if oval || dx != dy {
+        if dx == dy {
+            DrillShape::Circle { diameter_nm: dx }
+        } else {
+            let minor = dx.min(dy);
+            let half_span = (dx.max(dy) - minor) / 2;
+            let (p0, p1) = if dx >= dy {
+                ([-half_span, 0], [half_span, 0])
+            } else {
+                ([0, -half_span], [0, half_span])
+            };
+            DrillShape::Capsule {
+                start_nm: transform_pt(p0, pad_at, pad_mdeg),
+                end_nm: transform_pt(p1, pad_at, pad_mdeg),
+                width_nm: minor,
+            }
+        }
+    } else {
+        DrillShape::Circle { diameter_nm: dx }
+    };
+    Ok(Some((shape, offset)))
+}
+
+fn build_rect_or_box_exact(
+    center_2x: [i128; 2],
+    half_size_2x: [i128; 2],
+    radius_2x: i128,
+    pad_at: Point,
+    mdeg: i64,
+) -> Result<Shape, FormatError> {
+    let norm = mdeg.rem_euclid(180_000);
+    let is_ortho = norm == 0 || norm == 90_000;
+    if is_ortho {
+        let (w2, h2) = if norm == 90_000 {
+            (half_size_2x[1], half_size_2x[0])
+        } else {
+            (half_size_2x[0], half_size_2x[1])
+        };
+        if w2 == h2 && radius_2x == w2 && radius_2x % 2 == 0 {
+            let r = (radius_2x / 2) as i64;
+            if center_2x == [i128::from(pad_at[0]) * 2, i128::from(pad_at[1]) * 2] {
+                return Ok(Shape::Circle { radius_nm: r });
+            }
+        }
+        if center_2x == [i128::from(pad_at[0]) * 2, i128::from(pad_at[1]) * 2]
+            && w2 % 2 == 0
+            && h2 % 2 == 0
+            && radius_2x % 2 == 0
+        {
+            let half = [(w2 / 2) as i64, (h2 / 2) as i64];
+            if radius_2x == 0 {
+                return Ok(Shape::Rect { half_size_nm: half });
+            }
+            return Ok(Shape::RoundRect {
+                half_size_nm: half,
+                radius_nm: (radius_2x / 2) as i64,
+            });
+        }
+        return Ok(Shape::BoxExact {
+            center_2x: [center_2x[0] as i64, center_2x[1] as i64],
+            half_size_2x: [w2 as i64, h2 as i64],
+            radius_2x: radius_2x as i64,
+        });
+    }
+
+    // Non-orthogonal rotation: build inset corners around center_2x/2 rotated by mdeg.
+    let cx = center_2x[0] as f64 / 2.0;
+    let cy = center_2x[1] as f64 / 2.0;
+    let ihx = (half_size_2x[0] - radius_2x) as f64 / 2.0;
+    let ihy = (half_size_2x[1] - radius_2x) as f64 / 2.0;
+    let r = (radius_2x / 2) as i64;
+    if ihx == 0.0 && ihy == 0.0 {
+        if r <= 0 {
+            return Err(FormatError::unsupported(
+                "degenerate zero-radius pad polygon",
+            ));
+        }
+        let c = [cx.round() as i64, cy.round() as i64];
+        if c == pad_at {
+            return Ok(Shape::Circle { radius_nm: r });
+        }
+        return Ok(Shape::BoxExact {
+            center_2x: [2 * c[0], 2 * c[1]],
+            half_size_2x: [2 * r, 2 * r],
+            radius_2x: 2 * r,
+        });
+    }
+    let rad = (mdeg.rem_euclid(360_000) as f64) * std::f64::consts::PI / 180_000.0;
+    let (s, c) = rad.sin_cos();
+    let rot = |lx: f64, ly: f64| -> Point {
+        [
+            (cx + lx * c + ly * s).round() as i64,
+            (cy - lx * s + ly * c).round() as i64,
+        ]
+    };
+    let raw_pts = [
+        rot(-ihx, -ihy),
+        rot(ihx, -ihy),
+        rot(ihx, ihy),
+        rot(-ihx, ihy),
+    ];
+    let pts = simplify_ring(&raw_pts);
+    if pts.len() == 1 {
+        if r <= 0 {
+            return Err(FormatError::unsupported(
+                "degenerate zero-radius pad polygon",
+            ));
+        }
+        if pts[0] == pad_at {
+            return Ok(Shape::Circle { radius_nm: r });
+        }
+        return Ok(Shape::BoxExact {
+            center_2x: [2 * pts[0][0], 2 * pts[0][1]],
+            half_size_2x: [2 * r, 2 * r],
+            radius_2x: 2 * r,
+        });
+    }
+    if pts.len() == 2 {
+        if r <= 0 {
+            return Err(FormatError::unsupported(
+                "degenerate zero-width pad segment",
+            ));
+        }
+        return Ok(Shape::Capsule {
+            start_nm: pts[0],
+            end_nm: pts[1],
+            width_nm: 2 * r,
+        });
+    }
+    let (oriented, ok) = orient_ccw_convex(&pts);
+    if ok {
+        return Ok(Shape::ConvexPolygon {
+            vertices: oriented,
+            radius_nm: r,
+        });
+    }
+    if r > 0 && pts.len() >= 3 {
+        let mut best = (pts[0], pts[1]);
+        let mut best_d2: i128 = -1;
+        for i in 0..pts.len() {
+            for j in (i + 1)..pts.len() {
+                let dx = i128::from(pts[i][0] - pts[j][0]);
+                let dy = i128::from(pts[i][1] - pts[j][1]);
+                let d2 = dx * dx + dy * dy;
+                if d2 > best_d2 {
+                    best_d2 = d2;
+                    best = (pts[i], pts[j]);
+                }
+            }
+        }
+        return Ok(Shape::Capsule {
+            start_nm: best.0,
+            end_nm: best.1,
+            width_nm: 2 * r,
+        });
+    }
+    Err(FormatError::unsupported(
+        "non-convex pad polygon is not supported",
+    ))
+}
+
+fn parse_pad_shape_node(
+    pad_node: &SexprNode<'_>,
+    attrib: &str,
+    pad_kind: &str,
+    size: Point,
+    offset: Point,
+    pad_at: Point,
+    pad_mdeg: i64,
+    cu_layers: &[String],
+    has_zones_on_layer: bool,
+    fp_ref: &str,
+    pad_num: &str,
+) -> Result<Shape, FormatError> {
+    let shift_center_2x = || -> [i128; 2] {
+        let shifted = if offset == [0, 0] {
+            pad_at
+        } else {
+            transform_pt(offset, pad_at, pad_mdeg)
+        };
+        [i128::from(shifted[0]) * 2, i128::from(shifted[1]) * 2]
+    };
+
+    match pad_kind {
+        "custom" => {
+            let label = format!("custom pad {fp_ref}.{pad_num}");
+            if !matches!(attrib, "smd" | "connect") {
+                return Err(FormatError::unsupported(format!(
+                    "{label}: only single-sided surface custom pads are represented"
+                )));
+            }
+            if cu_layers.len() != 1 {
+                return Err(FormatError::unsupported(format!(
+                    "{label}: only single-sided surface custom pads are represented"
+                )));
+            }
+            let raw_layers: Vec<&str> = pad_node
+                .find_child("layers")
+                .map(|n| n.children().iter().filter_map(|c| c.as_str()).collect())
+                .unwrap_or_default();
+            let expanded = expand_pad_layer_tokens(&raw_layers, cu_layers);
+            let req_mask = if cu_layers[0] == "F.Cu" {
+                "F.Mask"
+            } else {
+                "B.Mask"
+            };
+            if !expanded.iter().any(|l| l == req_mask) {
+                return Err(FormatError::unsupported(format!(
+                    "{label}: a solder-mask opening on the copper face is required"
+                )));
+            }
+            let mut anchor_circle = false;
+            let mut clearance_outline = false;
+            if let Some(opts) = pad_node.find_child("options") {
+                if let Some(a) = opts.find_child("anchor") {
+                    match a.children().first().and_then(|c| c.as_str()) {
+                        Some("circle") => anchor_circle = true,
+                        Some("rect") | None => {}
+                        Some(other) => {
+                            return Err(FormatError::unsupported(format!(
+                                "{label}: unsupported custom pad anchor {other}"
+                            )));
+                        }
+                    }
+                }
+                if let Some(cl) = opts.find_child("clearance") {
+                    if cl.children().first().and_then(|c| c.as_str()) == Some("outline") {
+                        clearance_outline = true;
+                    }
+                }
+            }
+            if !clearance_outline && has_zones_on_layer {
+                return Err(FormatError::unsupported(format!(
+                    "{label}: convex-hull zone clearance for compound copper is not represented"
+                )));
+            }
+            let c2 = shift_center_2x();
+            let anchor_shape = if anchor_circle {
+                if size[0] != size[1] {
+                    return Err(FormatError::unsupported(
+                        "circular pad anchor requires equal dimensions",
+                    ));
+                }
+                if offset == [0, 0] && size[0] % 2 == 0 {
+                    Shape::Circle {
+                        radius_nm: size[0] / 2,
+                    }
+                } else {
+                    Shape::BoxExact {
+                        center_2x: [c2[0] as i64, c2[1] as i64],
+                        half_size_2x: [size[0], size[1]],
+                        radius_2x: size[0],
+                    }
+                }
+            } else {
+                let norm = pad_mdeg.rem_euclid(180_000);
+                if norm == 0 || norm == 90_000 {
+                    let (w, h) = if norm == 90_000 {
+                        (size[1], size[0])
+                    } else {
+                        (size[0], size[1])
+                    };
+                    Shape::BoxExact {
+                        center_2x: [c2[0] as i64, c2[1] as i64],
+                        half_size_2x: [w, h],
+                        radius_2x: 0,
+                    }
+                } else {
+                    build_rect_or_box_exact(
+                        c2,
+                        [i128::from(size[0]), i128::from(size[1])],
+                        0,
+                        pad_at,
+                        pad_mdeg,
+                    )?
+                }
+            };
+            let mut shapes = vec![anchor_shape.clone()];
+            let mut prim_polys: Vec<Option<Vec<Point>>> = vec![None];
+            if let Some(prims) = pad_node.find_child("primitives") {
+                for prim in prims.children() {
+                    let pt = prim.head().unwrap_or("");
+                    if shapes.len() >= 16 {
+                        return Err(FormatError::unsupported(format!(
+                            "{label}: a union of more than 16 copper shapes is not represented"
+                        )));
+                    }
+                    match pt {
+                        "gr_circle" => {
+                            let center_local = prim
+                                .find_child("center")
+                                .ok_or_else(|| FormatError::invalid("gr_circle missing center"))
+                                .and_then(parse_xy_pair)?;
+                            let end_local = prim
+                                .find_child("end")
+                                .ok_or_else(|| FormatError::invalid("gr_circle missing end"))
+                                .and_then(parse_xy_pair)?;
+                            let dx = i128::from(end_local[0] - center_local[0]);
+                            let dy = i128::from(end_local[1] - center_local[1]);
+                            let r = ((dx * dx + dy * dy) as f64).sqrt().round() as i64;
+                            let c_world = transform_pt(center_local, pad_at, pad_mdeg);
+                            let sh = if c_world == pad_at {
+                                Shape::Circle { radius_nm: r }
+                            } else {
+                                Shape::BoxExact {
+                                    center_2x: [2 * c_world[0], 2 * c_world[1]],
+                                    half_size_2x: [2 * r, 2 * r],
+                                    radius_2x: 2 * r,
+                                }
+                            };
+                            shapes.push(sh);
+                            prim_polys.push(None);
+                        }
+                        "gr_line" => {
+                            let a_loc = prim
+                                .find_child("start")
+                                .ok_or_else(|| FormatError::invalid("gr_line missing start"))
+                                .and_then(parse_xy_pair)?;
+                            let b_loc = prim
+                                .find_child("end")
+                                .ok_or_else(|| FormatError::invalid("gr_line missing end"))
+                                .and_then(parse_xy_pair)?;
+                            let w_str = prim
+                                .find_child("width")
+                                .and_then(|n| n.children().first())
+                                .and_then(|n| n.as_str())
+                                .ok_or_else(|| FormatError::invalid("gr_line missing width"))?;
+                            let w = parse_mm_to_nm(w_str, false)?;
+                            if w <= 0 || w % 2 != 0 {
+                                return Err(FormatError::unsupported(format!(
+                                    "{label}: custom copper line needs a positive even width in nanometres"
+                                )));
+                            }
+                            let a = transform_pt(a_loc, pad_at, pad_mdeg);
+                            let b = transform_pt(b_loc, pad_at, pad_mdeg);
+                            let sh = if a == b && a == pad_at {
+                                Shape::Circle { radius_nm: w / 2 }
+                            } else {
+                                Shape::Capsule {
+                                    start_nm: a,
+                                    end_nm: b,
+                                    width_nm: w,
+                                }
+                            };
+                            shapes.push(sh);
+                            prim_polys.push(None);
+                        }
+                        "gr_rect" => {
+                            let a_loc = prim
+                                .find_child("start")
+                                .ok_or_else(|| FormatError::invalid("gr_rect missing start"))
+                                .and_then(parse_xy_pair)?;
+                            let b_loc = prim
+                                .find_child("end")
+                                .ok_or_else(|| FormatError::invalid("gr_rect missing end"))
+                                .and_then(parse_xy_pair)?;
+                            let raw_corners = [
+                                transform_pt(a_loc, pad_at, pad_mdeg),
+                                transform_pt([b_loc[0], a_loc[1]], pad_at, pad_mdeg),
+                                transform_pt(b_loc, pad_at, pad_mdeg),
+                                transform_pt([a_loc[0], b_loc[1]], pad_at, pad_mdeg),
+                            ];
+                            let (verts, ok) = orient_ccw_convex(&raw_corners);
+                            if !ok {
+                                return Err(FormatError::unsupported(format!(
+                                    "{label}: degenerate custom rect primitive"
+                                )));
+                            }
+                            let sh = if pad_mdeg.rem_euclid(90_000) == 0 {
+                                let lx = i128::from(a_loc[0]) + i128::from(b_loc[0]);
+                                let ly = i128::from(a_loc[1]) + i128::from(b_loc[1]);
+                                let wx = i128::from((b_loc[0] - a_loc[0]).abs());
+                                let hy = i128::from((b_loc[1] - a_loc[1]).abs());
+                                let norm = pad_mdeg.rem_euclid(360_000);
+                                let (c2x, c2y) = match norm {
+                                    0 => (
+                                        i128::from(pad_at[0]) * 2 + lx,
+                                        i128::from(pad_at[1]) * 2 + ly,
+                                    ),
+                                    90_000 => (
+                                        i128::from(pad_at[0]) * 2 + ly,
+                                        i128::from(pad_at[1]) * 2 - lx,
+                                    ),
+                                    180_000 => (
+                                        i128::from(pad_at[0]) * 2 - lx,
+                                        i128::from(pad_at[1]) * 2 - ly,
+                                    ),
+                                    _ => (
+                                        i128::from(pad_at[0]) * 2 - ly,
+                                        i128::from(pad_at[1]) * 2 + lx,
+                                    ),
+                                };
+                                let (sx, sy) = if norm == 90_000 || norm == 270_000 {
+                                    (hy, wx)
+                                } else {
+                                    (wx, hy)
+                                };
+                                Shape::BoxExact {
+                                    center_2x: [c2x as i64, c2y as i64],
+                                    half_size_2x: [sx as i64, sy as i64],
+                                    radius_2x: 0,
+                                }
+                            } else {
+                                Shape::ConvexPolygon {
+                                    vertices: verts.clone(),
+                                    radius_nm: 0,
+                                }
+                            };
+                            shapes.push(sh);
+                            prim_polys.push(Some(verts));
+                        }
+                        "gr_poly" => {
+                            let pts_node = prim
+                                .find_child("pts")
+                                .ok_or_else(|| FormatError::invalid("gr_poly missing pts"))?;
+                            let mut world_pts = Vec::new();
+                            for xy in pts_node.find_children("xy") {
+                                let lp = parse_xy_pair(xy)?;
+                                world_pts.push(transform_pt(lp, pad_at, pad_mdeg));
+                            }
+                            let (verts, ok) = orient_ccw_convex(&world_pts);
+                            let unique_len = verts.iter().collect::<BTreeSet<_>>().len();
+                            if !ok || unique_len != verts.len() || verts.len() > 64 {
+                                return Err(FormatError::unsupported(format!(
+                                    "{label}: non-convex, degenerate, or oversized native copper polygon is not represented"
+                                )));
+                            }
+                            let sh = Shape::ConvexPolygon {
+                                vertices: verts.clone(),
+                                radius_nm: 0,
+                            };
+                            shapes.push(sh);
+                            prim_polys.push(Some(verts));
+                        }
+                        other => {
+                            return Err(FormatError::unsupported(format!(
+                                "{label}: native {other} primitive is not represented"
+                            )));
+                        }
+                    }
+                }
+            }
+            if shapes.len() == 1 {
+                return Ok(shapes.pop().unwrap());
+            }
+            if shapes.len() == 2 {
+                if let Some(verts) = prim_polys[1].as_ref() {
+                    let contains = if anchor_circle {
+                        let r = size[0] / 2;
+                        let center = if offset == [0, 0] {
+                            pad_at
+                        } else {
+                            transform_pt(offset, pad_at, pad_mdeg)
+                        };
+                        (0..verts.len()).all(|i| {
+                            let a = verts[i];
+                            let b = verts[(i + 1) % verts.len()];
+                            let cr = cross_i128(a, b, center);
+                            let l2 =
+                                i128::from(b[0] - a[0]).pow(2) + i128::from(b[1] - a[1]).pow(2);
+                            cr >= 0 && cr * cr >= i128::from(r) * i128::from(r) * l2
+                        })
+                    } else {
+                        let hx = size[0] as f64 / 2.0;
+                        let hy = size[1] as f64 / 2.0;
+                        let rad = (pad_mdeg.rem_euclid(360_000) as f64) * std::f64::consts::PI
+                            / 180_000.0;
+                        let (s, c) = rad.sin_cos();
+                        let ctr = if offset == [0, 0] {
+                            pad_at
+                        } else {
+                            transform_pt(offset, pad_at, pad_mdeg)
+                        };
+                        let corners =
+                            [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)].map(|(lx, ly)| {
+                                [
+                                    (ctr[0] as f64 + lx * c + ly * s).round() as i64,
+                                    (ctr[1] as f64 - lx * s + ly * c).round() as i64,
+                                ]
+                            });
+                        (0..verts.len()).all(|i| {
+                            let a = verts[i];
+                            let b = verts[(i + 1) % verts.len()];
+                            corners.iter().all(|&pt| cross_i128(a, b, pt) >= 0)
+                        })
+                    };
+                    if contains {
+                        return Ok(Shape::ConvexPolygon {
+                            vertices: verts.clone(),
+                            radius_nm: 0,
+                        });
+                    }
+                }
+            }
+            let pad_probe = Pad {
+                id: "00000000-0000-0000-0000-000000000001".to_owned(),
+                net: 1,
+                at: pad_at,
+                shape: Shape::Union {
+                    shapes: shapes.clone(),
+                },
+                drill: None,
+                layers: cu_layers.to_vec(),
+                local_clearance_nm: None,
+                zone_connection: PadZoneConnection::Inherited,
+                thermal_gap_nm: None,
+                thermal_spoke_width_nm: None,
+                thermal_spoke_angle_mdeg: None,
+                orientation_mdeg: pad_mdeg,
+                footprint_ref: None,
+                pad_number: None,
+                fromto_id: None,
+            };
+            let work = crate::budget::WorkBudget::new(Limits::default());
+            if !geometry::union_is_connected(&pad_probe, &work)
+                .map_err(|f| FormatError::unsupported(f.reason))?
+            {
+                return Err(FormatError::invalid(format!(
+                    "{label}: padstack_invalid (custom pad shape must resolve to a single polygon)"
+                )));
+            }
+            Ok(Shape::Union { shapes })
+        }
+        "chamfered_rect" => Err(FormatError::unsupported(
+            "chamfered pads are not represented",
+        )),
+        "circle" => {
+            if size[0] != size[1] {
+                return Err(FormatError::unsupported(
+                    "circular pads require equal dimensions",
+                ));
+            }
+            let c2 = shift_center_2x();
+            if offset == [0, 0] && size[0] % 2 == 0 {
+                Ok(Shape::Circle {
+                    radius_nm: size[0] / 2,
+                })
+            } else {
+                Ok(Shape::BoxExact {
+                    center_2x: [c2[0] as i64, c2[1] as i64],
+                    half_size_2x: [size[0], size[0]],
+                    radius_2x: size[0],
+                })
+            }
+        }
+        "rect" => build_rect_or_box_exact(
+            shift_center_2x(),
+            [i128::from(size[0]), i128::from(size[1])],
+            0,
+            pad_at,
+            pad_mdeg,
+        ),
+        "roundrect" => {
+            if pad_node.find_child("chamfer").is_some()
+                || pad_node.find_child("chamfer_ratio").is_some()
+            {
+                return Err(FormatError::unsupported(
+                    "chamfered pads are not represented",
+                ));
+            }
+            let rratio_str = pad_node
+                .find_child("roundrect_rratio")
+                .and_then(|n| n.children().first())
+                .and_then(|n| n.as_str())
+                .unwrap_or("0.25");
+            let rratio_scaled = parse_decimal_scaled_i128(rratio_str, 9)?;
+            if !(0..=500_000_000).contains(&rratio_scaled) {
+                return Err(FormatError::invalid(
+                    "rounded pad radius ratio must be finite and between zero and one half",
+                ));
+            }
+            let min_dim = i128::from(size[0].min(size[1]));
+            let radius = (min_dim * rratio_scaled + 500_000_000) / 1_000_000_000;
+            build_rect_or_box_exact(
+                shift_center_2x(),
+                [i128::from(size[0]), i128::from(size[1])],
+                2 * radius,
+                pad_at,
+                pad_mdeg,
+            )
+        }
+        "oval" => {
+            let norm = pad_mdeg.rem_euclid(180_000);
+            if offset == [0, 0]
+                && (norm == 0 || norm == 90_000)
+                && size[0] % 2 == 0
+                && size[1] % 2 == 0
+            {
+                let mut half = [size[0] / 2, size[1] / 2];
+                if norm == 90_000 {
+                    half.reverse();
+                }
+                let radius = half[0].min(half[1]);
+                return Ok(Shape::RoundRect {
+                    half_size_nm: half,
+                    radius_nm: radius,
+                });
+            }
+            if size[0] == size[1] {
+                let c2 = shift_center_2x();
+                if offset == [0, 0] && size[0] % 2 == 0 {
+                    return Ok(Shape::Circle {
+                        radius_nm: size[0] / 2,
+                    });
+                }
+                return Ok(Shape::BoxExact {
+                    center_2x: [c2[0] as i64, c2[1] as i64],
+                    half_size_2x: [size[0], size[0]],
+                    radius_2x: size[0],
+                });
+            }
+            let minor = size[0].min(size[1]);
+            let major = size[0].max(size[1]);
+            let half_span = i128::from(major - minor); // 2x of (major - minor)/2
+            let (lx, ly) = if size[0] >= size[1] {
+                (half_span, 0i128)
+            } else {
+                (0i128, half_span)
+            };
+            // Offset + half_span in 2x coordinates, then divide by 2 rounded.
+            let ox2 = i128::from(offset[0]) * 2;
+            let oy2 = i128::from(offset[1]) * 2;
+            let rot_2x = |x2: i128, y2: i128| -> Point {
+                let rad = (pad_mdeg.rem_euclid(360_000) as f64) * std::f64::consts::PI / 180_000.0;
+                let (rx, ry) = match pad_mdeg.rem_euclid(360_000) {
+                    0 => (x2 as f64 / 2.0, y2 as f64 / 2.0),
+                    90_000 => (y2 as f64 / 2.0, -(x2 as f64) / 2.0),
+                    180_000 => (-(x2 as f64) / 2.0, -(y2 as f64) / 2.0),
+                    270_000 => (-(y2 as f64) / 2.0, x2 as f64 / 2.0),
+                    _ => {
+                        let (s, c) = rad.sin_cos();
+                        (
+                            ((x2 as f64) * c + (y2 as f64) * s) / 2.0,
+                            (-(x2 as f64) * s + (y2 as f64) * c) / 2.0,
+                        )
+                    }
+                };
+                [pad_at[0] + rx.round() as i64, pad_at[1] + ry.round() as i64]
+            };
+            let a = rot_2x(ox2 - lx, oy2 - ly);
+            let b = rot_2x(ox2 + lx, oy2 + ly);
+            Ok(Shape::Capsule {
+                start_nm: a,
+                end_nm: b,
+                width_nm: minor,
+            })
+        }
+        "trapezoid" => {
+            let (dx, dy) = if let Some(rd) = pad_node.find_child("rect_delta") {
+                let pt = parse_xy_pair(rd)?;
+                (i128::from(pt[0]), i128::from(pt[1]))
+            } else {
+                (0, 0)
+            };
+            let ox2 = i128::from(offset[0]) * 2;
+            let oy2 = i128::from(offset[1]) * 2;
+            let sx = i128::from(size[0]);
+            let sy = i128::from(size[1]);
+            let raw_2x = [
+                (ox2 - sx + dy, oy2 - sy - dx),
+                (ox2 + sx - dy, oy2 - sy + dx),
+                (ox2 + sx + dy, oy2 + sy - dx),
+                (ox2 - sx - dy, oy2 + sy + dx),
+            ];
+            let rot_pt = |x2: i128, y2: i128| -> Point {
+                let rad = (pad_mdeg.rem_euclid(360_000) as f64) * std::f64::consts::PI / 180_000.0;
+                let (s, c) = rad.sin_cos();
+                let rx = ((x2 as f64) * c + (y2 as f64) * s) / 2.0;
+                let ry = (-(x2 as f64) * s + (y2 as f64) * c) / 2.0;
+                [pad_at[0] + rx.round() as i64, pad_at[1] + ry.round() as i64]
+            };
+            let world_pts: Vec<Point> = raw_2x.iter().map(|&(x2, y2)| rot_pt(x2, y2)).collect();
+            let (verts, ok) = orient_ccw_convex(&world_pts);
+            if !ok {
+                return Err(FormatError::unsupported(
+                    "non-convex trapezoid pad polygon is not supported",
+                ));
+            }
+            Ok(Shape::ConvexPolygon {
+                vertices: verts,
+                radius_nm: 0,
+            })
+        }
+        _ => Err(FormatError::unsupported(
+            "only circular, rectangular, oval, rounded-rectangle and trapezoid pads are supported",
+        )),
+    }
+}
+fn parse_graphic_width(node: &SexprNode<'_>) -> Result<i64, FormatError> {
+    if let Some(stroke) = node.find_child("stroke") {
+        if let Some(w) = stroke
+            .find_child("width")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+        {
+            return parse_mm_to_nm(w, false);
+        }
+    }
+    if let Some(w) = node
+        .find_child("width")
+        .and_then(|n| n.children().first())
+        .and_then(|n| n.as_str())
+    {
+        return parse_mm_to_nm(w, false);
+    }
+    Ok(0)
+}
+
+fn parse_graphic_filled(node: &SexprNode<'_>) -> Result<bool, FormatError> {
+    let Some(fill) = node.find_child("fill") else {
+        return Ok(false);
+    };
+    let val = fill
+        .children()
+        .first()
+        .and_then(|n| n.as_str())
+        .unwrap_or("");
+    match val {
+        "yes" | "solid" => Ok(true),
+        "no" | "none" | "" => Ok(false),
+        "hatch" => Err(FormatError::unsupported(
+            "hatched fill graphics are not represented",
+        )),
+        _ => Ok(false),
+    }
+}
+
+fn parse_graphic_shape(
+    node: &SexprNode<'_>,
+    fp_origin: Option<(Point, i64)>,
+    context_label: &str,
+) -> Result<Vec<(String, GraphicShape)>, FormatError> {
+    let tag = node.head().unwrap_or("");
+    if node.find_child("solder_mask_margin").is_some() {
+        return Err(FormatError::unsupported(format!(
+            "{context_label} solder-mask margins are not represented"
+        )));
+    }
+    let xform = |pt: Point| -> Point {
+        if let Some((orig, mdeg)) = fp_origin {
+            transform_pt(pt, orig, mdeg)
+        } else {
+            pt
+        }
+    };
+    let base_id = parse_uuid_node(node)
+        .ok_or_else(|| FormatError::invalid(format!("{context_label} {tag} missing uuid")))?;
+    let width_nm = parse_graphic_width(node)?;
+    if width_nm < 0 {
+        return Err(FormatError::unsupported(format!(
+            "{context_label} negative-width graphic is not represented"
+        )));
+    }
+    let filled = parse_graphic_filled(node)?;
+
+    match tag {
+        "gr_line" | "fp_line" => {
+            let a = xform(parse_xy_pair(
+                node.find_child("start")
+                    .ok_or_else(|| FormatError::invalid("line missing start"))?,
+            )?);
+            let b = xform(parse_xy_pair(
+                node.find_child("end")
+                    .ok_or_else(|| FormatError::invalid("line missing end"))?,
+            )?);
+            if a == b {
+                return Ok(Vec::new());
+            }
+            Ok(vec![(
+                base_id,
+                GraphicShape::Segment {
+                    start: a,
+                    end: b,
+                    width_nm,
+                },
+            )])
+        }
+        "gr_arc" | "fp_arc" => {
+            let start = xform(parse_xy_pair(
+                node.find_child("start")
+                    .ok_or_else(|| FormatError::invalid("arc missing start"))?,
+            )?);
+            let mid = xform(parse_xy_pair(
+                node.find_child("mid")
+                    .ok_or_else(|| FormatError::invalid("arc missing mid"))?,
+            )?);
+            let end = xform(parse_xy_pair(
+                node.find_child("end")
+                    .ok_or_else(|| FormatError::invalid("arc missing end"))?,
+            )?);
+            check_arc_points(start, mid, end, "arc graphic")?;
+            Ok(vec![(
+                base_id,
+                GraphicShape::Arc {
+                    start,
+                    mid,
+                    end,
+                    width_nm,
+                },
+            )])
+        }
+        "gr_circle" | "fp_circle" => {
+            let center = xform(parse_xy_pair(
+                node.find_child("center")
+                    .ok_or_else(|| FormatError::invalid("circle missing center"))?,
+            )?);
+            let end = xform(parse_xy_pair(
+                node.find_child("end")
+                    .ok_or_else(|| FormatError::invalid("circle missing end"))?,
+            )?);
+            let dx = i128::from(end[0] - center[0]);
+            let dy = i128::from(end[1] - center[1]);
+            let radius_nm = ((dx * dx + dy * dy) as f64).sqrt().round() as i64;
+            if radius_nm <= 0 || center == end {
+                return Err(FormatError::unsupported(
+                    "degenerate circle graphic is not represented",
+                ));
+            }
+            Ok(vec![(
+                base_id,
+                GraphicShape::Circle {
+                    center,
+                    radius_nm,
+                    width_nm,
+                    filled,
+                },
+            )])
+        }
+        "gr_rect" | "fp_rect" => {
+            let a = parse_xy_pair(
+                node.find_child("start")
+                    .ok_or_else(|| FormatError::invalid("rect missing start"))?,
+            )?;
+            let b = parse_xy_pair(
+                node.find_child("end")
+                    .ok_or_else(|| FormatError::invalid("rect missing end"))?,
+            )?;
+            let mut corners =
+                simplify_ring(&[xform(a), xform([b[0], a[1]]), xform(b), xform([a[0], b[1]])]);
+            if corners.len() < 3 || is_collinear_ring(&corners, true) {
+                return Err(FormatError::unsupported(
+                    "degenerate rectangle graphic is not represented",
+                ));
+            }
+            let mut area2: i128 = 0;
+            for i in 0..corners.len() {
+                let j = (i + 1) % corners.len();
+                area2 += i128::from(corners[i][0]) * i128::from(corners[j][1])
+                    - i128::from(corners[j][0]) * i128::from(corners[i][1]);
+            }
+            if area2 < 0 {
+                corners.reverse();
+            }
+            Ok(vec![(
+                base_id,
+                GraphicShape::Polygon {
+                    outer: corners,
+                    holes: Vec::new(),
+                    width_nm,
+                    filled,
+                },
+            )])
+        }
+        "gr_poly" | "fp_poly" => {
+            let pts_node = node
+                .find_child("pts")
+                .ok_or_else(|| FormatError::invalid("polygon graphic missing pts"))?;
+            if pts_node.find_child("arc").is_some() {
+                return Err(FormatError::unsupported(format!(
+                    "{context_label} curved arc polygon graphics are not represented"
+                )));
+            }
+            let mut pts = Vec::new();
+            for xy in pts_node.find_children("xy") {
+                pts.push(xform(parse_xy_pair(xy)?));
+            }
+            let outer = simplify_ring(&pts);
+            if outer.len() < 3 || is_collinear_ring(&outer, filled) {
+                return Err(FormatError::unsupported(
+                    "degenerate polygon graphic is not represented",
+                ));
+            }
+            Ok(vec![(
+                base_id,
+                GraphicShape::Polygon {
+                    outer,
+                    holes: Vec::new(),
+                    width_nm,
+                    filled,
+                },
+            )])
+        }
+        "gr_curve" | "gr_bezier" | "fp_curve" | "fp_bezier" => Err(FormatError::unsupported(
+            format!("{context_label} Bezier curves are not represented"),
+        )),
+        _ => Err(FormatError::unsupported("unsupported native graphic shape")),
+    }
+}
+
+fn parse_pts_ring(pts_node: &SexprNode<'_>, label: &str) -> Result<Vec<Point>, FormatError> {
+    if pts_node.find_child("arc").is_some() {
+        return Err(FormatError::unsupported(format!(
+            "{label} curved arc outlines are not represented"
+        )));
+    }
+    let mut pts = Vec::new();
+    for xy in pts_node.find_children("xy") {
+        pts.push(parse_xy_pair(xy)?);
+    }
+    let ring = simplify_ring(&pts);
+    if ring.len() < 3 || is_collinear_ring(&ring, true) {
+        return Err(FormatError::unsupported(format!(
+            "{label} outline polygon is degenerate"
+        )));
+    }
+    Ok(ring)
+}
+
+fn expand_zone_layers(
+    node: &SexprNode<'_>,
+    cu_layers: &[String],
+    cu_set: &HashSet<String>,
+) -> Result<Vec<String>, FormatError> {
+    let mut raw: Vec<&str> = Vec::new();
+    if let Some(l) = node.find_child("layer") {
+        if let Some(s) = l.children().first().and_then(|c| c.as_str()) {
+            raw.push(s);
+        }
+    }
+    if let Some(ls) = node.find_child("layers") {
+        for c in ls.children() {
+            if let Some(s) = c.as_str() {
+                raw.push(s);
+            }
+        }
+    }
+    let mut expanded_set = HashSet::new();
+    for tok in raw {
+        match tok {
+            "*.Cu" => {
+                for l in cu_layers {
+                    expanded_set.insert(l.clone());
+                }
+            }
+            "F&B.Cu" => {
+                for l in ["F.Cu", "B.Cu"] {
+                    if cu_set.contains(l) {
+                        expanded_set.insert(l.to_owned());
+                    }
+                }
+            }
+            other => {
+                if is_copper_layer_name(other) {
+                    if !cu_set.contains(other) {
+                        return Err(FormatError::unsupported(
+                            "zone or rule area references a disabled copper layer",
+                        ));
+                    }
+                    expanded_set.insert(other.to_owned());
+                }
+            }
+        }
+    }
+    let zlayers: Vec<String> = cu_layers
+        .iter()
+        .filter(|l| expanded_set.contains(*l))
+        .cloned()
+        .collect();
+    Ok(zlayers)
+}
+
+fn parse_via_node(
+    node: &SexprNode<'_>,
+    cu_layers: &[String],
+    board_tent_front: bool,
+    board_tent_back: bool,
+) -> Result<Via, FormatError> {
+    let mut kind = ViaKind::Through;
+    for ch in node.children() {
+        if let Some(s) = ch.as_str() {
+            match s {
+                "blind" => kind = ViaKind::BlindBuried,
+                "micro" => kind = ViaKind::Micro,
+                _ => {}
+            }
+        }
+    }
+    if node.find_child("solder_mask_margin").is_some() {
+        return Err(FormatError::unsupported(
+            "via solder-mask margins are not represented",
+        ));
+    }
+    if let Some(tent) = node.find_child("tenting") {
+        if tent.find_child("front").and_then(parse_yes_no_flag) == Some(false)
+            || tent.find_child("back").and_then(parse_yes_no_flag) == Some(false)
+        {
+            return Err(FormatError::unsupported(
+                "untented vias are not represented",
+            ));
+        }
+    }
+    let (at, _) = node
+        .find_child("at")
+        .ok_or_else(|| FormatError::invalid("via missing at"))
+        .and_then(parse_at_node)?;
+    let diam_str = node
+        .find_child("size")
+        .and_then(|n| n.children().first())
+        .and_then(|n| n.as_str())
+        .ok_or_else(|| FormatError::invalid("via missing size"))?;
+    let drill_str = node
+        .find_child("drill")
+        .and_then(|n| n.children().first())
+        .and_then(|n| n.as_str())
+        .ok_or_else(|| FormatError::invalid("via missing drill"))?;
+    let diameter_nm = parse_mm_to_nm(diam_str, false)?;
+    let drill_nm = parse_mm_to_nm(drill_str, false)?;
+    if diameter_nm <= 0 || drill_nm <= 0 || diameter_nm < drill_nm {
+        return Err(FormatError::invalid(
+            "via diameter and drill must be positive with diameter >= drill",
+        ));
+    }
+    let layers_node = node
+        .find_child("layers")
+        .ok_or_else(|| FormatError::invalid("via missing layers"))?;
+    let l_strs: Vec<&str> = layers_node
+        .children()
+        .iter()
+        .filter_map(|c| c.as_str())
+        .collect();
+    if l_strs.len() != 2 {
+        return Err(FormatError::invalid("via layers must name two layers"));
+    }
+    let i0 = cu_layers
+        .iter()
+        .position(|l| l == l_strs[0])
+        .ok_or_else(|| FormatError::unsupported("via references a disabled copper layer"))?;
+    let i1 = cu_layers
+        .iter()
+        .position(|l| l == l_strs[1])
+        .ok_or_else(|| FormatError::unsupported("via references a disabled copper layer"))?;
+    let (lo, hi) = (i0.min(i1), i0.max(i1));
+    let span = &cu_layers[lo..=hi];
+    if (span.iter().any(|l| l == "F.Cu") && !board_tent_front)
+        || (span.iter().any(|l| l == "B.Cu") && !board_tent_back)
+    {
+        return Err(FormatError::unsupported(
+            "untented vias are not represented",
+        ));
+    }
+    let id = parse_uuid_node(node).ok_or_else(|| FormatError::invalid("via missing uuid"))?;
+    let locked = is_locked_node(node);
+    Ok(Via {
+        id,
+        net: 0, // filled by caller via NetTable
+        at,
+        diameter_nm,
+        drill_nm,
+        start_layer: cu_layers[lo].clone(),
+        end_layer: cu_layers[hi].clone(),
+        kind,
+        locked,
+    })
+}
+
+fn center_exported_coordinates_if_needed(input: &mut Input) -> Result<[i64; 2], FormatError> {
+    struct Bounds2x {
+        min_2x: [i128; 2],
+        max_2x: [i128; 2],
+        any: bool,
+    }
+    impl Bounds2x {
+        fn accum_1x(&mut self, p: Point) {
+            self.any = true;
+            for k in 0..2 {
+                let v2 = i128::from(p[k]) * 2;
+                self.min_2x[k] = self.min_2x[k].min(v2);
+                self.max_2x[k] = self.max_2x[k].max(v2);
+            }
+        }
+        fn accum_2x(&mut self, p2: Point) {
+            self.any = true;
+            for k in 0..2 {
+                let v2 = i128::from(p2[k]);
+                self.min_2x[k] = self.min_2x[k].min(v2);
+                self.max_2x[k] = self.max_2x[k].max(v2);
+            }
+        }
+        fn accum_shape(&mut self, sh: &Shape) {
+            match sh {
+                Shape::Union { shapes } => {
+                    for s in shapes {
+                        self.accum_shape(s);
+                    }
+                }
+                Shape::BoxExact { center_2x, .. } => self.accum_2x(*center_2x),
+                Shape::Capsule {
+                    start_nm, end_nm, ..
+                } => {
+                    self.accum_1x(*start_nm);
+                    self.accum_1x(*end_nm);
+                }
+                Shape::ConvexPolygon { vertices, .. } => {
+                    for &pt in vertices {
+                        self.accum_1x(pt);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn accum_graphic(&mut self, sh: &GraphicShape) {
+            match sh {
+                GraphicShape::Segment { start, end, .. } => {
+                    self.accum_1x(*start);
+                    self.accum_1x(*end);
+                }
+                GraphicShape::Arc {
+                    start, mid, end, ..
+                } => {
+                    self.accum_1x(*start);
+                    self.accum_1x(*mid);
+                    self.accum_1x(*end);
+                }
+                GraphicShape::Circle { center, .. } => self.accum_1x(*center),
+                GraphicShape::Polygon { outer, holes, .. } => {
+                    for &pt in outer {
+                        self.accum_1x(pt);
+                    }
+                    for h in holes {
+                        for &pt in h {
+                            self.accum_1x(pt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut b2 = Bounds2x {
+        min_2x: [i128::MAX, i128::MAX],
+        max_2x: [i128::MIN, i128::MIN],
+        any: false,
+    };
+
+    fn visit_shape(
+        shape: &mut Shape,
+        f1: &mut dyn FnMut(&mut Point),
+        f2: &mut dyn FnMut(&mut Point),
+    ) {
+        match shape {
+            Shape::Union { shapes } => {
+                for s in shapes {
+                    visit_shape(s, f1, f2);
+                }
+            }
+            Shape::BoxExact { center_2x, .. } => f2(center_2x),
+            Shape::Capsule {
+                start_nm, end_nm, ..
+            } => {
+                f1(start_nm);
+                f1(end_nm);
+            }
+            Shape::ConvexPolygon { vertices, .. } => {
+                for pt in vertices {
+                    f1(pt);
+                }
+            }
+            Shape::Circle { .. } | Shape::Rect { .. } | Shape::RoundRect { .. } => {}
+        }
+    }
+    fn visit_drill(drill: &mut DrillShape, f1: &mut dyn FnMut(&mut Point)) {
+        if let DrillShape::Capsule {
+            start_nm, end_nm, ..
+        } = drill
+        {
+            f1(start_nm);
+            f1(end_nm);
+        }
+    }
+    fn visit_graphic(shape: &mut GraphicShape, f1: &mut dyn FnMut(&mut Point)) {
+        match shape {
+            GraphicShape::Segment { start, end, .. } => {
+                f1(start);
+                f1(end);
+            }
+            GraphicShape::Arc {
+                start, mid, end, ..
+            } => {
+                f1(start);
+                f1(mid);
+                f1(end);
+            }
+            GraphicShape::Circle { center, .. } => f1(center),
+            GraphicShape::Polygon { outer, holes, .. } => {
+                for pt in outer {
+                    f1(pt);
+                }
+                for h in holes {
+                    for pt in h {
+                        f1(pt);
+                    }
+                }
+            }
+        }
+    }
+
+    b2.accum_1x(input.bounds.min);
+    b2.accum_1x(input.bounds.max);
+    if let Some(outline) = &input.board_outline {
+        for poly in &outline.polygons {
+            for &p in &poly.outer {
+                b2.accum_1x(p);
+            }
+            for h in &poly.holes {
+                for &p in h {
+                    b2.accum_1x(p);
+                }
+            }
+        }
+    }
+    for h in &input.holes {
+        b2.accum_1x(h.at);
+        if let DrillShape::Capsule {
+            start_nm, end_nm, ..
+        } = h.shape
+        {
+            b2.accum_1x(start_nm);
+            b2.accum_1x(end_nm);
+        }
+    }
+    for p in &input.pads {
+        b2.accum_1x(p.at);
+        b2.accum_shape(&p.shape);
+        if let Some(DrillShape::Capsule {
+            start_nm, end_nm, ..
+        }) = p.drill
+        {
+            b2.accum_1x(start_nm);
+            b2.accum_1x(end_nm);
+        }
+    }
+    for t in &input.tracks {
+        b2.accum_1x(t.start);
+        b2.accum_1x(t.end);
+    }
+    for v in &input.vias {
+        b2.accum_1x(v.at);
+    }
+    for ra in &input.rule_areas {
+        for &p in &ra.outer {
+            b2.accum_1x(p);
+        }
+        for h in &ra.holes {
+            for &p in h {
+                b2.accum_1x(p);
+            }
+        }
+        for ep in &ra.extra_polygons {
+            for &p in &ep.outer {
+                b2.accum_1x(p);
+            }
+            for h in &ep.holes {
+                for &p in h {
+                    b2.accum_1x(p);
+                }
+            }
+        }
+    }
+    for z in &input.zones {
+        for &p in &z.outer {
+            b2.accum_1x(p);
+        }
+        for h in &z.holes {
+            for &p in h {
+                b2.accum_1x(p);
+            }
+        }
+        for ep in &z.extra_polygons {
+            for &p in &ep.outer {
+                b2.accum_1x(p);
+            }
+            for h in &ep.holes {
+                for &p in h {
+                    b2.accum_1x(p);
+                }
+            }
+        }
+        for lf in &z.layer_fills {
+            for poly in &lf.polygons {
+                for &p in &poly.outer {
+                    b2.accum_1x(p);
+                }
+                for h in &poly.holes {
+                    for &p in h {
+                        b2.accum_1x(p);
+                    }
+                }
+            }
+        }
+    }
+    for g in &input.graphics {
+        b2.accum_graphic(&g.shape);
+    }
+    for ma in &input.mask_apertures {
+        b2.accum_graphic(&ma.shape);
+    }
+
+    if !b2.any {
+        return Ok([0, 0]);
+    }
+    let min_2x = b2.min_2x;
+    let max_2x = b2.max_2x;
+    let limit_2x = 2 * i128::from(ENGINE_MAX_NM);
+    let mut shift = [0i64; 2];
+    for k in 0..2 {
+        let lo = min_2x[k];
+        let hi = max_2x[k];
+        if lo >= -limit_2x && hi <= limit_2x {
+            shift[k] = 0;
+        } else {
+            let s_lo = (-limit_2x - lo).div_euclid(2)
+                + if (-limit_2x - lo).rem_euclid(2) != 0 {
+                    1
+                } else {
+                    0
+                };
+            let s_hi = (limit_2x - hi).div_euclid(2);
+            if s_lo > s_hi {
+                return Err(FormatError::unsupported(format!(
+                    "board coordinates span more than {} nm on axis {k}",
+                    2 * ENGINE_MAX_NM
+                )));
+            }
+            shift[k] = (s_lo + s_hi).div_euclid(2) as i64;
+        }
+    }
+    if shift == [0, 0] {
+        return Ok(shift);
+    }
+
+    let mut shift_1x = |p: &mut Point| {
+        p[0] += shift[0];
+        p[1] += shift[1];
+    };
+    let mut shift_2x = |p2: &mut Point| {
+        p2[0] += 2 * shift[0];
+        p2[1] += 2 * shift[1];
+    };
+
+    shift_1x(&mut input.bounds.min);
+    shift_1x(&mut input.bounds.max);
+    if let Some(outline) = &mut input.board_outline {
+        for poly in &mut outline.polygons {
+            for p in &mut poly.outer {
+                shift_1x(p);
+            }
+            for h in &mut poly.holes {
+                for p in h {
+                    shift_1x(p);
+                }
+            }
+        }
+    }
+    for h in &mut input.holes {
+        shift_1x(&mut h.at);
+        visit_drill(&mut h.shape, &mut shift_1x);
+    }
+    for p in &mut input.pads {
+        shift_1x(&mut p.at);
+        visit_shape(&mut p.shape, &mut shift_1x, &mut shift_2x);
+        if let Some(d) = &mut p.drill {
+            visit_drill(d, &mut shift_1x);
+        }
+    }
+    for t in &mut input.tracks {
+        shift_1x(&mut t.start);
+        shift_1x(&mut t.end);
+    }
+    for v in &mut input.vias {
+        shift_1x(&mut v.at);
+    }
+    for ra in &mut input.rule_areas {
+        for p in &mut ra.outer {
+            shift_1x(p);
+        }
+        for h in &mut ra.holes {
+            for p in h {
+                shift_1x(p);
+            }
+        }
+        for ep in &mut ra.extra_polygons {
+            for p in &mut ep.outer {
+                shift_1x(p);
+            }
+            for h in &mut ep.holes {
+                for p in h {
+                    shift_1x(p);
+                }
+            }
+        }
+    }
+    for z in &mut input.zones {
+        for p in &mut z.outer {
+            shift_1x(p);
+        }
+        for h in &mut z.holes {
+            for p in h {
+                shift_1x(p);
+            }
+        }
+        for ep in &mut z.extra_polygons {
+            for p in &mut ep.outer {
+                shift_1x(p);
+            }
+            for h in &mut ep.holes {
+                for p in h {
+                    shift_1x(p);
+                }
+            }
+        }
+        for lf in &mut z.layer_fills {
+            for poly in &mut lf.polygons {
+                for p in &mut poly.outer {
+                    shift_1x(p);
+                }
+                for h in &mut poly.holes {
+                    for p in h {
+                        shift_1x(p);
+                    }
+                }
+            }
+        }
+    }
+    for g in &mut input.graphics {
+        visit_graphic(&mut g.shape, &mut shift_1x);
+    }
+    for ma in &mut input.mask_apertures {
+        visit_graphic(&mut ma.shape, &mut shift_1x);
+    }
+    Ok(shift)
+}
+fn parse_setup_settings(
+    root: &SexprNode<'_>,
+    layers: &LayerInfo,
+) -> Result<(BoardDesignSettings, bool, bool, bool), FormatError> {
+    let mut bds = BoardDesignSettings {
+        min_track_width_nm: 200_000,
+        min_clearance_nm: 0,
+        min_edge_clearance_nm: 500_000,
+        min_via_diameter_nm: 500_000,
+        min_via_annular_width_nm: 100_000,
+        min_through_hole_diameter_nm: 300_000,
+        min_hole_clearance_nm: 250_000,
+        min_hole_to_hole_nm: 250_000,
+        min_microvia_diameter_nm: 200_000,
+        min_microvia_drill_nm: 100_000,
+        default_clearance_nm: 200_000,
+        default_track_width_nm: 200_000,
+        default_via_diameter_nm: 600_000,
+        default_via_drill_nm: 300_000,
+        default_microvia_diameter_nm: 300_000,
+        default_microvia_drill_nm: 100_000,
+        use_height_for_length_calcs: Some(true),
+        board_thickness_nm: Some(1_600_000),
+        outer_solder_mask_thickness_nm: Some(
+            (if layers.has_f_mask { 10_000 } else { 0 })
+                + (if layers.has_b_mask { 10_000 } else { 0 }),
+        ),
+        min_resolved_spokes: Some(2),
+        max_error_nm: Some(5_000),
+        layer_aliases: layers.aliases.clone(),
+        ..Default::default()
+    };
+
+    let mut _legacy_teardrops = false;
+    if let Some(general) = root.find_child("general") {
+        if let Some(t) = general
+            .find_child("thickness")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+        {
+            bds.board_thickness_nm = Some(parse_mm_to_nm(t, false)?.max(0));
+        }
+        if let Some(lt) = general.find_child("legacy_teardrops") {
+            _legacy_teardrops = parse_yes_no_flag(lt).unwrap_or(false);
+        }
+    }
+
+    let mut tent_front = true;
+    let mut tent_back = true;
+    let mut allow_bridges_in_fp = false;
+
+    if let Some(setup) = root.find_child("setup") {
+        if let Some(v) = setup
+            .find_child("pad_to_mask_clearance")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+        {
+            let nm = parse_mm_to_nm(v, false)?;
+            if nm < 0 {
+                return Err(FormatError::unsupported(
+                    "negative solder-mask rules are not represented",
+                ));
+            }
+            bds.solder_mask_expansion_nm = nm;
+        }
+        if let Some(v) = setup
+            .find_child("solder_mask_min_width")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+        {
+            let nm = parse_mm_to_nm(v, false)?;
+            if nm < 0 {
+                return Err(FormatError::unsupported(
+                    "negative solder-mask rules are not represented",
+                ));
+            }
+            bds.solder_mask_min_width_nm = nm;
+        }
+        if let Some(v) = setup
+            .find_child("solder_mask_to_copper_clearance")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+        {
+            let nm = parse_mm_to_nm(v, false)?;
+            if nm < 0 {
+                return Err(FormatError::unsupported(
+                    "negative solder-mask rules are not represented",
+                ));
+            }
+            bds.solder_mask_to_copper_clearance_nm = nm;
+        }
+        if let Some(v) = setup
+            .find_child("allow_soldermask_bridges_in_footprints")
+            .and_then(parse_yes_no_flag)
+        {
+            allow_bridges_in_fp = v;
+        }
+        if let Some(tent) = setup.find_child("tenting") {
+            if let Some(f) = tent.find_child("front").and_then(parse_yes_no_flag) {
+                tent_front = f;
+            }
+            if let Some(b) = tent.find_child("back").and_then(parse_yes_no_flag) {
+                tent_back = b;
+            }
+        }
+        if let Some(c) = setup.find_child("capping").and_then(parse_yes_no_flag) {
+            bds.cap_vias = c;
+        }
+        if let Some(f) = setup.find_child("filling").and_then(parse_yes_no_flag) {
+            bds.fill_vias = f;
+        }
+        if let Some(v) = setup
+            .find_child("max_error")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+        {
+            bds.max_error_nm = Some(parse_mm_to_nm(v, false)?.max(0));
+        }
+    }
+
+    if layers.cu_layers.len() >= 2 && (!tent_front || !tent_back) {
+        return Err(FormatError::unsupported(
+            "untented vias are not represented",
+        ));
+    }
+
+    Ok((bds, tent_front, tent_back, allow_bridges_in_fp))
+}
+
+fn default_kicad_netclass() -> NetClassDef {
+    NetClassDef {
+        name: "Default".to_owned(),
+        priority: i64::from(i32::MAX),
+        clearance_nm: 200_000,
+        track_width_nm: 200_000,
+        via_diameter_nm: 600_000,
+        via_drill_nm: 300_000,
+        microvia_diameter_nm: 300_000,
+        microvia_drill_nm: 100_000,
+        diff_pair_width_nm: 200_000,
+        diff_pair_gap_nm: 250_000,
+        diff_pair_via_gap_nm: 250_000,
+        has_wire_width: Some(true),
+        has_bus_width: Some(true),
+        tuning_profile: None,
+    }
+}
+
+fn apply_pro_to_bds(
+    bds: &mut BoardDesignSettings,
+    pro_bytes: Option<&[u8]>,
+) -> Result<(), FormatError> {
+    let Some(bytes) = pro_bytes else {
+        bds.netclasses = vec![default_kicad_netclass()];
+        return Ok(());
+    };
+    let pro = parse_kicad_pro(bytes).map_err(|f| {
+        if f.status == crate::model::Status::Unsupported {
+            FormatError::unsupported(f.reason)
+        } else {
+            FormatError::invalid(f.reason)
+        }
+    })?;
+    let json_doc: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|e| FormatError::invalid(format!("malformed .kicad_pro JSON: {e}")))?;
+    if let Some(rules_obj) = json_doc
+        .get("board")
+        .and_then(|b| b.get("design_settings"))
+        .and_then(|ds| ds.get("rules"))
+        .and_then(|r| r.as_object())
+    {
+        if rules_obj.contains_key("min_track_width") {
+            bds.min_track_width_nm = pro.minimums.min_track_width_nm;
+        }
+        if rules_obj.contains_key("min_clearance") {
+            bds.min_clearance_nm = pro.minimums.min_clearance_nm;
+        }
+        if rules_obj.contains_key("min_copper_edge_clearance") {
+            bds.min_edge_clearance_nm = pro.minimums.min_edge_clearance_nm;
+        }
+        if rules_obj.contains_key("min_via_diameter") {
+            bds.min_via_diameter_nm = pro.minimums.min_via_diameter_nm;
+        }
+        if rules_obj.contains_key("min_via_annular_width") {
+            bds.min_via_annular_width_nm = pro.minimums.min_via_annular_width_nm;
+        }
+        if rules_obj.contains_key("min_through_hole_diameter") {
+            bds.min_through_hole_diameter_nm = pro.minimums.min_through_hole_diameter_nm;
+        }
+        if rules_obj.contains_key("min_hole_clearance") {
+            bds.min_hole_clearance_nm = pro.minimums.min_hole_clearance_nm;
+        }
+        if rules_obj.contains_key("min_hole_to_hole") {
+            bds.min_hole_to_hole_nm = pro.minimums.min_hole_to_hole_nm;
+        }
+        if rules_obj.contains_key("min_microvia_diameter") {
+            bds.min_microvia_diameter_nm = pro.minimums.min_microvia_diameter_nm;
+        }
+        if rules_obj.contains_key("min_microvia_drill") {
+            bds.min_microvia_drill_nm = pro.minimums.min_microvia_drill_nm;
+        }
+        if let Some(v) = pro.minimums.min_resolved_spokes {
+            bds.min_resolved_spokes = Some(v);
+        }
+        if let Some(v) = pro.use_height_for_length_calcs {
+            bds.use_height_for_length_calcs = Some(v);
+        }
+        if let Some(me) = rules_obj.get("max_error").and_then(|v| v.as_f64()) {
+            if me.is_finite() && me >= 0.0 {
+                bds.max_error_nm = Some((me * 1_000_000.0).round() as i64);
+            }
+        }
+    }
+
+    if pro.classes.is_empty() {
+        bds.netclasses = vec![default_kicad_netclass()];
+    } else {
+        bds.netclasses = pro.classes.clone();
+        if !bds.netclasses.iter().any(|c| c.name == "Default") {
+            bds.netclasses.insert(0, default_kicad_netclass());
+        }
+    }
+    if let Some(def) = bds.netclasses.iter().find(|c| c.name == "Default") {
+        bds.default_clearance_nm = def.clearance_nm.max(0);
+        bds.default_track_width_nm = def.track_width_nm.max(0);
+        bds.default_via_diameter_nm = def.via_diameter_nm.max(0);
+        bds.default_via_drill_nm = def.via_drill_nm.max(0);
+        bds.default_microvia_diameter_nm = def.microvia_diameter_nm.max(0);
+        bds.default_microvia_drill_nm = def.microvia_drill_nm.max(0);
+    }
+    if pro.version.is_none() {
+        if bds.default_track_width_nm <= 0
+            || bds.default_via_drill_nm <= 0
+            || bds.default_via_diameter_nm <= bds.default_via_drill_nm
+        {
+            return Err(FormatError::unsupported(
+                "unversioned .kicad_pro requires resolved native Default netclass track width, clearance, and via dimensions",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_npth_mask_apertures(
+    pad_id: &str,
+    pad_at: Point,
+    pad_mdeg: i64,
+    pad_kind: &str,
+    size: Point,
+    drill_size: Point,
+    offset: Point,
+    expanded_layers: &[String],
+    eff_mask_exp: i64,
+    board_mask_to_cu: i64,
+) -> Result<Vec<MaskAperture>, FormatError> {
+    let mask_layers: Vec<&str> = ["F.Mask", "B.Mask"]
+        .into_iter()
+        .filter(|m| expanded_layers.iter().any(|l| l == m))
+        .collect();
+    if mask_layers.is_empty() {
+        return Ok(Vec::new());
+    }
+    if size == drill_size && eff_mask_exp <= 0 && board_mask_to_cu == 0 {
+        return Ok(Vec::new());
+    }
+    if offset != [0, 0] || pad_mdeg.rem_euclid(90_000) != 0 {
+        return Err(FormatError::unsupported(
+            "NPTH solder-mask apertures with offset or non-orthogonal rotation are not represented",
+        ));
+    }
+    if !matches!(pad_kind, "circle" | "rect" | "oval") {
+        return Err(FormatError::unsupported(
+            "NPTH solder-mask apertures with non-trivial shape are not represented",
+        ));
+    }
+    if pad_kind == "circle" && (size[0] != size[1] || size[0] % 2 != 0) {
+        return Err(FormatError::unsupported(
+            "NPTH solder-mask apertures with non-trivial shape are not represented",
+        ));
+    }
+    if matches!(pad_kind, "rect" | "oval") && (size[0] % 2 != 0 || size[1] % 2 != 0) {
+        return Err(FormatError::unsupported(
+            "NPTH solder-mask apertures with non-trivial shape are not represented",
+        ));
+    }
+    let base_bytes = parse_uuid_bytes(pad_id)
+        .ok_or_else(|| FormatError::invalid(format!("invalid pad uuid: {pad_id}")))?;
+    let mut out = Vec::with_capacity(mask_layers.len());
+    let [cx, cy] = pad_at;
+    let rot180 = pad_mdeg.rem_euclid(180_000) != 0;
+    for lname in mask_layers {
+        let shape = if pad_kind == "circle" {
+            GraphicShape::Circle {
+                center: [cx, cy],
+                radius_nm: size[0] / 2,
+                width_nm: 0,
+                filled: true,
+            }
+        } else if pad_kind == "oval" {
+            let (sx, sy) = if rot180 {
+                (size[1], size[0])
+            } else {
+                (size[0], size[1])
+            };
+            let width = sx.min(sy);
+            let dx = (sx - width) / 2;
+            let dy = (sy - width) / 2;
+            if dx == 0 && dy == 0 {
+                GraphicShape::Circle {
+                    center: [cx, cy],
+                    radius_nm: width / 2,
+                    width_nm: 0,
+                    filled: true,
+                }
+            } else {
+                GraphicShape::Segment {
+                    start: [cx - dx, cy - dy],
+                    end: [cx + dx, cy + dy],
+                    width_nm: width,
+                }
+            }
+        } else {
+            let (hx, hy) = if rot180 {
+                (size[1] / 2, size[0] / 2)
+            } else {
+                (size[0] / 2, size[1] / 2)
+            };
+            GraphicShape::Polygon {
+                outer: vec![
+                    [cx - hx, cy - hy],
+                    [cx + hx, cy - hy],
+                    [cx + hx, cy + hy],
+                    [cx - hx, cy + hy],
+                ],
+                holes: Vec::new(),
+                width_nm: 0,
+                filled: true,
+            }
+        };
+        out.push(MaskAperture {
+            id: uuid_v5(&base_bytes, lname.as_bytes()),
+            net: None,
+            group_id: None,
+            layer: lname.to_owned(),
+            shape,
+            expansion_nm: eff_mask_exp.max(0),
+        });
+    }
+    Ok(out)
+}
+
+fn footprint_ref_des(fp: &SexprNode<'_>) -> String {
+    for prop in fp.find_children("property") {
+        if prop.children().first().and_then(|c| c.as_str()) == Some("Reference") {
+            return prop
+                .children()
+                .get(1)
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_owned();
+        }
+    }
+    for ft in fp.find_children("fp_text") {
+        if ft.children().first().and_then(|c| c.as_str()) == Some("reference") {
+            return ft
+                .children()
+                .get(1)
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_owned();
+        }
+    }
+    String::new()
+}
+
+pub fn detect_board_has_copper_zones(board_bytes: &[u8]) -> Result<bool, FormatError> {
+    let text = std::str::from_utf8(board_bytes)
+        .map_err(|e| FormatError::invalid(format!("board is not valid UTF-8: {e}")))?;
+    let root = parse_single_root(text, false)?;
+    for z in root.find_children("zone") {
+        if z.find_child("keepout").is_none() && z.find_child("teardrop").is_none() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn export_snapshot(
+    path: &Path,
+    project_path: Option<&Path>,
+    options: ExportOptions,
+) -> Result<ExportResult, FormatError> {
+    let (pro_bytes, dru_bytes) = resolve_sidecars(path, project_path)?;
+    let source_bytes = read_bounded_regular(path, MAX_DOCUMENT_BYTES, "source board")?;
+    export_snapshot_from_bytes(
+        &source_bytes,
+        pro_bytes.as_deref(),
+        dru_bytes.as_deref(),
+        options,
+    )
+}
+
+pub fn export_snapshot_from_bytes(
+    source_bytes: &[u8],
+    pro_bytes: Option<&[u8]>,
+    dru_bytes: Option<&[u8]>,
+    options: ExportOptions,
+) -> Result<ExportResult, FormatError> {
+    validate_native_pad_scalars(source_bytes)?;
+    let text = std::str::from_utf8(source_bytes)
+        .map_err(|e| FormatError::invalid(format!("native board is not valid UTF-8: {e}")))?;
+    let root = parse_single_root(text, false)?;
+    precheck_board(&root, options)?;
+
+    let layers = parse_layers(&root)?;
+    let stackup = parse_stackup(&root)?;
+    let (mut bds, tent_front, tent_back, allow_bridges_in_fp) =
+        parse_setup_settings(&root, &layers)?;
+    apply_pro_to_bds(&mut bds, pro_bytes)?;
+
+    let (bounds, board_outline) = parse_board_bounds_and_outline(&root)?;
+    let mut net_table = NetTable::new(&root)?;
+
+    // Detect copper zones up front (needed for custom pad convex-hull check & pad thermal fields).
+    let mut has_copper_zones = false;
+    let mut has_teardrops = root
+        .find_child("general")
+        .and_then(|g| g.find_child("legacy_teardrops"))
+        .and_then(parse_yes_no_flag)
+        .unwrap_or(false);
+    let mut zone_layers_present: HashSet<String> = HashSet::new();
+
+    for z in root.find_children("zone") {
+        let is_ra = z.find_child("keepout").is_some();
+        let is_td = z.find_child("teardrop").is_some();
+        if is_td {
+            return Err(FormatError::unsupported(
+                "teardrop zones are not represented",
+            ));
+        }
+        if !is_ra {
+            has_copper_zones = true;
+            for zl in expand_zone_layers(z, &layers.cu_layers, &layers.cu_set)? {
+                zone_layers_present.insert(zl);
+            }
+        }
+    }
+
+    let mut pads = Vec::new();
+    let mut holes = Vec::new();
+    let mut components = Vec::new();
+    let mut tracks = Vec::new();
+    let mut vias = Vec::new();
+    let mut graphics = Vec::new();
+    let mut mask_apertures = Vec::new();
+    let mut rule_areas = Vec::new();
+    let mut zones = Vec::new();
+
+    let mut pad_mask_expansions: BTreeMap<String, i64> = BTreeMap::new();
+    let mut pad_to_die_length_nm: BTreeMap<String, i64> = BTreeMap::new();
+
+    // Footprints
+    for fp in root.find_children("footprint") {
+        if fp.find_child("net_tie_pad_groups").is_some()
+            || fp
+                .find_child("attr")
+                .is_some_and(|a| a.children().iter().any(|c| c.as_str() == Some("net_tie")))
+        {
+            return Err(FormatError::unsupported(
+                "net-tie connectivity is not represented",
+            ));
+        }
+        for fp_zone in fp.find_children("zone") {
+            if fp_zone.find_child("keepout").is_none() {
+                return Err(FormatError::unsupported(
+                    "footprint copper zones are not represented",
+                ));
+            }
+        }
+        let fp_clr = fp
+            .find_child("clearance")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+            .map(|s| parse_mm_to_nm(s, false))
+            .transpose()?;
+        if fp_clr.is_some_and(|c| c < 0) {
+            return Err(FormatError::unsupported(
+                "negative footprint clearance overrides are not represented",
+            ));
+        }
+        let fp_mask_margin = fp
+            .find_child("solder_mask_margin")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+            .map(|s| parse_mm_to_nm(s, false))
+            .transpose()?;
+        let fp_zc = fp
+            .find_child("zone_connect")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+            .map(parse_zone_connection_code)
+            .transpose()?
+            .unwrap_or(PadZoneConnection::Inherited);
+
+        let (fp_at, fp_mdeg) = fp
+            .find_child("at")
+            .map(parse_at_node)
+            .transpose()?
+            .unwrap_or(([0, 0], 0));
+        let fp_ref = footprint_ref_des(fp);
+        let allow_bridges = footprint_allows_soldermask_bridges(fp, allow_bridges_in_fp);
+
+        // Check fields (property) on copper or mask layers.
+        for prop in fp.find_children("property") {
+            if let Some(layer) = node_layer_name(prop) {
+                if is_copper_layer_name(layer) {
+                    return Err(FormatError::unsupported(
+                        "footprint copper fields are not represented",
+                    ));
+                }
+                if is_mask_layer_name(layer) && !node_is_hidden_text(prop) && !allow_bridges {
+                    return Err(FormatError::unsupported(
+                        "footprint solder-mask fields are not represented",
+                    ));
+                }
+            }
+        }
+
+        let mut dnp = false;
+        let mut exclude_from_bom = false;
+        let mut exclude_from_pos = false;
+        if let Some(attr) = fp.find_child("attr") {
+            for ch in attr.children() {
+                match ch.as_str() {
+                    Some("dnp") => dnp = true,
+                    Some("exclude_from_bom") => exclude_from_bom = true,
+                    Some("exclude_from_pos_files") => exclude_from_pos = true,
+                    _ => {}
+                }
+            }
+        }
+        if fp.find_child("dnp").and_then(parse_yes_no_flag) == Some(true) {
+            dnp = true;
+        }
+
+        let start_pad = pads.len();
+        let mut fp_pad_nums: Vec<String> = Vec::new();
+        let mut fp_net_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut fp_non_zero_nets: BTreeSet<u32> = BTreeSet::new();
+
+        // First collect pad nets for fp_mask_net (matching rust_engine_kicad.py line 2348).
+        for pad_node in fp.find_children("pad") {
+            let p_net = net_table.resolve_net_node(pad_node)?;
+            if p_net != 0 {
+                fp_non_zero_nets.insert(p_net);
+            }
+        }
+        let fp_mask_net = if fp_non_zero_nets.len() == 1 {
+            fp_non_zero_nets.iter().next().copied()
+        } else {
+            None
+        };
+
+        for pad_node in fp.find_children("pad") {
+            let ch = pad_node.children();
+            if ch.len() < 3 {
+                return Err(FormatError::invalid("malformed (pad ...) entry"));
+            }
+            let pad_num = ch[0].as_str().unwrap_or("").to_owned();
+            let attrib = ch[1].as_str().unwrap_or("");
+            let pad_kind = ch[2].as_str().unwrap_or("");
+
+            if pad_node
+                .find_child("teardrops")
+                .and_then(|t| t.find_child("enabled"))
+                .and_then(parse_yes_no_flag)
+                == Some(true)
+            {
+                has_teardrops = true;
+            }
+
+            let pad_id = parse_uuid_node(pad_node)
+                .ok_or_else(|| FormatError::invalid("pad missing uuid"))?;
+            let pad_net = net_table.resolve_net_node(pad_node)?;
+            let (local_at, pad_mdeg) = pad_node
+                .find_child("at")
+                .ok_or_else(|| FormatError::invalid("pad missing at"))
+                .and_then(parse_at_node)?;
+            let pad_at = transform_pt(local_at, fp_at, fp_mdeg);
+
+            let size_node = pad_node.find_child("size").ok_or_else(|| {
+                FormatError::invalid("pad dimensions must be declared explicitly")
+            })?;
+            let size = parse_xy_pair(size_node)?;
+            if size[0] <= 0 || size[1] <= 0 {
+                return Err(FormatError::invalid("pad dimensions must be positive"));
+            }
+
+            let raw_layers: Vec<&str> = pad_node
+                .find_child("layers")
+                .map(|n| n.children().iter().filter_map(|c| c.as_str()).collect())
+                .unwrap_or_default();
+            let expanded_layers = expand_pad_layer_tokens(&raw_layers, &layers.cu_layers);
+
+            let raw_copper: Vec<String> = expanded_layers
+                .iter()
+                .filter(|l| is_copper_layer_name(l))
+                .cloned()
+                .collect();
+            let pad_cu_layers: Vec<String> = match attrib {
+                "thru_hole" => {
+                    let filtered: Vec<String> = layers
+                        .cu_layers
+                        .iter()
+                        .filter(|l| raw_copper.contains(l))
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
+                        return Err(FormatError::unsupported(
+                            "through-hole pads must include at least one copper layer",
+                        ));
+                    }
+                    filtered
+                }
+                "np_thru_hole" => {
+                    // KiCad footprint files commonly write `(layers "*.Cu" "*.Mask")` on
+                    // `np_thru_hole` mounting holes while pcbnew ignores copper layers on NPTH.
+                    if pad_net != 0 {
+                        return Err(FormatError::unsupported(
+                            "NPTH mounting holes cannot carry copper layers or a net",
+                        ));
+                    }
+                    Vec::new()
+                }
+                "smd" | "connect" => {
+                    if raw_copper.iter().any(|l| !layers.cu_set.contains(l)) {
+                        return Err(FormatError::unsupported(
+                            "pad references a disabled copper layer",
+                        ));
+                    }
+                    if raw_copper.is_empty() && pad_num.is_empty() && pad_net == 0 {
+                        let non_paste = expanded_layers
+                            .iter()
+                            .any(|l| l != "F.Paste" && l != "B.Paste");
+                        if !expanded_layers.is_empty() && !non_paste {
+                            continue; // standalone paste stencil aperture
+                        }
+                    }
+                    if raw_copper.len() != 1 {
+                        return Err(FormatError::unsupported(
+                            "SMD pads must sit on exactly one copper layer",
+                        ));
+                    }
+                    raw_copper
+                }
+                _ => {
+                    return Err(FormatError::unsupported(
+                        "only SMD, PTH and NPTH pads are supported",
+                    ));
+                }
+            };
+
+            let has_f_mask = expanded_layers.iter().any(|l| l == "F.Mask");
+            let has_b_mask = expanded_layers.iter().any(|l| l == "B.Mask");
+            if matches!(attrib, "smd" | "connect") {
+                if (has_f_mask && pad_cu_layers[0] != "F.Cu")
+                    || (has_b_mask && pad_cu_layers[0] != "B.Cu")
+                {
+                    return Err(FormatError::unsupported(
+                        "SMD pad solder-mask layer must match its copper layer",
+                    ));
+                }
+            } else if attrib == "thru_hole" {
+                if (has_f_mask && !pad_cu_layers.iter().any(|l| l == "F.Cu"))
+                    || (has_b_mask && !pad_cu_layers.iter().any(|l| l == "B.Cu"))
+                {
+                    return Err(FormatError::unsupported(
+                        "PTH pad solder-mask layer must match its copper layers",
+                    ));
+                }
+            }
+
+            let drill_parsed = parse_pad_drill(pad_node, pad_at, pad_mdeg)?;
+            if matches!(attrib, "smd" | "connect") && drill_parsed.is_some() {
+                return Err(FormatError::unsupported("drilled pads are not represented"));
+            }
+            if matches!(attrib, "thru_hole" | "np_thru_hole") && drill_parsed.is_none() {
+                return Err(FormatError::invalid(
+                    "pad drill dimensions must be positive",
+                ));
+            }
+            let (drill_shape, drill_offset) = match drill_parsed {
+                Some((ds, off)) => (Some(ds), off),
+                None => (None, [0, 0]),
+            };
+
+            let pad_clr = pad_node
+                .find_child("clearance")
+                .and_then(|n| n.children().first())
+                .and_then(|n| n.as_str())
+                .map(|s| parse_mm_to_nm(s, false))
+                .transpose()?;
+            if pad_clr.is_some_and(|c| c < 0) {
+                return Err(FormatError::unsupported(
+                    "negative pad clearance overrides are not represented",
+                ));
+            }
+
+            let pad_mask_margin = pad_node
+                .find_child("solder_mask_margin")
+                .and_then(|n| n.children().first())
+                .and_then(|n| n.as_str())
+                .map(|s| parse_mm_to_nm(s, false))
+                .transpose()?;
+            let eff_mask_exp = pad_mask_margin
+                .or(fp_mask_margin)
+                .unwrap_or(bds.solder_mask_expansion_nm);
+
+            if attrib == "np_thru_hole" {
+                let raw_drill_size = {
+                    let dn = pad_node.find_child("drill").unwrap();
+                    let mut dims = Vec::new();
+                    for c in dn.children() {
+                        if c.head() == Some("offset") || c.as_str() == Some("oval") {
+                            continue;
+                        }
+                        if let Some(s) = c.as_str() {
+                            dims.push(parse_mm_to_nm(s, true)?);
+                        }
+                    }
+                    [dims[0], dims.get(1).copied().unwrap_or(dims[0])]
+                };
+                if !allow_bridges {
+                    mask_apertures.extend(extract_npth_mask_apertures(
+                        &pad_id,
+                        pad_at,
+                        pad_mdeg,
+                        pad_kind,
+                        size,
+                        raw_drill_size,
+                        drill_offset,
+                        &expanded_layers,
+                        eff_mask_exp,
+                        bds.solder_mask_to_copper_clearance_nm,
+                    )?);
+                }
+                holes.push(Hole {
+                    id: pad_id,
+                    net: 0,
+                    at: pad_at,
+                    shape: drill_shape.unwrap(),
+                });
+                continue;
+            }
+
+            let has_zones_on_pad_layer = pad_cu_layers
+                .iter()
+                .any(|l| zone_layers_present.contains(l));
+            let shape = parse_pad_shape_node(
+                pad_node,
+                attrib,
+                pad_kind,
+                size,
+                drill_offset,
+                pad_at,
+                pad_mdeg,
+                &pad_cu_layers,
+                has_zones_on_pad_layer,
+                &fp_ref,
+                &pad_num,
+            )?;
+
+            if pad_mask_margin.is_some() || fp_mask_margin.is_some() {
+                if has_f_mask || has_b_mask {
+                    pad_mask_expansions.insert(pad_id.clone(), eff_mask_exp);
+                }
+            }
+
+            let eff_clr = pad_clr.or(fp_clr).filter(|&c| c > 0);
+            let mut zone_connection = PadZoneConnection::Inherited;
+            let mut thermal_gap_nm = None;
+            let mut thermal_spoke_width_nm = None;
+            let mut thermal_spoke_angle_mdeg = None;
+            let mut orientation_mdeg = 0i64;
+
+            if has_copper_zones {
+                let zc = pad_node
+                    .find_child("zone_connect")
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                    .map(parse_zone_connection_code)
+                    .transpose()?
+                    .unwrap_or(fp_zc);
+                zone_connection = zc;
+                if let Some(tg) = pad_node
+                    .find_child("thermal_gap")
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                {
+                    thermal_gap_nm = Some(parse_mm_to_nm(tg, false)?);
+                }
+                if let Some(ts) = pad_node
+                    .find_child("thermal_bridge_width")
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                {
+                    thermal_spoke_width_nm = Some(parse_mm_to_nm(ts, false)?);
+                }
+                if let Some(ta) = pad_node
+                    .find_child("thermal_bridge_angle")
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                {
+                    thermal_spoke_angle_mdeg = Some(parse_decimal_scaled_i128(ta, 3)? as i64);
+                } else {
+                    thermal_spoke_angle_mdeg = Some(if attrib == "thru_hole" {
+                        45_000
+                    } else {
+                        90_000
+                    });
+                }
+                orientation_mdeg = pad_mdeg;
+            }
+
+            if let Some(dl) = pad_node
+                .find_child("die_length")
+                .and_then(|n| n.children().first())
+                .and_then(|n| n.as_str())
+            {
+                let dnm = parse_mm_to_nm(dl, false)?;
+                if dnm != 0 {
+                    pad_to_die_length_nm.insert(pad_id.clone(), dnm);
+                }
+            }
+
+            if !pad_num.is_empty() {
+                fp_pad_nums.push(pad_num.clone());
+            }
+            if pad_net != 0 {
+                fp_net_ids.insert(pad_net);
+            }
+            let fromto_id = if !fp_ref.is_empty() && !pad_num.is_empty() {
+                Some(format!("{fp_ref}-{pad_num}"))
+            } else {
+                None
+            };
+            let emit_layers = if pad_cu_layers.as_slice() == ["F.Cu"] && layers.cu_layers.len() <= 2
+            {
+                Vec::new()
+            } else {
+                pad_cu_layers
+            };
+            pads.push(Pad {
+                id: pad_id,
+                net: pad_net,
+                at: pad_at,
+                shape,
+                drill: drill_shape,
+                layers: emit_layers,
+                local_clearance_nm: eff_clr,
+                zone_connection,
+                thermal_gap_nm,
+                thermal_spoke_width_nm,
+                thermal_spoke_angle_mdeg,
+                orientation_mdeg,
+                footprint_ref: (!fp_ref.is_empty()).then(|| fp_ref.clone()),
+                pad_number: (!pad_num.is_empty()).then_some(pad_num),
+                fromto_id,
+            });
+        }
+
+        // Jumper pad groups
+        let dup_jumpers = fp
+            .find_child("duplicate_pad_numbers_are_jumpers")
+            .and_then(parse_yes_no_flag)
+            .unwrap_or(false);
+        let mut custom_groups: Vec<Vec<String>> = Vec::new();
+        for jnode in fp.find_children("jumper_pad_groups") {
+            for g in jnode.children() {
+                if let Some(items) = g.as_list() {
+                    let group: Vec<String> = items
+                        .iter()
+                        .filter_map(|c| c.as_str().map(str::to_owned))
+                        .collect();
+                    if !group.is_empty() {
+                        custom_groups.push(group);
+                    }
+                }
+            }
+        }
+        let mut jumper_pad_groups: Vec<Vec<String>> = Vec::new();
+        if dup_jumpers || !custom_groups.is_empty() {
+            let mut by_num: BTreeMap<&str, Vec<&Pad>> = BTreeMap::new();
+            for p in &pads[start_pad..] {
+                if p.net != 0 {
+                    if let Some(num) = p.pad_number.as_deref() {
+                        by_num.entry(num).or_default().push(p);
+                    }
+                }
+            }
+            let mut number_groups: Vec<Vec<String>> = Vec::new();
+            if dup_jumpers {
+                for &num in by_num.keys() {
+                    number_groups.push(vec![num.to_owned()]);
+                }
+            }
+            number_groups.extend(custom_groups);
+            for nums in number_groups {
+                let mut by_net: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+                for num in nums {
+                    if let Some(list) = by_num.get(num.as_str()) {
+                        for p in list {
+                            by_net.entry(p.net).or_default().push(p.id.clone());
+                        }
+                    }
+                }
+                for (_, mut members) in by_net {
+                    if members.len() > 1 {
+                        members.sort();
+                        jumper_pad_groups.push(members);
+                    }
+                }
+            }
+            jumper_pad_groups.sort();
+        }
+        if !fp_ref.is_empty() || !jumper_pad_groups.is_empty() {
+            components.push(ComponentInfo {
+                ref_des: fp_ref,
+                jumper_pad_groups,
+                dnp,
+                exclude_from_bom,
+                exclude_from_pos,
+                pad_numbers: fp_pad_nums,
+                net_ids: fp_net_ids.into_iter().collect(),
+            });
+        }
+
+        // Footprint graphics (fp_line, fp_arc, fp_circle, fp_rect, fp_poly)
+        for fp_g in fp.children() {
+            let tag = fp_g.head().unwrap_or("");
+            if !matches!(
+                tag,
+                "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly"
+            ) {
+                continue;
+            }
+            let Some(layer) = node_layer_name(fp_g) else {
+                continue;
+            };
+            if layer == "Margin" {
+                return Err(FormatError::unsupported(
+                    "footprint Margin geometry is not represented",
+                ));
+            }
+            if layers.cu_set.contains(layer) {
+                if fp_g.find_child("solder_mask_opening").is_some() {
+                    return Err(FormatError::unsupported(
+                        "footprint copper solder-mask openings are not represented",
+                    ));
+                }
+                let net = net_table.resolve_net_node(fp_g)?;
+                for (id, shape) in
+                    parse_graphic_shape(fp_g, Some((fp_at, fp_mdeg)), "footprint copper")?
+                {
+                    graphics.push(CopperGraphic {
+                        id,
+                        net,
+                        layer: layer.to_owned(),
+                        shape,
+                    });
+                }
+            } else if is_copper_layer_name(layer) {
+                return Err(FormatError::unsupported(
+                    "footprint copper on disabled layer is not represented",
+                ));
+            } else if is_mask_layer_name(layer) && !allow_bridges {
+                let exp_nm = fp_g
+                    .find_child("solder_mask_margin")
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                    .map(|s| parse_mm_to_nm(s, false))
+                    .transpose()?
+                    .unwrap_or(0)
+                    .max(0);
+                let base_id = parse_uuid_node(fp_g)
+                    .ok_or_else(|| FormatError::invalid("footprint mask graphic missing uuid"))?;
+                let extracted =
+                    parse_graphic_shape(fp_g, Some((fp_at, fp_mdeg)), "footprint solder-mask")?;
+                let multi = extracted.len() > 1;
+                for (id, shape) in extracted {
+                    mask_apertures.push(MaskAperture {
+                        id,
+                        net: fp_mask_net,
+                        group_id: multi.then(|| base_id.clone()),
+                        layer: layer.to_owned(),
+                        shape,
+                        expansion_nm: exp_nm,
+                    });
+                }
+            }
+        }
+    }
+
+    // Tracks (segment, arc, via)
+    for seg in root.find_children("segment") {
+        let Some(layer) = node_layer_name(seg) else {
+            return Err(FormatError::invalid("segment missing layer"));
+        };
+        if !layers.cu_set.contains(layer) {
+            return Err(FormatError::unsupported(
+                "track or via references unsupported type or disabled layer",
+            ));
+        }
+        let net = net_table.resolve_net_node(seg)?;
+        let start = parse_xy_pair(
+            seg.find_child("start")
+                .ok_or_else(|| FormatError::invalid("segment missing start"))?,
+        )?;
+        let end = parse_xy_pair(
+            seg.find_child("end")
+                .ok_or_else(|| FormatError::invalid("segment missing end"))?,
+        )?;
+        let w_str = seg
+            .find_child("width")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+            .ok_or_else(|| FormatError::invalid("segment missing width"))?;
+        let width_nm = parse_mm_to_nm(w_str, false)?;
+        let id =
+            parse_uuid_node(seg).ok_or_else(|| FormatError::invalid("segment missing uuid"))?;
+        tracks.push(Track {
+            id,
+            net,
+            start,
+            end,
+            width_nm,
+            locked: is_locked_node(seg),
+            layer: layer.to_owned(),
+        });
+    }
+
+    for arc in root.find_children("arc") {
+        let Some(layer) = node_layer_name(arc) else {
+            return Err(FormatError::invalid("arc missing layer"));
+        };
+        if !layers.cu_set.contains(layer) {
+            return Err(FormatError::unsupported(
+                "track or via references unsupported type or disabled layer",
+            ));
+        }
+        let net = net_table.resolve_net_node(arc)?;
+        let start = parse_xy_pair(
+            arc.find_child("start")
+                .ok_or_else(|| FormatError::invalid("arc missing start"))?,
+        )?;
+        let mid = parse_xy_pair(
+            arc.find_child("mid")
+                .ok_or_else(|| FormatError::invalid("arc missing mid"))?,
+        )?;
+        let end = parse_xy_pair(
+            arc.find_child("end")
+                .ok_or_else(|| FormatError::invalid("arc missing end"))?,
+        )?;
+        check_arc_points(start, mid, end, "copper arc")?;
+        let w_str = arc
+            .find_child("width")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+            .ok_or_else(|| FormatError::invalid("arc missing width"))?;
+        let width_nm = parse_mm_to_nm(w_str, false)?;
+        let id = parse_uuid_node(arc).ok_or_else(|| FormatError::invalid("arc missing uuid"))?;
+        graphics.push(CopperGraphic {
+            id,
+            net,
+            layer: layer.to_owned(),
+            shape: GraphicShape::Arc {
+                start,
+                mid,
+                end,
+                width_nm,
+            },
+        });
+    }
+
+    for via_node in root.find_children("via") {
+        if via_node
+            .find_child("teardrops")
+            .and_then(|t| t.find_child("enabled"))
+            .and_then(parse_yes_no_flag)
+            == Some(true)
+        {
+            has_teardrops = true;
+        }
+        let net = net_table.resolve_net_node(via_node)?;
+        let mut via = parse_via_node(via_node, &layers.cu_layers, tent_front, tent_back)?;
+        via.net = net;
+        vias.push(via);
+    }
+
+    // Zones & Rule Areas
+    let mut anonymous_ra_counts: HashMap<String, usize> = HashMap::new();
+    for z in root.find_children("zone") {
+        let zlayers = expand_zone_layers(z, &layers.cu_layers, &layers.cu_set)?;
+        if zlayers.is_empty() {
+            continue;
+        }
+        let is_ra = z.find_child("keepout").is_some();
+        let poly_nodes: Vec<&SexprNode<'_>> = z.find_children("polygon").collect();
+        if poly_nodes.is_empty() {
+            return Err(FormatError::unsupported(format!(
+                "{} must have at least one outline polygon",
+                if is_ra { "rule area" } else { "copper zone" }
+            )));
+        }
+        let mut polys = Vec::with_capacity(poly_nodes.len());
+        for pn in poly_nodes {
+            let pts_node = pn
+                .find_child("pts")
+                .ok_or_else(|| FormatError::invalid("zone polygon missing pts"))?;
+            let outer = parse_pts_ring(pts_node, if is_ra { "rule area" } else { "copper zone" })?;
+            polys.push(OutlinePolygon {
+                outer,
+                holes: Vec::new(),
+            });
+        }
+        let zname = z
+            .find_child("name")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut id =
+            parse_uuid_node(z).unwrap_or_else(|| "00000000-0000-0000-0000-000000000000".to_owned());
+
+        if is_ra {
+            if let Some(pl) = z.find_child("placement") {
+                if pl.find_child("enabled").and_then(parse_yes_no_flag) == Some(true) {
+                    return Err(FormatError::unsupported(
+                        "placement rule areas are not represented",
+                    ));
+                }
+            }
+            let ko = z.find_child("keepout").unwrap();
+            let not_allowed = |field: &str| {
+                ko.find_child(field)
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                    == Some("not_allowed")
+            };
+            let mut ra = RuleArea {
+                id: id.clone(),
+                name: zname,
+                layers: zlayers,
+                outer: polys[0].outer.clone(),
+                holes: polys[0].holes.clone(),
+                extra_polygons: if polys.len() > 1 {
+                    polys[1..].to_vec()
+                } else {
+                    Vec::new()
+                },
+                no_tracks: not_allowed("tracks"),
+                no_vias: not_allowed("vias"),
+                no_pads: not_allowed("pads"),
+                no_footprints: not_allowed("footprints"),
+                no_zone_fills: not_allowed("copperpour"),
+            };
+            if ra.id == "00000000-0000-0000-0000-000000000000" {
+                let shape_key = serde_json::to_string(&ra).unwrap_or_default();
+                let occ = anonymous_ra_counts.entry(shape_key.clone()).or_insert(0);
+                let occ_idx = *occ;
+                *occ += 1;
+                ra.id = uuid_v5(
+                    &UUID_NAMESPACE_URL,
+                    format!("kicad-route/rule-area/{occ_idx}/{shape_key}").as_bytes(),
+                );
+            }
+            rule_areas.push(ra);
+        } else {
+            let net = net_table.resolve_net_node(z)?;
+            let priority = z
+                .find_child("priority")
+                .and_then(|n| n.children().first())
+                .and_then(|n| n.as_str())
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let min_thickness_nm = z
+                .find_child("min_thickness")
+                .and_then(|n| n.children().first())
+                .and_then(|n| n.as_str())
+                .map(|s| parse_mm_to_nm(s, false))
+                .transpose()?
+                .unwrap_or(0)
+                .max(0);
+            let mut connection = ZoneConnection::Thermal;
+            let mut local_clearance_nm = 0i64;
+            if let Some(cp) = z.find_child("connect_pads") {
+                for sub in cp.children() {
+                    if sub.head() == Some("clearance") {
+                        if let Some(s) = sub.children().first().and_then(|c| c.as_str()) {
+                            local_clearance_nm = parse_mm_to_nm(s, false)?.max(0);
+                        }
+                    } else if let Some(s) = sub.as_str() {
+                        connection = match s {
+                            "yes" => ZoneConnection::Solid,
+                            "no" => ZoneConnection::None,
+                            "thru_hole_only" => ZoneConnection::ThtThermal,
+                            _ => ZoneConnection::Thermal,
+                        };
+                    }
+                }
+            }
+            let mut filled = false;
+            let mut thermal_gap_nm = 0i64;
+            let mut thermal_spoke_width_nm = 0i64;
+            let mut island_removal = ZoneIslandRemoval::Always;
+            let mut island_area_min_nm2 = 10_000_000_000_000i64;
+            if let Some(fill) = z.find_child("fill") {
+                if fill
+                    .find_child("mode")
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                    == Some("hatch")
+                {
+                    return Err(FormatError::unsupported(
+                        "hatched copper zones are not represented",
+                    ));
+                }
+                if let Some(flag) = parse_yes_no_flag(fill) {
+                    filled = flag;
+                }
+                if let Some(tg) = fill
+                    .find_child("thermal_gap")
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                {
+                    thermal_gap_nm = parse_mm_to_nm(tg, false)?.max(0);
+                }
+                if let Some(tb) = fill
+                    .find_child("thermal_bridge_width")
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                {
+                    thermal_spoke_width_nm = parse_mm_to_nm(tb, false)?.max(0);
+                }
+                if let Some(irm) = fill
+                    .find_child("island_removal_mode")
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                {
+                    island_removal = match irm {
+                        "0" => ZoneIslandRemoval::Always,
+                        "1" => ZoneIslandRemoval::Never,
+                        "2" => ZoneIslandRemoval::AreaLimit,
+                        _ => {
+                            return Err(FormatError::unsupported(format!(
+                                "unsupported zone island removal mode: {irm}"
+                            )));
+                        }
+                    };
+                }
+                if let Some(iam) = fill
+                    .find_child("island_area_min")
+                    .and_then(|n| n.children().first())
+                    .and_then(|n| n.as_str())
+                {
+                    // island_area_min in mm^2 -> nm^2 (1e12).
+                    let nm2 = parse_decimal_scaled_i128(iam, 12)?;
+                    island_area_min_nm2 = i64::try_from(nm2.max(0)).unwrap_or(i64::MAX);
+                }
+            }
+
+            let mut fills_by_layer: HashMap<String, Vec<OutlinePolygon>> = HashMap::new();
+            for fp_node in z.find_children("filled_polygon") {
+                let Some(flayer) = node_layer_name(fp_node) else {
+                    continue;
+                };
+                if !layers.cu_set.contains(flayer) {
+                    continue;
+                }
+                let Some(pts_node) = fp_node.find_child("pts") else {
+                    continue;
+                };
+                let mut pts = Vec::new();
+                for xy in pts_node.find_children("xy") {
+                    pts.push(parse_xy_pair(xy)?);
+                }
+                let ring = simplify_ring(&pts);
+                if ring.len() >= 3
+                    && !is_collinear_ring(&ring, true)
+                    && geometry::is_valid_closed_ring(&ring)
+                {
+                    fills_by_layer
+                        .entry(flayer.to_owned())
+                        .or_default()
+                        .push(OutlinePolygon {
+                            outer: ring,
+                            holes: Vec::new(),
+                        });
+                }
+            }
+            let mut layer_fills = Vec::new();
+            if filled {
+                for l in &zlayers {
+                    if let Some(fpolys) = fills_by_layer.remove(l) {
+                        if !fpolys.is_empty() {
+                            layer_fills.push(ZoneLayerFill {
+                                layer: l.clone(),
+                                polygons: fpolys,
+                            });
+                        }
+                    }
+                }
+            }
+            if id == "00000000-0000-0000-0000-000000000000" {
+                id = uuid_v5(
+                    &UUID_NAMESPACE_URL,
+                    format!("kicad-route/zone/{}", zones.len()).as_bytes(),
+                );
+            }
+            zones.push(Zone {
+                id,
+                name: zname,
+                net,
+                layers: zlayers,
+                outer: polys[0].outer.clone(),
+                holes: polys[0].holes.clone(),
+                extra_polygons: if polys.len() > 1 {
+                    polys[1..].to_vec()
+                } else {
+                    Vec::new()
+                },
+                priority,
+                local_clearance_nm,
+                min_thickness_nm,
+                connection,
+                thermal_gap_nm,
+                thermal_spoke_width_nm,
+                island_removal,
+                island_area_min_nm2,
+                fill_mode: ZoneFillMode::Polygon,
+                filled,
+                refillable: true,
+                locked: is_locked_node(z),
+                layer_fills,
+            });
+        }
+    }
+
+    // Board graphics (gr_line, gr_arc, gr_circle, gr_rect, gr_poly)
+    for gr in root.children() {
+        let tag = gr.head().unwrap_or("");
+        if !matches!(
+            tag,
+            "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly" | "gr_curve" | "gr_bezier"
+        ) {
+            continue;
+        }
+        let Some(layer) = node_layer_name(gr) else {
+            continue;
+        };
+        if layer == "Margin" {
+            return Err(FormatError::unsupported(
+                "board Margin geometry is not represented",
+            ));
+        }
+        if layers.cu_set.contains(layer) {
+            if gr.find_child("solder_mask_opening").is_some() {
+                return Err(FormatError::unsupported(
+                    "board copper solder-mask openings are not represented",
+                ));
+            }
+            let net = net_table.resolve_net_node(gr)?;
+            for (id, shape) in parse_graphic_shape(gr, None, "board copper")? {
+                graphics.push(CopperGraphic {
+                    id,
+                    net,
+                    layer: layer.to_owned(),
+                    shape,
+                });
+            }
+        } else if is_copper_layer_name(layer) {
+            return Err(FormatError::unsupported(
+                "board copper on disabled layer is not represented",
+            ));
+        } else if is_mask_layer_name(layer) {
+            let exp_nm = gr
+                .find_child("solder_mask_margin")
+                .and_then(|n| n.children().first())
+                .and_then(|n| n.as_str())
+                .map(|s| parse_mm_to_nm(s, false))
+                .transpose()?
+                .unwrap_or(0)
+                .max(0);
+            let base_id = parse_uuid_node(gr)
+                .ok_or_else(|| FormatError::invalid("board mask graphic missing uuid"))?;
+            let extracted = parse_graphic_shape(gr, None, "board solder-mask")?;
+            let multi = extracted.len() > 1;
+            for (id, shape) in extracted {
+                mask_apertures.push(MaskAperture {
+                    id,
+                    net: None,
+                    group_id: multi.then(|| base_id.clone()),
+                    layer: layer.to_owned(),
+                    shape,
+                    expansion_nm: exp_nm,
+                });
+            }
+        }
+    }
+
+    // Canonical deterministic sorts matching tools/rust_engine_kicad.py
+    pads.sort_by(|a, b| (a.net, a.at, &a.id).cmp(&(b.net, b.at, &b.id)));
+    holes.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+    components.sort_by(|a, b| (&a.ref_des, &a.pad_numbers).cmp(&(&b.ref_des, &b.pad_numbers)));
+    tracks.sort_by(|a, b| {
+        (&a.layer, a.net, a.start, a.end, a.width_nm, a.locked, &a.id)
+            .cmp(&(&b.layer, b.net, b.start, b.end, b.width_nm, b.locked, &b.id))
+    });
+    vias.sort_by(|a, b| (a.net, a.at, &a.id).cmp(&(b.net, b.at, &b.id)));
+    rule_areas.sort_by(|a, b| a.id.cmp(&b.id));
+    zones.sort_by(|a, b| (-a.priority, a.net, &a.id).cmp(&(-b.priority, b.net, &b.id)));
+    graphics.sort_by(|a, b| (&a.layer, a.net, &a.id).cmp(&(&b.layer, b.net, &b.id)));
+    mask_apertures.sort_by(|a, b| (&a.layer, &a.id).cmp(&(&b.layer, &b.id)));
+
+    let mut nets: Vec<Net> = net_table
+        .by_code
+        .into_iter()
+        .map(|(id, name)| Net { id, name })
+        .collect();
+    nets.sort_by(|a, b| (a.id, &a.name).cmp(&(b.id, &b.name)));
+
+    if !pad_mask_expansions.is_empty() {
+        bds.pad_mask_expansion_nm = pad_mask_expansions;
+    }
+    if !pad_to_die_length_nm.is_empty() {
+        bds.pad_to_die_length_nm = pad_to_die_length_nm;
+    }
+
+    let project_rules = pro_bytes
+        .map(|b| {
+            std::str::from_utf8(b)
+                .map(str::to_owned)
+                .map_err(|e| FormatError::invalid(format!(".kicad_pro UTF-8 error: {e}")))
+        })
+        .transpose()?;
+    let custom_rules = dru_bytes
+        .map(|b| {
+            std::str::from_utf8(b)
+                .map(str::to_owned)
+                .map_err(|e| FormatError::invalid(format!(".kicad_dru UTF-8 error: {e}")))
+        })
+        .transpose()?;
+
+    let mut input = Input {
+        version: INPUT_VERSION,
+        source_id: sha256_hex(source_bytes),
+        layer: "F.Cu".to_owned(),
+        layers: layers.cu_layers,
+        bounds,
+        rules: Rules::omitted_sentinel(),
+        nets,
+        pads,
+        tracks,
+        vias,
+        rule_areas,
+        max_expansions: if options.max_expansions == 0 {
+            100_000
+        } else {
+            options.max_expansions
+        },
+        limits: Limits::default(),
+        holes,
+        board_outline,
+        graphics,
+        mask_apertures,
+        board_design_settings: Some(bds),
+        project_rules,
+        custom_rules,
+        effective_rules: None,
+        zones,
+        components,
+        stackup,
+        routing_options: None,
+    };
+
+    let centering_shift = center_exported_coordinates_if_needed(&mut input)?;
+    Ok(ExportResult {
+        input,
+        centering_shift,
+        has_copper_zones,
+        has_teardrops,
+    })
+}
+/// Extract only copper connectivity items (`cu_layers`, `nets`, `pads`, `tracks`, `vias`,
+/// `graphics`, `zones` with `filled_polygon`s) from a `.kicad_pcb` without running
+/// export-only prechecks (so `--nets` connectivity and refill verification work even when
+/// `export` fell back to Python for copper text or curved `Edge.Cuts`).
+pub struct CopperSnapshot {
+    pub layers: Vec<String>,
+    pub nets: Vec<Net>,
+    pub pads: Vec<Pad>,
+    pub tracks: Vec<Track>,
+    pub vias: Vec<Via>,
+    pub graphics: Vec<CopperGraphic>,
+    pub zones: Vec<Zone>,
+    pub teardrop_zones: Vec<(u32, String, Vec<ZoneLayerFill>)>,
+}
+
+pub fn parse_board_copper_snapshot(board_bytes: &[u8]) -> Result<CopperSnapshot, FormatError> {
+    let text = std::str::from_utf8(board_bytes)
+        .map_err(|e| FormatError::invalid(format!("board is not valid UTF-8: {e}")))?;
+    let root = parse_single_root(text, false)?;
+    let layers = parse_layers(&root)?;
+    let mut net_table = NetTable::new(&root)?;
+
+    let mut pads = Vec::new();
+    let mut tracks = Vec::new();
+    let mut vias = Vec::new();
+    let mut graphics = Vec::new();
+    let mut zones = Vec::new();
+    let mut teardrop_zones = Vec::new();
+
+    for fp in root.find_children("footprint") {
+        let (fp_at, fp_mdeg) = fp
+            .find_child("at")
+            .map(parse_at_node)
+            .transpose()?
+            .unwrap_or(([0, 0], 0));
+        let fp_ref = footprint_ref_des(fp);
+        for pad_node in fp.find_children("pad") {
+            let ch = pad_node.children();
+            if ch.len() < 3 {
+                continue;
+            }
+            let pad_num = ch[0].as_str().unwrap_or("");
+            let attrib = ch[1].as_str().unwrap_or("");
+            let pad_kind = ch[2].as_str().unwrap_or("");
+            if attrib == "np_thru_hole" {
+                continue;
+            }
+            let pad_net = net_table.resolve_net_node(pad_node)?;
+            let raw_layers: Vec<&str> = pad_node
+                .find_child("layers")
+                .map(|n| n.children().iter().filter_map(|c| c.as_str()).collect())
+                .unwrap_or_default();
+            let expanded_layers = expand_pad_layer_tokens(&raw_layers, &layers.cu_layers);
+            let pad_cu_layers: Vec<String> = layers
+                .cu_layers
+                .iter()
+                .filter(|l| expanded_layers.contains(l))
+                .cloned()
+                .collect();
+            if pad_cu_layers.is_empty() {
+                continue;
+            }
+            let Some(pad_id) = parse_uuid_node(pad_node) else {
+                continue;
+            };
+            let (local_at, pad_mdeg) = pad_node
+                .find_child("at")
+                .map(parse_at_node)
+                .transpose()?
+                .unwrap_or(([0, 0], 0));
+            let pad_at = transform_pt(local_at, fp_at, fp_mdeg);
+            let Some(size_node) = pad_node.find_child("size") else {
+                continue;
+            };
+            let size = parse_xy_pair(size_node)?;
+            let drill_parsed = parse_pad_drill(pad_node, pad_at, pad_mdeg)?;
+            let (drill, drill_offset) = match drill_parsed {
+                Some((ds, off)) => (Some(ds), off),
+                None => (None, [0, 0]),
+            };
+            let shape = parse_pad_shape_node(
+                pad_node,
+                attrib,
+                pad_kind,
+                size,
+                drill_offset,
+                pad_at,
+                pad_mdeg,
+                &pad_cu_layers,
+                false,
+                &fp_ref,
+                pad_num,
+            )?;
+            let zc = pad_node
+                .find_child("zone_connect")
+                .and_then(|n| n.children().first())
+                .and_then(|n| n.as_str())
+                .and_then(|s| parse_zone_connection_code(s).ok())
+                .unwrap_or(PadZoneConnection::Inherited);
+            pads.push(Pad {
+                id: pad_id,
+                net: pad_net,
+                at: pad_at,
+                shape,
+                drill,
+                layers: pad_cu_layers,
+                local_clearance_nm: None,
+                zone_connection: zc,
+                thermal_gap_nm: None,
+                thermal_spoke_width_nm: None,
+                thermal_spoke_angle_mdeg: None,
+                orientation_mdeg: pad_mdeg,
+                footprint_ref: (!fp_ref.is_empty()).then(|| fp_ref.clone()),
+                pad_number: (!pad_num.is_empty()).then(|| pad_num.to_owned()),
+                fromto_id: None,
+            });
+        }
+        for fp_g in fp.children() {
+            let tag = fp_g.head().unwrap_or("");
+            if !matches!(
+                tag,
+                "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly"
+            ) {
+                continue;
+            }
+            let Some(layer) = node_layer_name(fp_g) else {
+                continue;
+            };
+            if layers.cu_set.contains(layer) {
+                let net = net_table.resolve_net_node(fp_g)?;
+                for (id, shape) in
+                    parse_graphic_shape(fp_g, Some((fp_at, fp_mdeg)), "footprint copper")?
+                {
+                    graphics.push(CopperGraphic {
+                        id,
+                        net,
+                        layer: layer.to_owned(),
+                        shape,
+                    });
+                }
+            }
+        }
+    }
+
+    for seg in root.find_children("segment") {
+        let Some(layer) = node_layer_name(seg) else {
+            continue;
+        };
+        if !layers.cu_set.contains(layer) {
+            continue;
+        }
+        let net = net_table.resolve_net_node(seg)?;
+        let start = parse_xy_pair(
+            seg.find_child("start")
+                .ok_or_else(|| FormatError::invalid("segment missing start"))?,
+        )?;
+        let end = parse_xy_pair(
+            seg.find_child("end")
+                .ok_or_else(|| FormatError::invalid("segment missing end"))?,
+        )?;
+        let w_str = seg
+            .find_child("width")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+            .ok_or_else(|| FormatError::invalid("segment missing width"))?;
+        let width_nm = parse_mm_to_nm(w_str, false)?;
+        let id =
+            parse_uuid_node(seg).ok_or_else(|| FormatError::invalid("segment missing uuid"))?;
+        tracks.push(Track {
+            id,
+            net,
+            start,
+            end,
+            width_nm,
+            locked: is_locked_node(seg),
+            layer: layer.to_owned(),
+        });
+    }
+
+    for arc in root.find_children("arc") {
+        let Some(layer) = node_layer_name(arc) else {
+            continue;
+        };
+        if !layers.cu_set.contains(layer) {
+            continue;
+        }
+        let net = net_table.resolve_net_node(arc)?;
+        let start = parse_xy_pair(
+            arc.find_child("start")
+                .ok_or_else(|| FormatError::invalid("arc missing start"))?,
+        )?;
+        let mid = parse_xy_pair(
+            arc.find_child("mid")
+                .ok_or_else(|| FormatError::invalid("arc missing mid"))?,
+        )?;
+        let end = parse_xy_pair(
+            arc.find_child("end")
+                .ok_or_else(|| FormatError::invalid("arc missing end"))?,
+        )?;
+        let w_str = arc
+            .find_child("width")
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+            .ok_or_else(|| FormatError::invalid("arc missing width"))?;
+        let width_nm = parse_mm_to_nm(w_str, false)?;
+        let id = parse_uuid_node(arc).ok_or_else(|| FormatError::invalid("arc missing uuid"))?;
+        graphics.push(CopperGraphic {
+            id,
+            net,
+            layer: layer.to_owned(),
+            shape: GraphicShape::Arc {
+                start,
+                mid,
+                end,
+                width_nm,
+            },
+        });
+    }
+
+    for via_node in root.find_children("via") {
+        let net = net_table.resolve_net_node(via_node)?;
+        let mut via = parse_via_node(via_node, &layers.cu_layers, true, true)?;
+        via.net = net;
+        vias.push(via);
+    }
+
+    for z in root.find_children("zone") {
+        if z.find_child("keepout").is_some() {
+            continue;
+        }
+        let zlayers = expand_zone_layers(z, &layers.cu_layers, &layers.cu_set)?;
+        if zlayers.is_empty() {
+            continue;
+        }
+        let net = net_table.resolve_net_node(z)?;
+        let mut fills_by_layer: HashMap<String, Vec<OutlinePolygon>> = HashMap::new();
+        for fp_node in z.find_children("filled_polygon") {
+            let Some(flayer) = node_layer_name(fp_node) else {
+                continue;
+            };
+            if !layers.cu_set.contains(flayer) {
+                continue;
+            }
+            let Some(pts_node) = fp_node.find_child("pts") else {
+                continue;
+            };
+            let mut pts = Vec::new();
+            for xy in pts_node.find_children("xy") {
+                pts.push(parse_xy_pair(xy)?);
+            }
+            let ring = simplify_ring(&pts);
+            if ring.len() >= 3
+                && !is_collinear_ring(&ring, true)
+                && geometry::is_valid_closed_ring(&ring)
+            {
+                fills_by_layer
+                    .entry(flayer.to_owned())
+                    .or_default()
+                    .push(OutlinePolygon {
+                        outer: ring,
+                        holes: Vec::new(),
+                    });
+            }
+        }
+        let mut layer_fills = Vec::new();
+        for l in &zlayers {
+            if let Some(fpolys) = fills_by_layer.remove(l) {
+                if !fpolys.is_empty() {
+                    layer_fills.push(ZoneLayerFill {
+                        layer: l.clone(),
+                        polygons: fpolys,
+                    });
+                }
+            }
+        }
+        if z.find_child("teardrop").is_some() {
+            let net_name = net_table.by_code.get(&net).cloned().unwrap_or_default();
+            teardrop_zones.push((net, net_name, layer_fills));
+            continue;
+        }
+        let id =
+            parse_uuid_node(z).unwrap_or_else(|| "00000000-0000-0000-0000-000000000000".to_owned());
+        let outer = z
+            .find_child("polygon")
+            .and_then(|p| p.find_child("pts"))
+            .map(|pts| parse_pts_ring(pts, "zone"))
+            .transpose()?
+            .unwrap_or_else(|| vec![[0, 0], [1, 0], [0, 1]]);
+        let mut connection = ZoneConnection::Thermal;
+        if let Some(cp) = z.find_child("connect_pads") {
+            for sub in cp.children() {
+                if let Some(s) = sub.as_str() {
+                    connection = match s {
+                        "yes" => ZoneConnection::Solid,
+                        "no" => ZoneConnection::None,
+                        "thru_hole_only" => ZoneConnection::ThtThermal,
+                        _ => ZoneConnection::Thermal,
+                    };
+                }
+            }
+        }
+        zones.push(Zone {
+            id,
+            name: None,
+            net,
+            layers: zlayers,
+            outer,
+            holes: Vec::new(),
+            extra_polygons: Vec::new(),
+            priority: 0,
+            local_clearance_nm: 0,
+            min_thickness_nm: 0,
+            connection,
+            thermal_gap_nm: 0,
+            thermal_spoke_width_nm: 0,
+            island_removal: ZoneIslandRemoval::Always,
+            island_area_min_nm2: 10_000_000_000_000,
+            fill_mode: ZoneFillMode::Polygon,
+            filled: !layer_fills.is_empty(),
+            refillable: true,
+            locked: false,
+            layer_fills,
+        });
+    }
+
+    for gr in root.children() {
+        let tag = gr.head().unwrap_or("");
+        if !matches!(
+            tag,
+            "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly"
+        ) {
+            continue;
+        }
+        let Some(layer) = node_layer_name(gr) else {
+            continue;
+        };
+        if layers.cu_set.contains(layer) {
+            let net = net_table.resolve_net_node(gr)?;
+            for (id, shape) in parse_graphic_shape(gr, None, "board copper")? {
+                graphics.push(CopperGraphic {
+                    id,
+                    net,
+                    layer: layer.to_owned(),
+                    shape,
+                });
+            }
+        }
+    }
+
+    let mut nets: Vec<Net> = net_table
+        .by_code
+        .into_iter()
+        .map(|(id, name)| Net { id, name })
+        .collect();
+    nets.sort_by(|a, b| (a.id, &a.name).cmp(&(b.id, &b.name)));
+
+    Ok(CopperSnapshot {
+        layers: layers.cu_layers,
+        nets,
+        pads,
+        tracks,
+        vias,
+        graphics,
+        zones,
+        teardrop_zones,
+    })
+}
+
+/// Detect refill-generated teardrop zones on nets outside `selected_net_names`.
+pub fn detect_unselected_refill_teardrops(
+    saved_board_bytes: &[u8],
+    selected_net_names: &BTreeSet<String>,
+) -> Result<Vec<String>, FormatError> {
+    let snap = parse_board_copper_snapshot(saved_board_bytes)?;
+    let mut outside = BTreeSet::new();
+    for (_net_id, net_name, _fills) in snap.teardrop_zones {
+        if !net_name.is_empty() && !selected_net_names.contains(&net_name) {
+            outside.insert(net_name);
+        }
+    }
+    Ok(outside.into_iter().collect())
+}
+
+/// Extract measured zone fills and deterministic refill teardrops shifted by `shift`
+/// (from native board coordinates into the request's centered coordinate frame).
+pub fn extract_refilled_copper(
+    saved_board_bytes: &[u8],
+    shift: [i64; 2],
+) -> Result<RefilledCopperData, FormatError> {
+    let snap = parse_board_copper_snapshot(saved_board_bytes)?;
+    let shift_ring = |ring: &mut [Point]| {
+        for p in ring {
+            p[0] += shift[0];
+            p[1] += shift[1];
+        }
+    };
+    let mut zones: BTreeMap<String, Vec<ZoneLayerFill>> = BTreeMap::new();
+    for mut z in snap.zones {
+        for lf in &mut z.layer_fills {
+            for poly in &mut lf.polygons {
+                shift_ring(&mut poly.outer);
+                for h in &mut poly.holes {
+                    shift_ring(h);
+                }
+            }
+        }
+        zones.insert(z.id, z.layer_fills);
+    }
+    let mut teardrops: Vec<CopperGraphic> = Vec::new();
+    for (net, _name, mut fills) in snap.teardrop_zones {
+        for lf in &mut fills {
+            for poly in &mut lf.polygons {
+                shift_ring(&mut poly.outer);
+                for h in &mut poly.holes {
+                    shift_ring(h);
+                }
+                teardrops.push(CopperGraphic {
+                    id: String::new(),
+                    net,
+                    layer: lf.layer.clone(),
+                    shape: GraphicShape::Polygon {
+                        outer: poly.outer.clone(),
+                        holes: poly.holes.clone(),
+                        width_nm: 0,
+                        filled: true,
+                    },
+                });
+            }
+        }
+    }
+    teardrops.sort_by(|a, b| {
+        let (ao, ah) = match &a.shape {
+            GraphicShape::Polygon { outer, holes, .. } => (outer.as_slice(), holes.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        let (bo, bh) = match &b.shape {
+            GraphicShape::Polygon { outer, holes, .. } => (outer.as_slice(), holes.as_slice()),
+            _ => (&[][..], &[][..]),
+        };
+        (a.net, &a.layer, ao, ah).cmp(&(b.net, &b.layer, bo, bh))
+    });
+    for (index, item) in teardrops.iter_mut().enumerate() {
+        item.id = uuid_v5(
+            &UUID_NAMESPACE_OID,
+            format!("kicad-route/refill-teardrop/{index}").as_bytes(),
+        );
+    }
+    Ok(RefilledCopperData { zones, teardrops })
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            if ra < rb {
+                self.parent[rb] = ra;
+            } else {
+                self.parent[ra] = rb;
+            }
+        }
+    }
+}
+
+fn copper_components_by_uuid(
+    snap: &CopperSnapshot,
+) -> (HashMap<String, String>, HashMap<String, (String, usize)>) {
+    let net_name_map: HashMap<u32, String> =
+        snap.nets.iter().map(|n| (n.id, n.name.clone())).collect();
+    let mut item_nets: HashMap<String, String> = HashMap::new();
+    let mut per_net_items: HashMap<u32, Vec<(String, Copper<'_>, (Point, Point))>> = HashMap::new();
+
+    for p in &snap.pads {
+        if p.net == 0 {
+            continue;
+        }
+        let nname = net_name_map.get(&p.net).cloned().unwrap_or_default();
+        item_nets.insert(p.id.clone(), nname);
+        let c = Copper::Pad(p);
+        per_net_items
+            .entry(p.net)
+            .or_default()
+            .push((p.id.clone(), c, c.copper_bounds()));
+    }
+    for t in &snap.tracks {
+        if t.net == 0 {
+            continue;
+        }
+        let nname = net_name_map.get(&t.net).cloned().unwrap_or_default();
+        item_nets.insert(t.id.clone(), nname);
+        let c = Copper::Track(t);
+        per_net_items
+            .entry(t.net)
+            .or_default()
+            .push((t.id.clone(), c, c.copper_bounds()));
+    }
+    for v in &snap.vias {
+        if v.net == 0 {
+            continue;
+        }
+        let nname = net_name_map.get(&v.net).cloned().unwrap_or_default();
+        item_nets.insert(v.id.clone(), nname);
+        let c = Copper::Via(v);
+        per_net_items
+            .entry(v.net)
+            .or_default()
+            .push((v.id.clone(), c, c.copper_bounds()));
+    }
+    for g in &snap.graphics {
+        if g.net == 0 {
+            continue;
+        }
+        let nname = net_name_map.get(&g.net).cloned().unwrap_or_default();
+        item_nets.insert(g.id.clone(), nname);
+        let c = Copper::Graphic(g);
+        per_net_items
+            .entry(g.net)
+            .or_default()
+            .push((g.id.clone(), c, c.copper_bounds()));
+    }
+    for z in &snap.zones {
+        if z.net == 0 {
+            continue;
+        }
+        let nname = net_name_map.get(&z.net).cloned().unwrap_or_default();
+        item_nets.insert(z.id.clone(), nname);
+        for lf in &z.layer_fills {
+            if let Some(l_idx) = snap.layers.iter().position(|l| l == &lf.layer) {
+                for poly in &lf.polygons {
+                    let c = Copper::ZoneFill {
+                        layer_idx: l_idx,
+                        zone: z,
+                        poly,
+                    };
+                    per_net_items.entry(z.net).or_default().push((
+                        String::new(),
+                        c,
+                        c.copper_bounds(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut components: HashMap<String, (String, usize)> = HashMap::new();
+    let mut comp_offset = 0usize;
+    for (net_id, items) in per_net_items {
+        let nname = net_name_map.get(&net_id).cloned().unwrap_or_default();
+        let mut uf = UnionFind::new(items.len());
+        for i in 0..items.len() {
+            let (_, ci, (alo, ahi)) = items[i];
+            for j in (i + 1)..items.len() {
+                if uf.find(i) == uf.find(j) {
+                    continue;
+                }
+                let (_, cj, (blo, bhi)) = items[j];
+                if alo[0] <= bhi[0]
+                    && blo[0] <= ahi[0]
+                    && alo[1] <= bhi[1]
+                    && blo[1] <= ahi[1]
+                    && ci.touches(cj, &snap.layers, |_, _| true)
+                {
+                    uf.union(i, j);
+                }
+            }
+        }
+        for (i, (uid, _, _)) in items.iter().enumerate() {
+            if !uid.is_empty() {
+                components.insert(uid.clone(), (nname.clone(), comp_offset + uf.find(i)));
+            }
+        }
+        comp_offset += items.len();
+    }
+    (item_nets, components)
+}
+
+/// Pure-Rust parity with `tools/rust_engine_kicad.py::_verify_saved_connectivity`.
+/// Checks that full-board runs have zero open connections, and `--nets` partial runs
+/// preserve every previously connected unselected component while connecting all selected nets.
+pub fn verify_saved_connectivity(
+    before_board_bytes: &[u8],
+    saved_board_bytes: &[u8],
+    before_opens_by_uuid: &[(String, String)],
+    after_opens_by_uuid: &[(String, String)],
+    selected_names: Option<&BTreeSet<String>>,
+) -> Result<(), FormatError> {
+    let after_snap = parse_board_copper_snapshot(saved_board_bytes)?;
+    let (new_nets, new_groups) = copper_components_by_uuid(&after_snap);
+
+    let count_opens = |pairs: &[(String, String)],
+                       nets_map: &HashMap<String, String>|
+     -> Result<BTreeMap<String, usize>, FormatError> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for (u0, u1) in pairs {
+            let n0 = nets_map.get(u0);
+            let n1 = nets_map.get(u1);
+            match (n0, n1) {
+                (Some(a), Some(b)) if !a.is_empty() && a == b => {
+                    *counts.entry(a.clone()).or_insert(0) += 1;
+                }
+                _ => {
+                    return Err(FormatError::native_validation(
+                        "cannot identify the native net of an open connection",
+                    ));
+                }
+            }
+        }
+        Ok(counts)
+    };
+
+    let Some(selected) = selected_names else {
+        if !after_opens_by_uuid.is_empty() {
+            return Err(FormatError::native_validation(format!(
+                "native connectivity still has {} open connections",
+                after_opens_by_uuid.len()
+            )));
+        }
+        // Also verify pad connectivity per net in our copper union-find.
+        let mut pad_group: HashMap<u32, usize> = HashMap::new();
+        for p in &after_snap.pads {
+            if p.net == 0 {
+                continue;
+            }
+            if let Some((_, g)) = new_groups.get(&p.id) {
+                if let Some(&prev) = pad_group.get(&p.net) {
+                    if prev != *g {
+                        let net_label = after_snap
+                            .nets
+                            .iter()
+                            .find(|n| n.id == p.net)
+                            .map_or("", |n| n.name.as_str());
+                        return Err(FormatError::native_validation(format!(
+                            "native connectivity still has open connections on net {net_label:?}"
+                        )));
+                    }
+                } else {
+                    pad_group.insert(p.net, *g);
+                }
+            }
+        }
+        return Ok(());
+    };
+
+    let before_snap = parse_board_copper_snapshot(before_board_bytes)?;
+    let (old_nets, old_groups) = copper_components_by_uuid(&before_snap);
+    let before_opens = count_opens(before_opens_by_uuid, &old_nets)?;
+    let after_opens = count_opens(after_opens_by_uuid, &new_nets)?;
+
+    let saved_names: BTreeSet<String> = after_snap
+        .nets
+        .iter()
+        .filter(|n| n.id > 0)
+        .map(|n| n.name.clone())
+        .collect();
+    if !selected.is_subset(&saved_names) {
+        return Err(FormatError::native_validation(
+            "saved board is missing selected nets",
+        ));
+    }
+
+    for (name, &after_cnt) in &after_opens {
+        let before_cnt = before_opens.get(name).copied().unwrap_or(0);
+        if after_cnt > before_cnt && !selected.contains(name) {
+            return Err(FormatError::native_validation(format!(
+                "native DRC reports new open connections on excluded net {name}"
+            )));
+        }
+    }
+
+    // Group old items by (net_name, old_component_id), then verify all items in each old
+    // unselected component still map to a single component in `new_groups`.
+    let mut old_buckets: HashMap<(String, usize), Vec<String>> = HashMap::new();
+    for (uid, (net, comp)) in &old_groups {
+        if !selected.contains(net) {
+            old_buckets
+                .entry((net.clone(), *comp))
+                .or_default()
+                .push(uid.clone());
+        }
+    }
+    for ((net, _), uids) in old_buckets {
+        let mut target_comp: Option<usize> = None;
+        for uid in uids {
+            let Some((new_net, nc)) = new_groups.get(&uid) else {
+                return Err(FormatError::native_validation(format!(
+                    "native connectivity lost an original connection on {net}"
+                )));
+            };
+            if new_net != &net {
+                return Err(FormatError::native_validation(format!(
+                    "native connectivity lost an original connection on {net}"
+                )));
+            }
+            if let Some(prev) = target_comp {
+                if prev != *nc {
+                    return Err(FormatError::native_validation(format!(
+                        "native connectivity lost an original connection on {net}"
+                    )));
+                }
+            } else {
+                target_comp = Some(*nc);
+            }
+        }
+    }
+
+    for name in selected {
+        if after_opens.get(name).copied().unwrap_or(0) > 0 {
+            return Err(FormatError::native_validation(
+                "native DRC still reports open connections on selected nets",
+            ));
+        }
+    }
+    let mut sel_groups: HashMap<String, usize> = HashMap::new();
+    for p in &after_snap.pads {
+        if p.net == 0 {
+            continue;
+        }
+        let Some((net_name, grp)) = new_groups.get(&p.id) else {
+            continue;
+        };
+        if selected.contains(net_name) {
+            if let Some(&prev) = sel_groups.get(net_name) {
+                if prev != *grp {
+                    return Err(FormatError::native_validation(
+                        "native connectivity still has open connections on selected nets",
+                    ));
+                }
+            } else {
+                sel_groups.insert(net_name.clone(), *grp);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairConv {
+    UnderscorePN,
+    PlusMinus,
+    BarePN,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairRole {
+    Pos,
+    Neg,
+}
+
+fn classify_pair_name(name: &str) -> Option<(String, PairConv, PairRole)> {
+    let (prefix, leaf) = match name.rfind('/') {
+        Some(idx) => (&name[..=idx], &name[idx + 1..]),
+        None => ("", name),
+    };
+    if leaf.starts_with("Net-(") || name.starts_with("Net-(") {
+        return None;
+    }
+    for (suffix, conv, role) in [
+        ("_P", PairConv::UnderscorePN, PairRole::Pos),
+        ("_N", PairConv::UnderscorePN, PairRole::Neg),
+        ("+", PairConv::PlusMinus, PairRole::Pos),
+        ("-", PairConv::PlusMinus, PairRole::Neg),
+        ("P", PairConv::BarePN, PairRole::Pos),
+        ("N", PairConv::BarePN, PairRole::Neg),
+    ] {
+        if let Some(stem) = leaf.strip_suffix(suffix) {
+            if !stem.is_empty() {
+                return Some((format!("{prefix}{stem}"), conv, role));
+            }
+        }
+    }
+    None
+}
+
+/// Resolve differential-pair coupled nets matching KiCad `DpCoupledNet` suffix semantics
+/// (`_P`/`_N`, `+`/`-`, `P`/`N`).
+pub fn resolve_dp_coupled_nets(
+    nets: &[Net],
+    explicit_pairs: &[[String; 2]],
+    diff_pairs_auto: bool,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for pair in explicit_pairs {
+        out.insert(pair[0].clone());
+        out.insert(pair[1].clone());
+    }
+    if !diff_pairs_auto {
+        return out;
+    }
+    let mut groups: BTreeMap<(String, u8), (Option<&str>, Option<&str>)> = BTreeMap::new();
+    for n in nets {
+        if n.id == 0 {
+            continue;
+        }
+        if let Some((stem, conv, role)) = classify_pair_name(&n.name) {
+            let ck = match conv {
+                PairConv::UnderscorePN => 0u8,
+                PairConv::PlusMinus => 1u8,
+                PairConv::BarePN => 2u8,
+            };
+            let entry = groups.entry((stem, ck)).or_insert((None, None));
+            match role {
+                PairRole::Pos => entry.0 = Some(&n.name),
+                PairRole::Neg => entry.1 = Some(&n.name),
+            }
+        }
+    }
+    for (_, (p, n)) in groups {
+        if let (Some(pn), Some(nn)) = (p, n) {
+            out.insert(pn.to_owned());
+            out.insert(nn.to_owned());
+        }
+    }
+    out
+}
+
+/// Verify added track widths and via diameters/drills against resolved `EffectiveRules`
+/// and `DpCoupledNet` semantics.
+pub fn verify_added_copper_sizes(
+    input: &Input,
+    eff_rules: &EffectiveRules,
+    added_tracks: &[Track],
+    added_vias: &[Via],
+    routed_pairs: &[crate::model::RoutedPair],
+) -> Result<(), FormatError> {
+    let opts = input.routing_options.as_ref();
+    let explicit_pairs: &[[String; 2]] = opts.map_or(&[], |o| o.explicit_pairs.as_slice());
+    let diff_auto =
+        opts.is_some_and(|o| o.diff_pairs_mode == Some(crate::model::DiffPairsMode::Auto));
+    let coupled = resolve_dp_coupled_nets(&input.nets, explicit_pairs, diff_auto);
+    let mut pair_nets = BTreeSet::new();
+    for p in routed_pairs {
+        if explicit_pairs
+            .iter()
+            .any(|e| e[0] == p.pos_name && e[1] == p.neg_name)
+            || (diff_auto && coupled.contains(&p.pos_name) && coupled.contains(&p.neg_name))
+        {
+            pair_nets.insert(p.pos_net);
+            pair_nets.insert(p.neg_net);
+        }
+    }
+    let stack = input.active_layers();
+    for t in added_tracks {
+        let nr = eff_rules.net(t.net);
+        let floor = if pair_nets.contains(&t.net) && nr.diff_pair_width_nm > 0 {
+            nr.diff_pair_width_nm
+                .max(eff_rules.minimums.min_track_width_nm)
+        } else {
+            eff_rules
+                .track_width_for(t.net, &t.layer)
+                .map_err(|f| FormatError::native_validation(f.reason))?
+        };
+        if floor <= 0 {
+            return Err(FormatError::unsupported(format!(
+                "KiCad supplied no positive track width for net {}",
+                t.net
+            )));
+        }
+        if t.width_nm < floor {
+            return Err(FormatError::native_validation(format!(
+                "track {} width {} nm below netclass floor {} nm",
+                t.id, t.width_nm, floor
+            )));
+        }
+    }
+    for v in added_vias {
+        let s_idx = stack.iter().position(|l| l == &v.start_layer);
+        let e_idx = stack.iter().position(|l| l == &v.end_layer);
+        let span: &[String] = match (s_idx, e_idx) {
+            (Some(s), Some(e)) if s < e => &stack[s..=e],
+            _ => {
+                return Err(FormatError::invalid(format!(
+                    "via {} has invalid layer span {}..{}",
+                    v.id, v.start_layer, v.end_layer
+                )));
+            }
+        };
+        let (req_diam, req_drill) = eff_rules
+            .via_dims_for(v.net, v.kind == ViaKind::Micro, span)
+            .map_err(|f| FormatError::native_validation(f.reason))?;
+        let _ = DruItemKind::Via;
+        if req_diam <= 0 || req_drill <= 0 {
+            return Err(FormatError::unsupported(format!(
+                "KiCad supplied no positive via dimensions for net {}",
+                v.net
+            )));
+        }
+        if v.diameter_nm < req_diam {
+            return Err(FormatError::native_validation(format!(
+                "via {} diameter {} nm below netclass floor {} nm",
+                v.id, v.diameter_nm, req_diam
+            )));
+        }
+        if v.drill_nm < req_drill {
+            return Err(FormatError::native_validation(format!(
+                "via {} drill {} nm below netclass floor {} nm",
+                v.id, v.drill_nm, req_drill
+            )));
+        }
+    }
+    Ok(())
+}

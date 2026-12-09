@@ -1,4 +1,5 @@
 pub mod identity;
+pub mod kicad_format;
 pub use identity::{input_request_sha256, request_sha256};
 mod barrier_bound;
 mod budget;

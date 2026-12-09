@@ -1,0 +1,1003 @@
+use kicad_route_engine::{
+    kicad_format::{
+        apply::{
+            apply_edits_to_pcb_bytes, diff_violations, extract_unconnected_pairs,
+            generate_dru_probe, native_finding_key, parse_drc_report, verify_dru_probe_report,
+            NIL_UUID,
+        },
+        export::{
+            detect_board_has_copper_zones, detect_unselected_refill_teardrops, export_snapshot,
+            export_snapshot_from_bytes, extract_refilled_copper, resolve_dp_coupled_nets,
+            validate_native_pad_scalars, verify_added_copper_sizes, verify_saved_connectivity,
+            ExportOptions,
+        },
+        format_nm_as_mm, parse_mm_to_nm, parse_mm_to_nm_i128,
+        sexpr::{parse_single_root, read_bounded_regular},
+        sidecars::{
+            check_dru_framing, check_pro_framing, clear_drc_exclusions, equivalent_tables,
+            parse_json_object_no_dup_keys, relocated_footprint_table, resolve_sidecars,
+            same_library,
+        },
+        FallbackReason, FormatError, MAX_DOCUMENT_BYTES,
+    },
+    model::{
+        Input, Net, Output, Point, RoutingOptions, Shape, Status, Track, Via, ViaKind,
+        RESULT_VERSION,
+    },
+    rules::resolve_effective_rules,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn minimal_board_header() -> &'static str {
+    r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(general (thickness 1.6))
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(1 "F.Mask" user)
+		(3 "B.Mask" user)
+		(25 "Edge.Cuts" user)
+	)
+	(setup
+		(pad_to_mask_clearance 0.05)
+		(allow_soldermask_bridges_in_footprints no)
+		(tenting (front yes) (back yes))
+	)
+	(gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000001"))
+	(gr_line (start 40 0) (end 40 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000002"))
+	(gr_line (start 40 30) (end 0 30) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000003"))
+	(gr_line (start 0 30) (end 0 0) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-000000000004"))
+"#
+}
+
+#[test]
+fn decimal_nm_exact_i128_and_sexpr_roundtrip() {
+    assert_eq!(parse_mm_to_nm_i128("0.2032", true).unwrap(), 203_200);
+    assert_eq!(parse_mm_to_nm_i128("-129.54", true).unwrap(), -129_540_000);
+    assert_eq!(parse_mm_to_nm_i128("1.5e-3", true).unwrap(), 1_500);
+    assert_eq!(parse_mm_to_nm("0.000001", true).unwrap(), 1);
+    assert!(parse_mm_to_nm("0.0000005", true).is_err());
+    assert_eq!(parse_mm_to_nm("0.0000005", false).unwrap(), 1);
+    assert_eq!(format_nm_as_mm(203_200), "0.2032");
+    assert_eq!(format_nm_as_mm(-40_000_000), "-40");
+    assert_eq!(format_nm_as_mm(0), "0");
+
+    let sample = "(kicad_pcb (net \"#PWR01\") (property \"note\" \"a\\\"b\\nc\"))";
+    let root = parse_single_root(sample, false).unwrap();
+    assert_eq!(&sample[root.span.start..root.span.end], sample);
+    assert_eq!(
+        root.find_child("net").unwrap().children()[0].as_str(),
+        Some("#PWR01")
+    );
+    assert_eq!(
+        root.find_child("property").unwrap().children()[1].as_str(),
+        Some("a\"b\nc")
+    );
+    assert!(parse_single_root("(kicad_pcb (unclosed", false).is_err());
+    assert!(parse_single_root("(kicad_pcb \"unterminated)", false).is_err());
+
+    let tmp = TempDir::new("sexpr-bounded");
+    let big = tmp.path().join("big.kicad_pcb");
+    fs::write(&big, vec![b' '; MAX_DOCUMENT_BYTES + 1]).unwrap();
+    assert!(matches!(
+        read_bounded_regular(&big, MAX_DOCUMENT_BYTES, "big"),
+        Err(FormatError::AdmissionExceeded(_))
+    ));
+    assert!(matches!(
+        read_bounded_regular(tmp.path(), MAX_DOCUMENT_BYTES, "dir"),
+        Err(FormatError::Invalid(_))
+    ));
+}
+
+#[test]
+fn sidecars_framing_dup_json_drc_exclusions_and_fp_lib_table() {
+    let tmp = TempDir::new("sidecars");
+    let board = tmp.path().join("board.kicad_pcb");
+    fs::write(&board, format!("{})\n", minimal_board_header())).unwrap();
+    let pro = tmp.path().join("board.kicad_pro");
+    fs::write(
+        &pro,
+        r#"{"meta":{"version":3},"board":{"design_settings":{"drc_exclusions":["e1","e2"],"rules":{"min_track_width":0.2}}}}"#,
+    )
+    .unwrap();
+    let dru = tmp.path().join("board.kicad_dru");
+    fs::write(
+        &dru,
+        "(version 1)\n# normal comment\n(rule \"r\" (constraint clearance (min 0.2mm)))\n",
+    )
+    .unwrap();
+
+    let (pro_b, dru_b) = resolve_sidecars(&board, Some(&pro)).unwrap();
+    let cleared = clear_drc_exclusions(pro_b.as_deref().unwrap()).unwrap();
+    let cleared_val: serde_json::Value = serde_json::from_slice(&cleared).unwrap();
+    assert_eq!(
+        cleared_val["board"]["design_settings"]["drc_exclusions"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        cleared_val["board"]["design_settings"]["rules"]["min_track_width"],
+        serde_json::json!(0.2)
+    );
+    assert!(dru_b.is_some());
+
+    // Reject ${...} anywhere in .kicad_dru (even inside comments)
+    assert!(matches!(
+        check_dru_framing(b"(version 1)\n# ${PROJ_VAR}\n"),
+        Err(FormatError::Unsupported(_))
+    ));
+    assert!(matches!(
+        check_dru_framing(b"(version 2)\n"),
+        Err(FormatError::Unsupported(_))
+    ));
+    assert!(matches!(
+        check_dru_framing(b"(version 1\n"),
+        Err(FormatError::Invalid(_))
+    ));
+    assert!(matches!(
+        check_pro_framing(br#"{"meta":{"version":9}}"#),
+        Err(FormatError::Unsupported(_))
+    ));
+
+    // Reject duplicate JSON keys at any depth
+    assert!(parse_json_object_no_dup_keys(br#"{"a":1,"b":{"x":1,"x":2}}"#).is_err());
+    assert!(parse_json_object_no_dup_keys(br#"{"a":1,"b":{"x":1,"y":2}}"#).is_ok());
+
+    // Symlink-hop sidecar shadowing check
+    #[cfg(unix)]
+    {
+        let alias_dir = tmp.path().join("alias_dir");
+        fs::create_dir_all(&alias_dir).unwrap();
+        let alias_board = alias_dir.join("board.kicad_pcb");
+        std::os::unix::fs::symlink(&board, &alias_board).unwrap();
+        fs::write(alias_dir.join("board.kicad_pro"), b"{}").unwrap();
+        assert!(matches!(
+            resolve_sidecars(&alias_board, None),
+            Err(FormatError::Unsupported(_))
+        ));
+    }
+
+    // fp-lib-table relocation & .pretty equivalence
+    let src_proj = tmp.path().join("src_proj");
+    let dst_proj = tmp.path().join("dst_proj");
+    fs::create_dir_all(src_proj.join("libs.pretty")).unwrap();
+    fs::create_dir_all(dst_proj.join("libs.pretty")).unwrap();
+    fs::write(
+        src_proj.join("libs.pretty/R.kicad_mod"),
+        b"(footprint \"R\")",
+    )
+    .unwrap();
+    fs::write(
+        dst_proj.join("libs.pretty/R.kicad_mod"),
+        b"(footprint \"R\")",
+    )
+    .unwrap();
+    assert!(same_library(&src_proj.join("libs.pretty"), &dst_proj.join("libs.pretty")).unwrap());
+    let table_raw = b"(fp_lib_table\n  (version 7)\n  (lib (name \"Local\") (type \"KiCad\") (uri \"${KIPRJMOD}/libs.pretty\") (options \"\") (descr \"(uri fake)\"))\n)\n";
+    let relocated = relocated_footprint_table(table_raw, &src_proj, None).unwrap();
+    assert!(String::from_utf8_lossy(&relocated)
+        .contains(&src_proj.join("libs.pretty").display().to_string()));
+    assert!(equivalent_tables(table_raw, &src_proj, &relocated, &dst_proj).unwrap());
+}
+
+#[test]
+fn validate_native_pad_scalars_and_fallback_triggers() {
+    assert!(validate_native_pad_scalars(
+        br#"(kicad_pcb (property "note" "(pad x (size 0 1) (roundrect_rratio 9))"))"#
+    )
+    .is_ok());
+    assert!(validate_native_pad_scalars(
+        br#"(kicad_pcb (footprint "FP" (pad "1" smd rect (size 0 1))))"#
+    )
+    .is_err());
+    assert!(validate_native_pad_scalars(
+        br#"(kicad_pcb (footprint "FP" (pad "1" smd rect (size 2 1) (roundrect_rratio 0.6))))"#
+    )
+    .is_err());
+    assert!(matches!(
+        validate_native_pad_scalars(
+            br#"(kicad_pcb (footprint "FP" (pad "1" smd rect (size 2 1) (padstack))))"#
+        ),
+        Err(FormatError::Unsupported(_))
+    ));
+    assert!(matches!(
+        validate_native_pad_scalars(
+            br#"(kicad_pcb (footprint "FP" (pad "1" smd rect (size 2 1) (chamfer_ratio 0.2))))"#
+        ),
+        Err(FormatError::Unsupported(_))
+    ));
+
+    // Legacy (module ...) fallback
+    let legacy = b"(kicad_pcb (version 20171130) (module \"M\"))";
+    assert!(matches!(
+        export_snapshot_from_bytes(legacy, None, None, ExportOptions::default()),
+        Err(FormatError::Fallback(FallbackReason::LegacyModuleFormat, _))
+    ));
+
+    // Visible gr_text on copper fallback
+    let cu_text = format!(
+        "{}\t(gr_text \"LOGO\" (at 10 10 0) (layer \"F.Cu\") (uuid \"20000000-0000-4000-8000-000000000001\") (effects (font (size 1 1))))\n)\n",
+        minimal_board_header()
+    );
+    assert!(matches!(
+        export_snapshot_from_bytes(cu_text.as_bytes(), None, None, ExportOptions::default()),
+        Err(FormatError::Fallback(FallbackReason::CopperOrMaskText, _))
+    ));
+
+    // (gr_rect) on Edge.Cuts fallback
+    let rect_edge = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts") (uuid "20000000-0000-4000-8000-000000000002"))
+    )"#;
+    assert!(matches!(
+        export_snapshot_from_bytes(rect_edge.as_bytes(), None, None, ExportOptions::default()),
+        Err(FormatError::Fallback(
+            FallbackReason::EdgeCutsGraphicPrimitive,
+            _
+        ))
+    ));
+
+    // Footprint Edge.Cuts fallback
+    let fp_edge = format!(
+        "{}\t(footprint \"F\" (layer \"F.Cu\") (at 10 10) (uuid \"20000000-0000-4000-8000-000000000003\")\n\t\t(fp_line (start 0 0) (end 5 0) (layer \"Edge.Cuts\") (uuid \"20000000-0000-4000-8000-000000000004\"))\n\t)\n)\n",
+        minimal_board_header()
+    );
+    assert!(matches!(
+        export_snapshot_from_bytes(fp_edge.as_bytes(), None, None, ExportOptions::default()),
+        Err(FormatError::Fallback(FallbackReason::FootprintEdgeCuts, _))
+    ));
+
+    // Curved Edge.Cuts fallback
+    let arc_edge = r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+        (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+        (gr_arc (start 0 0) (mid 5 5) (end 10 0) (layer "Edge.Cuts") (uuid "20000000-0000-4000-8000-000000000005"))
+    )"#;
+    assert!(matches!(
+        export_snapshot_from_bytes(arc_edge.as_bytes(), None, None, ExportOptions::default()),
+        Err(FormatError::Fallback(
+            FallbackReason::ComplexEdgeCutsOutline,
+            _
+        ))
+    ));
+
+    // Unfilled copper zone triggers MissingZoneFills unless zones_refilled == true
+    let unfilled_zone = format!(
+        "{}\t(zone (net \"GND\") (layer \"F.Cu\") (uuid \"20000000-0000-4000-8000-000000000006\")\n\t\t(connect_pads (clearance 0.2))\n\t\t(min_thickness 0.2)\n\t\t(fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))\n\t\t(polygon (pts (xy 5 5) (xy 15 5) (xy 15 15) (xy 5 15)))\n\t)\n)\n",
+        minimal_board_header()
+    );
+    assert!(matches!(
+        export_snapshot_from_bytes(
+            unfilled_zone.as_bytes(),
+            None,
+            None,
+            ExportOptions::default()
+        ),
+        Err(FormatError::Fallback(FallbackReason::MissingZoneFills, _))
+    ));
+    let refilled_ok = export_snapshot_from_bytes(
+        unfilled_zone.as_bytes(),
+        None,
+        None,
+        ExportOptions {
+            max_expansions: 1000,
+            zones_refilled: true,
+        },
+    );
+    assert!(refilled_ok.is_ok());
+    assert!(refilled_ok.unwrap().has_copper_zones);
+}
+
+#[test]
+fn export_rotated_pads_roundrect_custom_keepouts_zones_and_centering() {
+    // Include 45 deg rotated rect, roundrect, oval, trapezoid, custom primitives, keepout,
+    // filled_polygon, jumper_pad_groups, and coordinates > 100mm requiring centering!
+    let pcb = r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(general (thickness 1.6))
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(1 "F.Mask" user)
+		(3 "B.Mask" user)
+		(25 "Edge.Cuts" user)
+	)
+	(setup (pad_to_mask_clearance 0.05) (tenting (front yes) (back yes)))
+	(gr_line (start 120 120) (end 160 120) (stroke (width 0.1)) (layer "Edge.Cuts") (uuid "30000000-0000-4000-8000-000000000001"))
+	(gr_line (start 160 120) (end 160 150) (stroke (width 0.1)) (layer "Edge.Cuts") (uuid "30000000-0000-4000-8000-000000000002"))
+	(gr_line (start 160 150) (end 120 150) (stroke (width 0.1)) (layer "Edge.Cuts") (uuid "30000000-0000-4000-8000-000000000003"))
+	(gr_line (start 120 150) (end 120 120) (stroke (width 0.1)) (layer "Edge.Cuts") (uuid "30000000-0000-4000-8000-000000000004"))
+	(footprint "U1" (layer "F.Cu") (at 130 135 45) (uuid "30000000-0000-4000-8000-000000000010")
+		(property "Reference" "U1" (at 0 0 0) (layer "F.SilkS") (uuid "30000000-0000-4000-8000-000000000011"))
+		(jumper_pad_groups ("1" "2"))
+		(pad "1" smd roundrect (at 0 0 45) (size 2 1) (roundrect_rratio 0.25) (layers "F.Cu" "F.Mask") (net "SIG") (uuid "30000000-0000-4000-8000-000000000012"))
+		(pad "2" smd oval (at 2 0 45) (size 2 1) (layers "F.Cu" "F.Mask") (net "SIG") (uuid "30000000-0000-4000-8000-000000000013"))
+		(pad "3" smd trapezoid (at 4 0 45) (size 2 1) (rect_delta 0.4 0) (layers "F.Cu" "F.Mask") (net "GND") (uuid "30000000-0000-4000-8000-000000000014"))
+		(pad "4" smd custom (at -2 0 30) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net "GND")
+			(options (clearance outline) (anchor circle))
+			(primitives
+				(gr_circle (center 0 0.3) (end 0.3 0.3) (width 0) (fill yes))
+				(gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 0 1)) (width 0) (fill yes))
+			)
+			(uuid "30000000-0000-4000-8000-000000000015"))
+	)
+	(zone (layer "F.Cu") (uuid "30000000-0000-4000-8000-000000000020")
+		(keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed))
+		(polygon (pts (xy 140 125) (xy 145 125) (xy 145 130) (xy 140 130)))
+	)
+	(zone (net "GND") (layer "B.Cu") (uuid "30000000-0000-4000-8000-000000000021")
+		(connect_pads (clearance 0.2))
+		(min_thickness 0.2)
+		(fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))
+		(polygon (pts (xy 122 122) (xy 158 122) (xy 158 148) (xy 122 148)))
+		(filled_polygon (layer "B.Cu") (pts (xy 122 122) (xy 158 122) (xy 158 148) (xy 122 148)))
+	)
+)"#;
+
+    let res =
+        export_snapshot_from_bytes(pcb.as_bytes(), None, None, ExportOptions::default()).unwrap();
+    assert_ne!(res.centering_shift, [0, 0]);
+    assert!(res.has_copper_zones);
+    assert!(detect_board_has_copper_zones(pcb.as_bytes()).unwrap());
+    let mut inp = res.input;
+    resolve_effective_rules(&mut inp).unwrap();
+    inp.validate().unwrap();
+
+    assert_eq!(inp.pads.len(), 4);
+    assert_eq!(inp.rule_areas.len(), 1);
+    assert_eq!(inp.zones.len(), 1);
+    assert_eq!(inp.zones[0].layer_fills.len(), 1);
+    assert_eq!(inp.components.len(), 1);
+    assert_eq!(inp.components[0].jumper_pad_groups.len(), 1);
+
+    // Check 45 deg roundrect pad 1 shape
+    let p1 = inp
+        .pads
+        .iter()
+        .find(|p| p.pad_number.as_deref() == Some("1"))
+        .unwrap();
+    assert!(matches!(
+        p1.shape,
+        Shape::ConvexPolygon {
+            radius_nm: 250_000,
+            ..
+        }
+    ));
+    let p2 = inp
+        .pads
+        .iter()
+        .find(|p| p.pad_number.as_deref() == Some("2"))
+        .unwrap();
+    assert!(matches!(
+        p2.shape,
+        Shape::Capsule {
+            width_nm: 1_000_000,
+            ..
+        }
+    ));
+    let p3 = inp
+        .pads
+        .iter()
+        .find(|p| p.pad_number.as_deref() == Some("3"))
+        .unwrap();
+    assert!(matches!(
+        p3.shape,
+        Shape::ConvexPolygon { radius_nm: 0, .. }
+    ));
+    let p4 = inp
+        .pads
+        .iter()
+        .find(|p| p.pad_number.as_deref() == Some("4"))
+        .unwrap();
+    assert!(matches!(p4.shape, Shape::Union { .. }));
+}
+
+#[test]
+fn connectivity_teardrops_dp_coupled_and_size_checks() {
+    let base_pcb = format!(
+        r#"{}	(footprint "J1" (layer "F.Cu") (at 10 10) (uuid "40000000-0000-4000-8000-000000000010")
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "USB_P") (uuid "40000000-0000-4000-8000-000000000011"))
+		(pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "USB_N") (uuid "40000000-0000-4000-8000-000000000012"))
+		(pad "3" smd rect (at 4 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "AUX") (uuid "40000000-0000-4000-8000-000000000013"))
+		(pad "4" smd rect (at 8 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "AUX") (uuid "40000000-0000-4000-8000-000000000014"))
+	)
+	(footprint "J2" (layer "F.Cu") (at 20 10) (uuid "40000000-0000-4000-8000-000000000020")
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "USB_P") (uuid "40000000-0000-4000-8000-000000000021"))
+		(pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "USB_N") (uuid "40000000-0000-4000-8000-000000000022"))
+	)
+	(segment (start 14 10) (end 18 10) (width 0.25) (layer "F.Cu") (net "AUX") (uuid "40000000-0000-4000-8000-000000000030"))
+)
+"#,
+        minimal_board_header()
+    );
+    let routed_pcb = base_pcb.replacen(
+        "\n)\n",
+        "\n\t(segment (start 10 10) (end 20 10) (width 0.25) (layer \"F.Cu\") (net \"USB_P\") (uuid \"40000000-0000-4000-8000-000000000031\"))\n\t(segment (start 12 10) (end 22 10) (width 0.25) (layer \"F.Cu\") (net \"USB_N\") (uuid \"40000000-0000-4000-8000-000000000032\"))\n)\n",
+        1,
+    );
+    let sel: BTreeSet<String> = ["USB_P".to_owned(), "USB_N".to_owned()]
+        .into_iter()
+        .collect();
+    // Selected nets are connected, unselected AUX preserves its single connected pair.
+    verify_saved_connectivity(
+        base_pcb.as_bytes(),
+        routed_pcb.as_bytes(),
+        &[],
+        &[],
+        Some(&sel),
+    )
+    .unwrap();
+
+    // If unselected AUX segment is removed, verify_saved_connectivity detects lost connection!
+    let broken_unselected = routed_pcb.replace(
+        "\t(segment (start 14 10) (end 18 10) (width 0.25) (layer \"F.Cu\") (net \"AUX\") (uuid \"40000000-0000-4000-8000-000000000030\"))\n",
+        "",
+    );
+    assert!(verify_saved_connectivity(
+        base_pcb.as_bytes(),
+        broken_unselected.as_bytes(),
+        &[],
+        &[],
+        Some(&sel),
+    )
+    .is_err());
+
+    // Teardrop zone on unselected net AUX
+    let with_teardrop = routed_pcb.replacen(
+        "\n)\n",
+        "\n\t(zone (net \"AUX\") (layer \"F.Cu\") (uuid \"40000000-0000-4000-8000-000000000040\") (teardrop (enabled yes)) (polygon (pts (xy 13 9) (xy 15 9) (xy 15 11) (xy 13 11))) (filled_polygon (layer \"F.Cu\") (pts (xy 13 9) (xy 15 9) (xy 15 11) (xy 13 11))))\n)\n",
+        1,
+    );
+    let outside = detect_unselected_refill_teardrops(with_teardrop.as_bytes(), &sel).unwrap();
+    assert_eq!(outside, vec!["AUX".to_owned()]);
+    let refilled =
+        extract_refilled_copper(with_teardrop.as_bytes(), [1_000_000, -1_000_000]).unwrap();
+    assert_eq!(refilled.teardrops.len(), 1);
+
+    // DpCoupledNet & size checks
+    let nets = vec![
+        Net {
+            id: 0,
+            name: "".into(),
+        },
+        Net {
+            id: 1,
+            name: "USB_P".into(),
+        },
+        Net {
+            id: 2,
+            name: "USB_N".into(),
+        },
+        Net {
+            id: 3,
+            name: "AUX".into(),
+        },
+    ];
+    let coupled = resolve_dp_coupled_nets(&nets, &[], true);
+    assert!(coupled.contains("USB_P") && coupled.contains("USB_N"));
+    assert!(!coupled.contains("AUX"));
+
+    let mut exp =
+        export_snapshot_from_bytes(base_pcb.as_bytes(), None, None, ExportOptions::default())
+            .unwrap();
+    exp.input.routing_options = Some(RoutingOptions {
+        diff_pairs_mode: Some(kicad_route_engine::model::DiffPairsMode::Auto),
+        ..Default::default()
+    });
+    let eff = resolve_effective_rules(&mut exp.input).unwrap();
+    let ok_track = Track {
+        id: "40000000-0000-4000-8000-000000000099".into(),
+        net: 3,
+        start: [14_000_000, 10_000_000],
+        end: [18_000_000, 10_000_000],
+        width_nm: 200_000,
+        locked: false,
+        layer: "F.Cu".into(),
+    };
+    assert!(verify_added_copper_sizes(&exp.input, &eff, &[ok_track], &[], &[]).is_ok());
+    let thin_track = Track {
+        id: "40000000-0000-4000-8000-000000000098".into(),
+        net: 3,
+        start: [14_000_000, 10_000_000],
+        end: [18_000_000, 10_000_000],
+        width_nm: 100_000,
+        locked: false,
+        layer: "F.Cu".into(),
+    };
+    assert!(verify_added_copper_sizes(&exp.input, &eff, &[thin_track], &[], &[]).is_err());
+}
+
+#[test]
+fn apply_edits_dru_probe_drc_parser_and_kicad_cli_roundtrip() {
+    let pcb = format!(
+        r#"{}	(footprint "R1" (layer "F.Cu") (at 10 10) (uuid "50000000-0000-4000-8000-000000000010")
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "SIG") (uuid "50000000-0000-4000-8000-000000000011"))
+	)
+	(footprint "R2" (layer "B.Cu") (at 20 10) (uuid "50000000-0000-4000-8000-000000000020")
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "B.Cu" "B.Mask") (net "SIG") (uuid "50000000-0000-4000-8000-000000000021"))
+	)
+)
+"#,
+        minimal_board_header()
+    );
+    let exp =
+        export_snapshot_from_bytes(pcb.as_bytes(), None, None, ExportOptions::default()).unwrap();
+    let req_bytes = serde_json::to_vec(&exp.input).unwrap();
+    let req_sha = sha256_hex(&req_bytes);
+    let sig_id = exp.input.nets.iter().find(|n| n.name == "SIG").unwrap().id;
+
+    let plan = Output {
+        diff_pairs: Vec::new(),
+        bus_groups: Vec::new(),
+        version: RESULT_VERSION,
+        request_sha256: Some(req_sha),
+        source_id: exp.input.source_id.clone(),
+        status: Status::Complete,
+        added_tracks: vec![
+            Track {
+                id: "50000000-0000-4000-8000-000000000101".into(),
+                net: sig_id,
+                start: [10_000_000, 10_000_000],
+                end: [15_000_000, 10_000_000],
+                width_nm: 250_000,
+                locked: false,
+                layer: "F.Cu".into(),
+            },
+            Track {
+                id: "50000000-0000-4000-8000-000000000102".into(),
+                net: sig_id,
+                start: [15_000_000, 10_000_000],
+                end: [20_000_000, 10_000_000],
+                width_nm: 250_000,
+                locked: false,
+                layer: "B.Cu".into(),
+            },
+        ],
+        added_vias: vec![Via {
+            id: "50000000-0000-4000-8000-000000000103".into(),
+            net: sig_id,
+            at: [15_000_000, 10_000_000],
+            diameter_nm: 600_000,
+            drill_nm: 300_000,
+            start_layer: "F.Cu".into(),
+            end_layer: "B.Cu".into(),
+            kind: ViaKind::Through,
+            locked: false,
+        }],
+        removed_track_ids: Vec::new(),
+        expanded_states: 1,
+        work_used: 1,
+        reason: None,
+    };
+
+    let applied = apply_edits_to_pcb_bytes(pcb.as_bytes(), &plan, &req_bytes).unwrap();
+    let applied_str = String::from_utf8(applied.bytes.clone()).unwrap();
+    // Original prefix before final ')' is preserved byte-for-byte
+    let orig_prefix_end = pcb.rfind(')').unwrap();
+    assert!(applied_str.starts_with(&pcb[..orig_prefix_end]));
+    assert!(applied_str.contains("50000000-0000-4000-8000-000000000101"));
+    assert!(applied_str.contains("50000000-0000-4000-8000-000000000103"));
+
+    // DRU probe unused positive net code check
+    let dru = b"(version 1)\n(rule \"min_clr\" (constraint clearance (min 0.2mm)))\n";
+    let probe = generate_dru_probe(&applied.bytes, dru, "test-salt").unwrap();
+    assert!(probe.unused_net_code >= 2);
+    assert!(String::from_utf8_lossy(&probe.board_bytes).contains(&probe.probe_track_uuid));
+
+    // Legacy net table board probe check: selects unused positive net code (e.g. 2 when 1 is used)
+    let legacy_pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+        (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+        (net 0 "")
+        (net 1 "SIG")
+    )"#;
+    let leg_probe = generate_dru_probe(legacy_pcb.as_bytes(), dru, "leg").unwrap();
+    assert_eq!(leg_probe.unused_net_code, 2);
+    assert!(String::from_utf8_lossy(&leg_probe.board_bytes)
+        .contains("(net 2 \"kicad_route_rule_check_"));
+
+    // Finding key & multiset diff check
+    let f1 = serde_json::json!({
+        "type": "text_height",
+        "severity": "warning",
+        "items": [
+            {"uuid": "11111111-1111-4111-8111-111111111111", "description": "Text"},
+            {"uuid": NIL_UUID, "description": "Rule Area on F.Cu", "pos": {"x": 1.0, "y": 2.0}}
+        ]
+    });
+    let f2 = serde_json::json!({
+        "type": "text_height",
+        "severity": "warning",
+        "items": [
+            {"uuid": "11111111-1111-4111-8111-111111111111", "description": "Text"},
+            {"uuid": NIL_UUID, "description": "Rule Area on F.Cu", "pos": {"x": 9.0, "y": 8.0}}
+        ]
+    });
+    assert_eq!(native_finding_key(&f1), native_finding_key(&f2));
+
+    let before_rep = parse_drc_report(
+        serde_json::json!({
+            "coordinate_units": "mm",
+            "violations": [f1],
+            "unconnected_items": []
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let after_rep = parse_drc_report(
+        serde_json::json!({
+            "coordinate_units": "mm",
+            "violations": [f2, {"type": "clearance", "severity": "error", "items": []}],
+            "unconnected_items": [{"items": [{"uuid": "a"}, {"uuid": "b"}]}]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    let diff = diff_violations(&before_rep, &after_rep);
+    assert_eq!(diff.len(), 1);
+    assert_eq!(
+        extract_unconnected_pairs(&after_rep).unwrap(),
+        vec![("a".into(), "b".into())]
+    );
+
+    // If kicad-cli is installed, round-trip both candidate and DRU probe through native DRC!
+    if Command::new("kicad-cli")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let tmp = TempDir::new("kicad-cli-roundtrip");
+        let cand_path = tmp.path().join("cand.kicad_pcb");
+        let cand_json = tmp.path().join("cand.json");
+        fs::write(&cand_path, &applied.bytes).unwrap();
+        let st = Command::new("kicad-cli")
+            .args([
+                "pcb",
+                "drc",
+                "--format",
+                "json",
+                "--severity-all",
+                "--all-track-errors",
+                "--units",
+                "mm",
+                "--output",
+            ])
+            .arg(&cand_json)
+            .arg(&cand_path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "kicad-cli drc failed on applied board");
+        let cand_rep = parse_drc_report(&fs::read(&cand_json).unwrap()).unwrap();
+        assert_eq!(cand_rep.unconnected_items.len(), 0);
+
+        let probe_pcb_path = tmp.path().join("probe.kicad_pcb");
+        let probe_dru_path = tmp.path().join("probe.kicad_dru");
+        let probe_json = tmp.path().join("probe.json");
+        fs::write(&probe_pcb_path, &probe.board_bytes).unwrap();
+        fs::write(&probe_dru_path, &probe.dru_bytes).unwrap();
+        let st2 = Command::new("kicad-cli")
+            .args([
+                "pcb",
+                "drc",
+                "--format",
+                "json",
+                "--severity-all",
+                "--all-track-errors",
+                "--units",
+                "mm",
+                "--output",
+            ])
+            .arg(&probe_json)
+            .arg(&probe_pcb_path)
+            .status()
+            .unwrap();
+        assert!(st2.success(), "kicad-cli drc failed on DRU probe board");
+        let probe_rep = parse_drc_report(&fs::read(&probe_json).unwrap()).unwrap();
+        verify_dru_probe_report(&probe_rep, &probe.marker, &probe.probe_track_uuid).unwrap();
+    }
+}
+
+fn ring_eq_up_to_cycle_rev(a: &[Point], b: &[Point]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.is_empty() {
+        return true;
+    }
+    let n = a.len();
+    for start in 0..n {
+        if (0..n).all(|i| a[i] == b[(start + i) % n])
+            || (0..n).all(|i| a[i] == b[(start + n - i) % n])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn pad_shape_within_1nm(a: &Shape, b: &Shape) -> bool {
+    let pt_close = |p: Point, q: Point| (p[0] - q[0]).abs() <= 1 && (p[1] - q[1]).abs() <= 1;
+    match (a, b) {
+        (Shape::Circle { radius_nm: r1 }, Shape::Circle { radius_nm: r2 }) => (r1 - r2).abs() <= 1,
+        (Shape::Rect { half_size_nm: h1 }, Shape::Rect { half_size_nm: h2 }) => pt_close(*h1, *h2),
+        (
+            Shape::RoundRect {
+                half_size_nm: h1,
+                radius_nm: r1,
+            },
+            Shape::RoundRect {
+                half_size_nm: h2,
+                radius_nm: r2,
+            },
+        ) => pt_close(*h1, *h2) && (r1 - r2).abs() <= 1,
+        (
+            Shape::BoxExact {
+                center_2x: c1,
+                half_size_2x: h1,
+                radius_2x: r1,
+            },
+            Shape::BoxExact {
+                center_2x: c2,
+                half_size_2x: h2,
+                radius_2x: r2,
+            },
+        ) => {
+            (c1[0] - c2[0]).abs() <= 2
+                && (c1[1] - c2[1]).abs() <= 2
+                && (h1[0] - h2[0]).abs() <= 2
+                && (h1[1] - h2[1]).abs() <= 2
+                && (r1 - r2).abs() <= 2
+        }
+        (
+            Shape::Capsule {
+                start_nm: s1,
+                end_nm: e1,
+                width_nm: w1,
+            },
+            Shape::Capsule {
+                start_nm: s2,
+                end_nm: e2,
+                width_nm: w2,
+            },
+        ) => {
+            (w1 - w2).abs() <= 1
+                && ((pt_close(*s1, *s2) && pt_close(*e1, *e2))
+                    || (pt_close(*s1, *e2) && pt_close(*e1, *s2)))
+        }
+        (
+            Shape::ConvexPolygon {
+                vertices: v1,
+                radius_nm: r1,
+            },
+            Shape::ConvexPolygon {
+                vertices: v2,
+                radius_nm: r2,
+            },
+        ) => {
+            (r1 - r2).abs() <= 1
+                && v1.len() == v2.len()
+                && v1.iter().zip(v2.iter()).all(|(p, q)| pt_close(*p, *q))
+        }
+        (Shape::Union { shapes: s1 }, Shape::Union { shapes: s2 }) => {
+            s1.len() == s2.len()
+                && s1
+                    .iter()
+                    .zip(s2.iter())
+                    .all(|(x, y)| pad_shape_within_1nm(x, y))
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn real_benchmark_boards_parity_and_fallbacks() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let bench_root = PathBuf::from(home).join(".local/share/agent-ee/krt-matched-20261109/boards");
+    if !bench_root.is_dir() {
+        return;
+    }
+
+    // Fallback-required boards
+    for (name, expected_reasons) in [
+        ("complex_hierarchy", vec![FallbackReason::CopperOrMaskText]),
+        ("flat_hierarchy", vec![FallbackReason::CopperOrMaskText]),
+        ("sonde_u", vec![FallbackReason::CopperOrMaskText]),
+        (
+            "stickhub",
+            vec![
+                FallbackReason::CopperOrMaskText,
+                FallbackReason::ComplexEdgeCutsOutline,
+            ],
+        ),
+    ] {
+        let pcb = bench_root
+            .join(name)
+            .join("route-in")
+            .join(format!("{name}.kicad_pcb"));
+        if !pcb.exists() {
+            continue;
+        }
+        let err = export_snapshot(&pcb, None, ExportOptions::default()).unwrap_err();
+        match err {
+            FormatError::Fallback(reason, _) => {
+                assert!(
+                    expected_reasons.contains(&reason),
+                    "{name}: unexpected fallback reason {reason:?}"
+                );
+            }
+            other => panic!("{name}: expected Fallback, got {other:?}"),
+        }
+    }
+
+    // Supported boards: esp_prog, tigard, esp32_devkit_lipo
+    let bridge_py = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/rust_engine_kicad.py");
+    let has_pcbnew = bridge_py.is_file()
+        && Command::new("python3")
+            .args(["-c", "import pcbnew"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+    for name in ["esp_prog", "tigard", "esp32_devkit_lipo"] {
+        let pcb = bench_root
+            .join(name)
+            .join("route-in")
+            .join(format!("{name}.kicad_pcb"));
+        if !pcb.exists() {
+            continue;
+        }
+        let res = export_snapshot(&pcb, None, ExportOptions::default())
+            .unwrap_or_else(|e| panic!("{name}: Rust export_snapshot failed: {e}"));
+        let mut rust_inp = res.input;
+        resolve_effective_rules(&mut rust_inp)
+            .unwrap_or_else(|e| panic!("{name}: resolve_effective_rules failed: {}", e.reason));
+        rust_inp
+            .validate()
+            .unwrap_or_else(|e| panic!("{name}: Rust Input::validate failed: {}", e.reason));
+
+        if has_pcbnew {
+            let tmp = TempDir::new(&format!("parity-{name}"));
+            let py_json = tmp.path().join("py.json");
+            let st = Command::new("python3")
+                .arg(&bridge_py)
+                .arg("export")
+                .arg(&pcb)
+                .arg(&py_json)
+                .status()
+                .unwrap();
+            assert!(st.success(), "{name}: python export failed");
+            let mut py_inp: Input = serde_json::from_slice(&fs::read(&py_json).unwrap()).unwrap();
+            resolve_effective_rules(&mut py_inp).unwrap();
+
+            assert_eq!(rust_inp.layers, py_inp.layers, "{name}: layers");
+            assert_eq!(rust_inp.bounds.min, py_inp.bounds.min, "{name}: bounds.min");
+            assert_eq!(rust_inp.bounds.max, py_inp.bounds.max, "{name}: bounds.max");
+            match (&rust_inp.board_outline, &py_inp.board_outline) {
+                (None, None) => {}
+                (Some(ro), Some(po)) => {
+                    assert_eq!(
+                        ro.polygons.len(),
+                        po.polygons.len(),
+                        "{name}: outline poly count"
+                    );
+                    for (rp, pp) in ro.polygons.iter().zip(po.polygons.iter()) {
+                        assert!(
+                            ring_eq_up_to_cycle_rev(&rp.outer, &pp.outer),
+                            "{name}: board_outline outer {:?} vs {:?}",
+                            rp.outer,
+                            pp.outer
+                        );
+                        assert_eq!(rp.holes.len(), pp.holes.len(), "{name}: outline holes len");
+                        for (rh, ph) in rp.holes.iter().zip(pp.holes.iter()) {
+                            assert!(ring_eq_up_to_cycle_rev(rh, ph), "{name}: outline hole");
+                        }
+                    }
+                }
+                _ => panic!("{name}: board_outline presence mismatch"),
+            }
+            assert_eq!(rust_inp.nets.len(), py_inp.nets.len(), "{name}: nets len");
+            for (rn, pn) in rust_inp.nets.iter().zip(py_inp.nets.iter()) {
+                assert_eq!((rn.id, &rn.name), (pn.id, &pn.name), "{name}: net");
+            }
+            assert_eq!(rust_inp.pads.len(), py_inp.pads.len(), "{name}: pads len");
+            for (rp, pp) in rust_inp.pads.iter().zip(py_inp.pads.iter()) {
+                assert_eq!(rp.id, pp.id, "{name}: pad id");
+                assert_eq!(rp.net, pp.net, "{name}: pad {} net", rp.id);
+                assert!(
+                    (rp.at[0] - pp.at[0]).abs() <= 1 && (rp.at[1] - pp.at[1]).abs() <= 1,
+                    "{name}: pad {} at {:?} vs {:?}",
+                    rp.id,
+                    rp.at,
+                    pp.at
+                );
+                let r_layers: BTreeSet<&str> = rp.layers.iter().map(String::as_str).collect();
+                let p_layers: BTreeSet<&str> = pp.layers.iter().map(String::as_str).collect();
+                assert_eq!(r_layers, p_layers, "{name}: pad {} layers", rp.id);
+                assert_eq!(rp.drill, pp.drill, "{name}: pad {} drill", rp.id);
+                assert_eq!(
+                    rp.local_clearance_nm, pp.local_clearance_nm,
+                    "{name}: pad {} local_clearance",
+                    rp.id
+                );
+                assert!(
+                    pad_shape_within_1nm(&rp.shape, &pp.shape),
+                    "{name}: pad {} shape {:?} vs {:?}",
+                    rp.id,
+                    rp.shape,
+                    pp.shape
+                );
+            }
+            assert_eq!(
+                rust_inp.holes.len(),
+                py_inp.holes.len(),
+                "{name}: holes len"
+            );
+            assert_eq!(
+                rust_inp.rule_areas.len(),
+                py_inp.rule_areas.len(),
+                "{name}: rule_areas len"
+            );
+            assert_eq!(
+                rust_inp.zones.len(),
+                py_inp.zones.len(),
+                "{name}: zones len"
+            );
+            assert_eq!(
+                rust_inp.graphics.len(),
+                py_inp.graphics.len(),
+                "{name}: graphics len"
+            );
+            assert_eq!(
+                rust_inp.mask_apertures.len(),
+                py_inp.mask_apertures.len(),
+                "{name}: mask_apertures len"
+            );
+            assert_eq!(
+                rust_inp.components.len(),
+                py_inp.components.len(),
+                "{name}: components len"
+            );
+        }
+    }
+}
