@@ -514,13 +514,38 @@ fn node_is_hidden_text(node: &SexprNode<'_>) -> bool {
 }
 
 fn node_layer_name<'a>(node: &'a SexprNode<'a>) -> Option<&'a str> {
-    node.find_child("layer")?.children().first()?.as_str()
+    if let Some(l) = node
+        .find_child("layer")
+        .and_then(|n| n.children().first()?.as_str())
+    {
+        return Some(l);
+    }
+    node.find_child("layers")?.children().first()?.as_str()
 }
 
-fn footprint_allows_soldermask_bridges(fp: &SexprNode<'_>, board_allows: bool) -> bool {
-    if board_allows {
-        return true;
+fn node_has_mask_layer(node: &SexprNode<'_>) -> bool {
+    if let Some(l) = node
+        .find_child("layer")
+        .and_then(|n| n.children().first())
+        .and_then(|n| n.as_str())
+    {
+        if is_mask_layer_name(l) {
+            return true;
+        }
     }
+    if let Some(ls) = node.find_child("layers") {
+        for c in ls.children() {
+            if let Some(s) = c.as_str() {
+                if is_mask_layer_name(s) || s == "*.Mask" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn footprint_allows_soldermask_bridges(fp: &SexprNode<'_>) -> bool {
     if let Some(attr) = fp.find_child("attr") {
         if attr
             .children()
@@ -544,11 +569,6 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
     if root.head() != Some("kicad_pcb") {
         return Err(FormatError::invalid("expected (kicad_pcb ...) root"));
     }
-    let board_allows_bridges = root
-        .find_child("setup")
-        .and_then(|s| s.find_child("allow_soldermask_bridges_in_footprints"))
-        .and_then(parse_yes_no_flag)
-        .unwrap_or(false);
 
     for child in root.children() {
         let tag = child.head().unwrap_or("");
@@ -559,14 +579,36 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                     "legacy (module ...) format requires Python/pcbnew export",
                 ));
             }
-            "gr_text" | "gr_text_box" => {
+            "gr_text" => {
                 if let Some(layer) = node_layer_name(child) {
                     if !node_is_hidden_text(child)
                         && (is_copper_layer_name(layer) || is_mask_layer_name(layer))
                     {
+                        if child.find_child("knockout").and_then(parse_yes_no_flag) == Some(true)
+                            || child.children().iter().any(|c| c.is_atom("knockout"))
+                        {
+                            return Err(FormatError::unsupported(
+                                "knockout text graphics are not represented",
+                            ));
+                        }
                         return Err(FormatError::fallback(
                             FallbackReason::CopperOrMaskText,
                             format!("visible {tag} on {layer} uses KiCad stroke font glyphs"),
+                        ));
+                    }
+                    if layer == "Edge.Cuts" {
+                        return Err(FormatError::fallback(
+                            FallbackReason::ComplexEdgeCutsOutline,
+                            "text on Edge.Cuts requires Python/pcbnew export",
+                        ));
+                    }
+                }
+            }
+            "gr_text_box" => {
+                if let Some(layer) = node_layer_name(child) {
+                    if is_copper_layer_name(layer) || is_mask_layer_name(layer) {
+                        return Err(FormatError::unsupported(
+                            "board text box graphics are not represented",
                         ));
                     }
                     if layer == "Edge.Cuts" {
@@ -592,22 +634,69 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                 ));
             }
             "footprint" => {
-                let allow_bridges =
-                    footprint_allows_soldermask_bridges(child, board_allows_bridges);
+                let allow_bridges = footprint_allows_soldermask_bridges(child);
                 for fp_child in child.children() {
                     let ft = fp_child.head().unwrap_or("");
                     match ft {
-                        "fp_text" | "fp_text_box" | "property" => {
+                        "property" => {
+                            if let Some(layer) = node_layer_name(fp_child) {
+                                if is_copper_layer_name(layer) {
+                                    return Err(FormatError::unsupported(
+                                        "footprint copper fields are not represented",
+                                    ));
+                                }
+                                if is_mask_layer_name(layer)
+                                    && !node_is_hidden_text(fp_child)
+                                    && !allow_bridges
+                                {
+                                    return Err(FormatError::unsupported(
+                                        "footprint solder-mask fields are not represented",
+                                    ));
+                                }
+                                if layer == "Edge.Cuts" {
+                                    return Err(FormatError::fallback(
+                                        FallbackReason::FootprintEdgeCuts,
+                                        "footprint text on Edge.Cuts requires Python/pcbnew export",
+                                    ));
+                                }
+                            }
+                        }
+                        "fp_text" => {
                             if let Some(layer) = node_layer_name(fp_child) {
                                 if !node_is_hidden_text(fp_child)
                                     && (is_copper_layer_name(layer)
                                         || (is_mask_layer_name(layer) && !allow_bridges))
                                 {
+                                    if fp_child.find_child("knockout").and_then(parse_yes_no_flag)
+                                        == Some(true)
+                                        || fp_child.children().iter().any(|c| c.is_atom("knockout"))
+                                    {
+                                        return Err(FormatError::unsupported(
+                                            "knockout text graphics are not represented",
+                                        ));
+                                    }
                                     return Err(FormatError::fallback(
                                         FallbackReason::CopperOrMaskText,
                                         format!(
                                             "visible footprint {ft} on {layer} requires Python/pcbnew export"
                                         ),
+                                    ));
+                                }
+                                if layer == "Edge.Cuts" {
+                                    return Err(FormatError::fallback(
+                                        FallbackReason::FootprintEdgeCuts,
+                                        "footprint text on Edge.Cuts requires Python/pcbnew export",
+                                    ));
+                                }
+                            }
+                        }
+                        "fp_text_box" => {
+                            if let Some(layer) = node_layer_name(fp_child) {
+                                if is_copper_layer_name(layer)
+                                    || (is_mask_layer_name(layer) && !allow_bridges)
+                                {
+                                    return Err(FormatError::unsupported(
+                                        "footprint text box graphics are not represented",
                                     ));
                                 }
                                 if layer == "Edge.Cuts" {
@@ -735,6 +824,13 @@ fn parse_layers(root: &SexprNode<'_>) -> Result<LayerInfo, FormatError> {
         has_b_mask,
         aliases,
     })
+}
+
+pub fn parse_stackup_from_bytes(board_bytes: &[u8]) -> Result<Vec<StackupLayer>, FormatError> {
+    let text = std::str::from_utf8(board_bytes)
+        .map_err(|e| FormatError::invalid(format!("board is not valid UTF-8: {e}")))?;
+    let root = parse_single_root(text, false)?;
+    parse_stackup(&root)
 }
 
 fn parse_stackup(root: &SexprNode<'_>) -> Result<Vec<StackupLayer>, FormatError> {
@@ -1950,8 +2046,16 @@ fn parse_graphic_shape(
             pt
         }
     };
-    let base_id = parse_uuid_node(node)
-        .ok_or_else(|| FormatError::invalid(format!("{context_label} {tag} missing uuid")))?;
+    let base_id = parse_uuid_node(node).unwrap_or_else(|| {
+        uuid_v5(
+            &UUID_NAMESPACE_URL,
+            format!(
+                "kicad-route/graphic/{context_label}/{tag}/{}",
+                node.span.start
+            )
+            .as_bytes(),
+        )
+    });
     let width_nm = parse_graphic_width(node)?;
     if width_nm < 0 {
         return Err(FormatError::unsupported(format!(
@@ -3032,6 +3136,225 @@ pub fn detect_board_has_copper_zones(board_bytes: &[u8]) -> Result<bool, FormatE
     Ok(false)
 }
 
+fn extract_footprint_jumper_groups(fp: &SexprNode<'_>, fp_pads: &[Pad]) -> Vec<(u32, Vec<String>)> {
+    let dup_jumpers = fp
+        .find_child("duplicate_pad_numbers_are_jumpers")
+        .and_then(parse_yes_no_flag)
+        .unwrap_or(false);
+    let mut custom_groups: Vec<Vec<String>> = Vec::new();
+    for jnode in fp.find_children("jumper_pad_groups") {
+        for g in jnode.children() {
+            if let Some(items) = g.as_list() {
+                let group: Vec<String> = items
+                    .iter()
+                    .filter_map(|c| c.as_str().map(str::to_owned))
+                    .collect();
+                if !group.is_empty() {
+                    custom_groups.push(group);
+                }
+            }
+        }
+    }
+    let mut out: Vec<(u32, Vec<String>)> = Vec::new();
+    if dup_jumpers || !custom_groups.is_empty() {
+        let mut by_num: BTreeMap<&str, Vec<&Pad>> = BTreeMap::new();
+        for p in fp_pads {
+            if p.net != 0 {
+                if let Some(num) = p.pad_number.as_deref() {
+                    by_num.entry(num).or_default().push(p);
+                }
+            }
+        }
+        let mut number_groups: Vec<Vec<String>> = Vec::new();
+        if dup_jumpers {
+            for &num in by_num.keys() {
+                number_groups.push(vec![num.to_owned()]);
+            }
+        }
+        number_groups.extend(custom_groups);
+        for nums in number_groups {
+            let mut by_net: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+            for num in nums {
+                if let Some(list) = by_num.get(num.as_str()) {
+                    for p in list {
+                        by_net.entry(p.net).or_default().push(p.id.clone());
+                    }
+                }
+            }
+            for (net_id, mut members) in by_net {
+                if members.len() > 1 {
+                    members.sort();
+                    members.dedup();
+                    if members.len() > 1 {
+                        out.push((net_id, members));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_rule_area_zone(
+    z: &SexprNode<'_>,
+    layers: &LayerInfo,
+    anonymous_ra_counts: &mut HashMap<String, usize>,
+) -> Result<Option<RuleArea>, FormatError> {
+    let zlayers = expand_zone_layers(z, &layers.cu_layers, &layers.cu_set)?;
+    if zlayers.is_empty() {
+        return Ok(None);
+    }
+    let poly_nodes: Vec<&SexprNode<'_>> = z.find_children("polygon").collect();
+    if poly_nodes.is_empty() {
+        return Err(FormatError::unsupported(
+            "rule area must have at least one outline polygon",
+        ));
+    }
+    let mut polys = Vec::with_capacity(poly_nodes.len());
+    for pn in poly_nodes {
+        let pts_node = pn
+            .find_child("pts")
+            .ok_or_else(|| FormatError::invalid("zone polygon missing pts"))?;
+        let outer = parse_pts_ring(pts_node, "rule area")?;
+        polys.push(OutlinePolygon {
+            outer,
+            holes: Vec::new(),
+        });
+    }
+    let zname = z
+        .find_child("name")
+        .and_then(|n| n.children().first())
+        .and_then(|n| n.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let id =
+        parse_uuid_node(z).unwrap_or_else(|| "00000000-0000-0000-0000-000000000000".to_owned());
+    if let Some(pl) = z.find_child("placement") {
+        if pl.find_child("enabled").and_then(parse_yes_no_flag) == Some(true) {
+            return Err(FormatError::unsupported(
+                "placement rule areas are not represented",
+            ));
+        }
+    }
+    let ko = z.find_child("keepout").unwrap();
+    let not_allowed = |field: &str| {
+        ko.find_child(field)
+            .and_then(|n| n.children().first())
+            .and_then(|n| n.as_str())
+            == Some("not_allowed")
+    };
+    let mut ra = RuleArea {
+        id,
+        name: zname,
+        layers: zlayers,
+        outer: polys[0].outer.clone(),
+        holes: polys[0].holes.clone(),
+        extra_polygons: if polys.len() > 1 {
+            polys[1..].to_vec()
+        } else {
+            Vec::new()
+        },
+        no_tracks: not_allowed("tracks"),
+        no_vias: not_allowed("vias"),
+        no_pads: not_allowed("pads"),
+        no_footprints: not_allowed("footprints"),
+        no_zone_fills: not_allowed("copperpour"),
+    };
+    if ra.id == "00000000-0000-0000-0000-000000000000" {
+        let shape_key = serde_json::to_string(&ra).unwrap_or_default();
+        let occ = anonymous_ra_counts.entry(shape_key.clone()).or_insert(0);
+        let occ_idx = *occ;
+        *occ += 1;
+        ra.id = uuid_v5(
+            &UUID_NAMESPACE_URL,
+            format!("kicad-route/rule-area/{occ_idx}/{shape_key}").as_bytes(),
+        );
+    }
+    Ok(Some(ra))
+}
+
+fn populate_netclass_assignments(
+    bds: &mut BoardDesignSettings,
+    pro_bytes: Option<&[u8]>,
+    nets: &[Net],
+    layers: &[String],
+    bounds: Bounds,
+) -> Result<(), FormatError> {
+    let Some(bytes) = pro_bytes else {
+        return Ok(());
+    };
+    let pro_text = std::str::from_utf8(bytes)
+        .map_err(|e| FormatError::invalid(format!(".kicad_pro UTF-8 error: {e}")))?;
+    let pro = parse_kicad_pro(bytes).map_err(|f| {
+        if f.status == crate::model::Status::Unsupported {
+            FormatError::unsupported(f.reason)
+        } else {
+            FormatError::invalid(f.reason)
+        }
+    })?;
+    let mut probe_input = Input {
+        version: INPUT_VERSION,
+        source_id: "0".repeat(64),
+        layer: "F.Cu".to_owned(),
+        layers: layers.to_vec(),
+        bounds,
+        rules: Rules::omitted_sentinel(),
+        nets: nets.to_vec(),
+        pads: Vec::new(),
+        tracks: Vec::new(),
+        vias: Vec::new(),
+        rule_areas: Vec::new(),
+        max_expansions: 100_000,
+        limits: Limits::default(),
+        holes: Vec::new(),
+        board_outline: None,
+        graphics: Vec::new(),
+        mask_apertures: Vec::new(),
+        board_design_settings: Some(bds.clone()),
+        project_rules: Some(pro_text.to_owned()),
+        custom_rules: None,
+        effective_rules: None,
+        zones: Vec::new(),
+        components: Vec::new(),
+        stackup: Vec::new(),
+        routing_options: None,
+    };
+    let eff = crate::rules::resolve_effective_rules(&mut probe_input).map_err(|f| {
+        if f.status == crate::model::Status::Unsupported {
+            FormatError::unsupported(f.reason)
+        } else {
+            FormatError::invalid(f.reason)
+        }
+    })?;
+    let has_patterns = !pro.patterns.is_empty();
+    let explicit_default = |net_name: &str| -> bool {
+        pro.assignments
+            .get(net_name)
+            .is_some_and(|v| v.iter().any(|c| c == "Default"))
+    };
+    let mut nc_assign: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for n in nets {
+        if n.id == 0 {
+            continue;
+        }
+        let raw_members = &eff.net(n.id).class_members;
+        let non_default: Vec<String> = raw_members
+            .iter()
+            .filter(|c| c.as_str() != "Default" || explicit_default(&n.name))
+            .cloned()
+            .collect();
+        if !non_default.is_empty() {
+            nc_assign.insert(n.name.clone(), non_default);
+        } else if has_patterns {
+            nc_assign.insert(n.name.clone(), vec!["Default".to_owned()]);
+        }
+    }
+    if !nc_assign.is_empty() {
+        bds.netclass_assignments = nc_assign;
+    }
+    Ok(())
+}
+
 pub fn export_snapshot(
     path: &Path,
     project_path: Option<&Path>,
@@ -3061,7 +3384,7 @@ pub fn export_snapshot_from_bytes(
 
     let layers = parse_layers(&root)?;
     let stackup = parse_stackup(&root)?;
-    let (mut bds, tent_front, tent_back, allow_bridges_in_fp) =
+    let (mut bds, tent_front, tent_back, _allow_bridges_in_fp) =
         parse_setup_settings(&root, &layers)?;
     apply_pro_to_bds(&mut bds, pro_bytes)?;
 
@@ -3105,6 +3428,7 @@ pub fn export_snapshot_from_bytes(
 
     let mut pad_mask_expansions: BTreeMap<String, i64> = BTreeMap::new();
     let mut pad_to_die_length_nm: BTreeMap<String, i64> = BTreeMap::new();
+    let mut anonymous_ra_counts: HashMap<String, usize> = HashMap::new();
 
     // Footprints
     for fp in root.find_children("footprint") {
@@ -3122,6 +3446,9 @@ pub fn export_snapshot_from_bytes(
                 return Err(FormatError::unsupported(
                     "footprint copper zones are not represented",
                 ));
+            }
+            if let Some(ra) = parse_rule_area_zone(fp_zone, &layers, &mut anonymous_ra_counts)? {
+                rule_areas.push(ra);
             }
         }
         let fp_clr = fp
@@ -3155,7 +3482,7 @@ pub fn export_snapshot_from_bytes(
             .transpose()?
             .unwrap_or(([0, 0], 0));
         let fp_ref = footprint_ref_des(fp);
-        let allow_bridges = footprint_allows_soldermask_bridges(fp, allow_bridges_in_fp);
+        let allow_bridges = footprint_allows_soldermask_bridges(fp);
 
         // Check fields (property) on copper or mask layers.
         for prop in fp.find_children("property") {
@@ -3460,11 +3787,19 @@ pub fn export_snapshot_from_bytes(
                 {
                     thermal_spoke_angle_mdeg = Some(parse_decimal_scaled_i128(ta, 3)? as i64);
                 } else {
-                    thermal_spoke_angle_mdeg = Some(if attrib == "thru_hole" {
-                        45_000
-                    } else {
-                        90_000
-                    });
+                    let custom_anchor_circle = pad_kind == "custom"
+                        && pad_node
+                            .find_child("options")
+                            .and_then(|o| o.find_child("anchor"))
+                            .and_then(|a| a.children().first())
+                            .and_then(|c| c.as_str())
+                            == Some("circle");
+                    thermal_spoke_angle_mdeg =
+                        Some(if pad_kind == "circle" || custom_anchor_circle {
+                            45_000
+                        } else {
+                            90_000
+                        });
                 }
                 orientation_mdeg = pad_mdeg;
             }
@@ -3517,59 +3852,12 @@ pub fn export_snapshot_from_bytes(
         }
 
         // Jumper pad groups
-        let dup_jumpers = fp
-            .find_child("duplicate_pad_numbers_are_jumpers")
-            .and_then(parse_yes_no_flag)
-            .unwrap_or(false);
-        let mut custom_groups: Vec<Vec<String>> = Vec::new();
-        for jnode in fp.find_children("jumper_pad_groups") {
-            for g in jnode.children() {
-                if let Some(items) = g.as_list() {
-                    let group: Vec<String> = items
-                        .iter()
-                        .filter_map(|c| c.as_str().map(str::to_owned))
-                        .collect();
-                    if !group.is_empty() {
-                        custom_groups.push(group);
-                    }
-                }
-            }
-        }
-        let mut jumper_pad_groups: Vec<Vec<String>> = Vec::new();
-        if dup_jumpers || !custom_groups.is_empty() {
-            let mut by_num: BTreeMap<&str, Vec<&Pad>> = BTreeMap::new();
-            for p in &pads[start_pad..] {
-                if p.net != 0 {
-                    if let Some(num) = p.pad_number.as_deref() {
-                        by_num.entry(num).or_default().push(p);
-                    }
-                }
-            }
-            let mut number_groups: Vec<Vec<String>> = Vec::new();
-            if dup_jumpers {
-                for &num in by_num.keys() {
-                    number_groups.push(vec![num.to_owned()]);
-                }
-            }
-            number_groups.extend(custom_groups);
-            for nums in number_groups {
-                let mut by_net: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-                for num in nums {
-                    if let Some(list) = by_num.get(num.as_str()) {
-                        for p in list {
-                            by_net.entry(p.net).or_default().push(p.id.clone());
-                        }
-                    }
-                }
-                for (_, mut members) in by_net {
-                    if members.len() > 1 {
-                        members.sort();
-                        jumper_pad_groups.push(members);
-                    }
-                }
-            }
-            jumper_pad_groups.sort();
-        }
+        let mut jumper_pad_groups: Vec<Vec<String>> =
+            extract_footprint_jumper_groups(fp, &pads[start_pad..])
+                .into_iter()
+                .map(|(_, members)| members)
+                .collect();
+        jumper_pad_groups.sort();
         if !fp_ref.is_empty() || !jumper_pad_groups.is_empty() {
             components.push(ComponentInfo {
                 ref_des: fp_ref,
@@ -3582,12 +3870,23 @@ pub fn export_snapshot_from_bytes(
             });
         }
 
-        // Footprint graphics (fp_line, fp_arc, fp_circle, fp_rect, fp_poly)
+        // Footprint graphics (fp_line, fp_arc, fp_circle, fp_rect, fp_poly + non-shape checks)
         for fp_g in fp.children() {
             let tag = fp_g.head().unwrap_or("");
             if !matches!(
                 tag,
-                "fp_line" | "fp_arc" | "fp_circle" | "fp_rect" | "fp_poly"
+                "fp_line"
+                    | "fp_arc"
+                    | "fp_circle"
+                    | "fp_rect"
+                    | "fp_poly"
+                    | "fp_curve"
+                    | "fp_bezier"
+                    | "fp_text_box"
+                    | "dimension"
+                    | "image"
+                    | "table"
+                    | "barcode"
             ) {
                 continue;
             }
@@ -3599,8 +3898,40 @@ pub fn export_snapshot_from_bytes(
                     "footprint Margin geometry is not represented",
                 ));
             }
+            if matches!(tag, "dimension" | "image" | "table" | "barcode") {
+                if layers.cu_set.contains(layer) {
+                    return Err(FormatError::unsupported(
+                        "footprint copper non-shape graphics are not represented",
+                    ));
+                } else if is_copper_layer_name(layer) {
+                    return Err(FormatError::unsupported(
+                        "footprint copper on disabled layer is not represented",
+                    ));
+                } else if is_mask_layer_name(layer) && !allow_bridges {
+                    return Err(FormatError::unsupported(
+                        "footprint solder-mask non-shape graphics are not represented",
+                    ));
+                }
+                continue;
+            }
+            if tag == "fp_text_box" {
+                if layers.cu_set.contains(layer) {
+                    return Err(FormatError::unsupported(
+                        "footprint copper text box graphics are not represented",
+                    ));
+                } else if is_copper_layer_name(layer) {
+                    return Err(FormatError::unsupported(
+                        "footprint copper on disabled layer is not represented",
+                    ));
+                } else if is_mask_layer_name(layer) && !allow_bridges {
+                    return Err(FormatError::unsupported(
+                        "footprint solder-mask text box graphics are not represented",
+                    ));
+                }
+                continue;
+            }
             if layers.cu_set.contains(layer) {
-                if fp_g.find_child("solder_mask_opening").is_some() {
+                if fp_g.find_child("solder_mask_opening").is_some() || node_has_mask_layer(fp_g) {
                     return Err(FormatError::unsupported(
                         "footprint copper solder-mask openings are not represented",
                     ));
@@ -3621,18 +3952,15 @@ pub fn export_snapshot_from_bytes(
                     "footprint copper on disabled layer is not represented",
                 ));
             } else if is_mask_layer_name(layer) && !allow_bridges {
-                let exp_nm = fp_g
-                    .find_child("solder_mask_margin")
-                    .and_then(|n| n.children().first())
-                    .and_then(|n| n.as_str())
-                    .map(|s| parse_mm_to_nm(s, false))
-                    .transpose()?
-                    .unwrap_or(0)
-                    .max(0);
-                let base_id = parse_uuid_node(fp_g)
-                    .ok_or_else(|| FormatError::invalid("footprint mask graphic missing uuid"))?;
+                let exp_nm = bds.solder_mask_expansion_nm.max(0);
                 let extracted =
                     parse_graphic_shape(fp_g, Some((fp_at, fp_mdeg)), "footprint solder-mask")?;
+                let base_id = parse_uuid_node(fp_g).unwrap_or_else(|| {
+                    extracted
+                        .first()
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_default()
+                });
                 let multi = extracted.len() > 1;
                 for (id, shape) in extracted {
                     mask_apertures.push(MaskAperture {
@@ -3745,26 +4073,30 @@ pub fn export_snapshot_from_bytes(
     }
 
     // Zones & Rule Areas
-    let mut anonymous_ra_counts: HashMap<String, usize> = HashMap::new();
     for z in root.find_children("zone") {
+        let is_ra = z.find_child("keepout").is_some();
+        if is_ra {
+            if let Some(ra) = parse_rule_area_zone(z, &layers, &mut anonymous_ra_counts)? {
+                rule_areas.push(ra);
+            }
+            continue;
+        }
         let zlayers = expand_zone_layers(z, &layers.cu_layers, &layers.cu_set)?;
         if zlayers.is_empty() {
             continue;
         }
-        let is_ra = z.find_child("keepout").is_some();
         let poly_nodes: Vec<&SexprNode<'_>> = z.find_children("polygon").collect();
         if poly_nodes.is_empty() {
-            return Err(FormatError::unsupported(format!(
-                "{} must have at least one outline polygon",
-                if is_ra { "rule area" } else { "copper zone" }
-            )));
+            return Err(FormatError::unsupported(
+                "copper zone must have at least one outline polygon",
+            ));
         }
         let mut polys = Vec::with_capacity(poly_nodes.len());
         for pn in poly_nodes {
             let pts_node = pn
                 .find_child("pts")
                 .ok_or_else(|| FormatError::invalid("zone polygon missing pts"))?;
-            let outer = parse_pts_ring(pts_node, if is_ra { "rule area" } else { "copper zone" })?;
+            let outer = parse_pts_ring(pts_node, "copper zone")?;
             polys.push(OutlinePolygon {
                 outer,
                 holes: Vec::new(),
@@ -3778,51 +4110,7 @@ pub fn export_snapshot_from_bytes(
             .map(str::to_owned);
         let mut id =
             parse_uuid_node(z).unwrap_or_else(|| "00000000-0000-0000-0000-000000000000".to_owned());
-
-        if is_ra {
-            if let Some(pl) = z.find_child("placement") {
-                if pl.find_child("enabled").and_then(parse_yes_no_flag) == Some(true) {
-                    return Err(FormatError::unsupported(
-                        "placement rule areas are not represented",
-                    ));
-                }
-            }
-            let ko = z.find_child("keepout").unwrap();
-            let not_allowed = |field: &str| {
-                ko.find_child(field)
-                    .and_then(|n| n.children().first())
-                    .and_then(|n| n.as_str())
-                    == Some("not_allowed")
-            };
-            let mut ra = RuleArea {
-                id: id.clone(),
-                name: zname,
-                layers: zlayers,
-                outer: polys[0].outer.clone(),
-                holes: polys[0].holes.clone(),
-                extra_polygons: if polys.len() > 1 {
-                    polys[1..].to_vec()
-                } else {
-                    Vec::new()
-                },
-                no_tracks: not_allowed("tracks"),
-                no_vias: not_allowed("vias"),
-                no_pads: not_allowed("pads"),
-                no_footprints: not_allowed("footprints"),
-                no_zone_fills: not_allowed("copperpour"),
-            };
-            if ra.id == "00000000-0000-0000-0000-000000000000" {
-                let shape_key = serde_json::to_string(&ra).unwrap_or_default();
-                let occ = anonymous_ra_counts.entry(shape_key.clone()).or_insert(0);
-                let occ_idx = *occ;
-                *occ += 1;
-                ra.id = uuid_v5(
-                    &UUID_NAMESPACE_URL,
-                    format!("kicad-route/rule-area/{occ_idx}/{shape_key}").as_bytes(),
-                );
-            }
-            rule_areas.push(ra);
-        } else {
+        {
             let net = net_table.resolve_net_node(z)?;
             let priority = z
                 .find_child("priority")
@@ -3993,12 +4281,23 @@ pub fn export_snapshot_from_bytes(
         }
     }
 
-    // Board graphics (gr_line, gr_arc, gr_circle, gr_rect, gr_poly)
+    // Board graphics (gr_line, gr_arc, gr_circle, gr_rect, gr_poly + non-shape checks)
     for gr in root.children() {
         let tag = gr.head().unwrap_or("");
         if !matches!(
             tag,
-            "gr_line" | "gr_arc" | "gr_circle" | "gr_rect" | "gr_poly" | "gr_curve" | "gr_bezier"
+            "gr_line"
+                | "gr_arc"
+                | "gr_circle"
+                | "gr_rect"
+                | "gr_poly"
+                | "gr_curve"
+                | "gr_bezier"
+                | "gr_text_box"
+                | "dimension"
+                | "image"
+                | "table"
+                | "barcode"
         ) {
             continue;
         }
@@ -4010,8 +4309,40 @@ pub fn export_snapshot_from_bytes(
                 "board Margin geometry is not represented",
             ));
         }
+        if matches!(tag, "dimension" | "image" | "table" | "barcode") {
+            if layers.cu_set.contains(layer) {
+                return Err(FormatError::unsupported(
+                    "board copper non-shape graphics are not represented",
+                ));
+            } else if is_copper_layer_name(layer) {
+                return Err(FormatError::unsupported(
+                    "board copper on disabled layer is not represented",
+                ));
+            } else if is_mask_layer_name(layer) {
+                return Err(FormatError::unsupported(
+                    "board solder-mask non-shape graphics are not represented",
+                ));
+            }
+            continue;
+        }
+        if tag == "gr_text_box" {
+            if layers.cu_set.contains(layer) {
+                return Err(FormatError::unsupported(
+                    "board copper text box graphics are not represented",
+                ));
+            } else if is_copper_layer_name(layer) {
+                return Err(FormatError::unsupported(
+                    "board copper on disabled layer is not represented",
+                ));
+            } else if is_mask_layer_name(layer) {
+                return Err(FormatError::unsupported(
+                    "board solder-mask text box graphics are not represented",
+                ));
+            }
+            continue;
+        }
         if layers.cu_set.contains(layer) {
-            if gr.find_child("solder_mask_opening").is_some() {
+            if gr.find_child("solder_mask_opening").is_some() || node_has_mask_layer(gr) {
                 return Err(FormatError::unsupported(
                     "board copper solder-mask openings are not represented",
                 ));
@@ -4030,17 +4361,14 @@ pub fn export_snapshot_from_bytes(
                 "board copper on disabled layer is not represented",
             ));
         } else if is_mask_layer_name(layer) {
-            let exp_nm = gr
-                .find_child("solder_mask_margin")
-                .and_then(|n| n.children().first())
-                .and_then(|n| n.as_str())
-                .map(|s| parse_mm_to_nm(s, false))
-                .transpose()?
-                .unwrap_or(0)
-                .max(0);
-            let base_id = parse_uuid_node(gr)
-                .ok_or_else(|| FormatError::invalid("board mask graphic missing uuid"))?;
+            let exp_nm = bds.solder_mask_expansion_nm.max(0);
             let extracted = parse_graphic_shape(gr, None, "board solder-mask")?;
+            let base_id = parse_uuid_node(gr).unwrap_or_else(|| {
+                extracted
+                    .first()
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_default()
+            });
             let multi = extracted.len() > 1;
             for (id, shape) in extracted {
                 mask_apertures.push(MaskAperture {
@@ -4082,6 +4410,7 @@ pub fn export_snapshot_from_bytes(
     if !pad_to_die_length_nm.is_empty() {
         bds.pad_to_die_length_nm = pad_to_die_length_nm;
     }
+    populate_netclass_assignments(&mut bds, pro_bytes, &nets, &layers.cu_layers, bounds)?;
 
     let project_rules = pro_bytes
         .map(|b| {
@@ -4151,6 +4480,7 @@ pub struct CopperSnapshot {
     pub graphics: Vec<CopperGraphic>,
     pub zones: Vec<Zone>,
     pub teardrop_zones: Vec<(u32, String, Vec<ZoneLayerFill>)>,
+    pub jumper_pad_id_groups: Vec<(u32, Vec<String>)>,
 }
 
 pub fn parse_board_copper_snapshot(board_bytes: &[u8]) -> Result<CopperSnapshot, FormatError> {
@@ -4166,6 +4496,7 @@ pub fn parse_board_copper_snapshot(board_bytes: &[u8]) -> Result<CopperSnapshot,
     let mut graphics = Vec::new();
     let mut zones = Vec::new();
     let mut teardrop_zones = Vec::new();
+    let mut jumper_pad_id_groups = Vec::new();
 
     for fp in root.find_children("footprint") {
         let (fp_at, fp_mdeg) = fp
@@ -4174,6 +4505,7 @@ pub fn parse_board_copper_snapshot(board_bytes: &[u8]) -> Result<CopperSnapshot,
             .transpose()?
             .unwrap_or(([0, 0], 0));
         let fp_ref = footprint_ref_des(fp);
+        let start_pad = pads.len();
         for pad_node in fp.find_children("pad") {
             let ch = pad_node.children();
             if ch.len() < 3 {
@@ -4255,6 +4587,7 @@ pub fn parse_board_copper_snapshot(board_bytes: &[u8]) -> Result<CopperSnapshot,
                 fromto_id: None,
             });
         }
+        jumper_pad_id_groups.extend(extract_footprint_jumper_groups(fp, &pads[start_pad..]));
         for fp_g in fp.children() {
             let tag = fp_g.head().unwrap_or("");
             if !matches!(
@@ -4503,6 +4836,7 @@ pub fn parse_board_copper_snapshot(board_bytes: &[u8]) -> Result<CopperSnapshot,
         graphics,
         zones,
         teardrop_zones,
+        jumper_pad_id_groups,
     })
 }
 
@@ -4626,6 +4960,8 @@ fn copper_components_by_uuid(
     let mut item_nets: HashMap<String, String> = HashMap::new();
     let mut per_net_items: HashMap<u32, Vec<(String, Copper<'_>, (Point, Point))>> = HashMap::new();
 
+    let mut per_net_pad_idx: HashMap<u32, HashMap<String, usize>> = HashMap::new();
+
     for p in &snap.pads {
         if p.net == 0 {
             continue;
@@ -4633,10 +4969,13 @@ fn copper_components_by_uuid(
         let nname = net_name_map.get(&p.net).cloned().unwrap_or_default();
         item_nets.insert(p.id.clone(), nname);
         let c = Copper::Pad(p);
-        per_net_items
+        let list = per_net_items.entry(p.net).or_default();
+        let idx = list.len();
+        list.push((p.id.clone(), c, c.copper_bounds()));
+        per_net_pad_idx
             .entry(p.net)
             .or_default()
-            .push((p.id.clone(), c, c.copper_bounds()));
+            .insert(p.id.clone(), idx);
     }
     for t in &snap.tracks {
         if t.net == 0 {
@@ -4703,6 +5042,23 @@ fn copper_components_by_uuid(
     for (net_id, items) in per_net_items {
         let nname = net_name_map.get(&net_id).cloned().unwrap_or_default();
         let mut uf = UnionFind::new(items.len());
+        if let Some(pad_idx_map) = per_net_pad_idx.get(&net_id) {
+            for (g_net, members) in &snap.jumper_pad_id_groups {
+                if *g_net != net_id {
+                    continue;
+                }
+                let mut first: Option<usize> = None;
+                for pid in members {
+                    if let Some(&idx) = pad_idx_map.get(pid) {
+                        if let Some(root_idx) = first {
+                            uf.union(root_idx, idx);
+                        } else {
+                            first = Some(idx);
+                        }
+                    }
+                }
+            }
+        }
         for i in 0..items.len() {
             let (_, ci, (alo, ahi)) = items[i];
             for j in (i + 1)..items.len() {

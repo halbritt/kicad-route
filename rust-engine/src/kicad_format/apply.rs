@@ -68,48 +68,6 @@ fn escape_sexpr_str(s: &str) -> String {
     out
 }
 
-fn net_matches_filter_token(pattern: &str, net_name: &str) -> bool {
-    fn fnmatch_case(pat: &[char], text: &[char]) -> bool {
-        let (mut pi, mut ti) = (0usize, 0usize);
-        let mut star_pi: Option<usize> = None;
-        let mut match_ti = 0usize;
-        while ti < text.len() {
-            if pi < pat.len() && pat[pi] == '*' {
-                star_pi = Some(pi);
-                match_ti = ti;
-                pi += 1;
-            } else if pi < pat.len() && (pat[pi] == '?' || pat[pi] == text[ti]) {
-                pi += 1;
-                ti += 1;
-            } else if let Some(sp) = star_pi {
-                pi = sp + 1;
-                match_ti += 1;
-                ti = match_ti;
-            } else {
-                return false;
-            }
-        }
-        while pi < pat.len() && pat[pi] == '*' {
-            pi += 1;
-        }
-        pi == pat.len()
-    }
-    let pat_chars: Vec<char> = pattern.chars().collect();
-    let name_chars: Vec<char> = net_name.chars().collect();
-    if fnmatch_case(&pat_chars, &name_chars) {
-        return true;
-    }
-    if !pattern.contains('/') {
-        if let Some((_, leaf)) = net_name.rsplit_once('/') {
-            let leaf_chars: Vec<char> = leaf.chars().collect();
-            if fnmatch_case(&pat_chars, &leaf_chars) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 pub fn selected_net_codes(
     names: &BTreeMap<u32, String>,
     options: Option<&RoutingOptions>,
@@ -120,51 +78,57 @@ pub fn selected_net_codes(
     if opts.net_filters.is_empty() {
         return Ok(None);
     }
-    let mut positive: BTreeSet<u32> = BTreeSet::new();
-    let mut negative: BTreeSet<u32> = BTreeSet::new();
-    let mut has_inclusion = false;
-    for token in &opts.net_filters {
-        if token.is_empty() || token == "!" {
-            return Err(FormatError::invalid(
-                "expected request net_filters requires nonempty patterns",
-            ));
-        }
-        let excludes = token.starts_with('!');
-        let body = token.strip_prefix('!').unwrap_or(token);
-        let pattern = body.strip_prefix("\\!").unwrap_or(body);
-        let matches: BTreeSet<u32> = names
+    let mut nets = vec![crate::model::Net {
+        id: 0,
+        name: String::new(),
+    }];
+    nets.extend(
+        names
             .iter()
-            .filter(|(&code, name)| code > 0 && net_matches_filter_token(pattern, name))
-            .map(|(&code, _)| code)
-            .collect();
-        if excludes {
-            if matches.is_empty()
-                && names
-                    .iter()
-                    .any(|(&c, name)| c > 0 && net_matches_filter_token(token, name))
-            {
-                return Err(FormatError::invalid(format!(
-                    "ambiguous --nets exclusion {token:?}; escape the literal leading !"
-                )));
-            }
-            negative.extend(matches);
-        } else {
-            has_inclusion = true;
-            positive.extend(matches);
-        }
-    }
-    let base: BTreeSet<u32> = if has_inclusion {
-        positive
-    } else {
-        names.keys().copied().filter(|&c| c > 0).collect()
+            .filter(|(&id, _)| id != 0)
+            .map(|(&id, name)| crate::model::Net {
+                id,
+                name: name.clone(),
+            }),
+    );
+    let probe = Input {
+        version: crate::model::INPUT_VERSION,
+        source_id: "0".repeat(64),
+        layer: "F.Cu".to_owned(),
+        layers: vec!["F.Cu".to_owned()],
+        bounds: crate::model::Bounds {
+            min: [0, 0],
+            max: [1_000_000, 1_000_000],
+        },
+        rules: crate::model::Rules::omitted_sentinel(),
+        nets,
+        pads: Vec::new(),
+        tracks: Vec::new(),
+        vias: Vec::new(),
+        rule_areas: Vec::new(),
+        max_expansions: 1,
+        limits: crate::model::Limits::default(),
+        holes: Vec::new(),
+        board_outline: None,
+        graphics: Vec::new(),
+        mask_apertures: Vec::new(),
+        board_design_settings: None,
+        project_rules: None,
+        custom_rules: None,
+        effective_rules: None,
+        zones: Vec::new(),
+        components: Vec::new(),
+        stackup: Vec::new(),
+        routing_options: Some(opts.clone()),
     };
-    let active: BTreeSet<u32> = base.difference(&negative).copied().collect();
-    if active.is_empty() {
-        return Err(FormatError::invalid(
-            "--nets selection matched zero native nets",
-        ));
-    }
-    Ok(Some(active))
+    let work = crate::budget::WorkBudget::new(probe.limits);
+    crate::net_scope::active_nets(&probe, &work).map_err(|f| {
+        if f.status == Status::Unsupported {
+            FormatError::unsupported(f.reason)
+        } else {
+            FormatError::invalid(f.reason)
+        }
+    })
 }
 
 fn collect_board_used_ids(root: &SexprNode<'_>) -> HashSet<String> {
@@ -780,8 +744,13 @@ pub fn parse_drc_report(bytes: &[u8]) -> Result<DrcReport, FormatError> {
             .filter(|k| CRITICAL_PHYSICAL_DRC_CHECKS.contains(k))
             .collect();
         if !bad.is_empty() {
+            let formatted = bad
+                .iter()
+                .map(|k| format!("'{k}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(FormatError::native_validation(format!(
-                "native DRC ignored required physical checks: {bad:?}"
+                "native DRC ignored required physical checks: [{formatted}]"
             )));
         }
     }

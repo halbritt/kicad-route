@@ -1001,3 +1001,134 @@ fn real_benchmark_boards_parity_and_fallbacks() {
         }
     }
 }
+
+#[test]
+fn route_demo_export_apply_and_connectivity_parity() {
+    let demo =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/route_demo/route_demo.kicad_pcb");
+    if !demo.exists() {
+        return;
+    }
+    let pcb_bytes = fs::read(&demo).unwrap();
+    let pro_bytes = fs::read(demo.with_extension("kicad_pro")).unwrap();
+    let dru_bytes = fs::read(demo.with_extension("kicad_dru")).unwrap();
+    if !Command::new("kicad-cli")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let tmp = TempDir::new("route-demo-parity");
+    let before_pcb = tmp.path().join("before.kicad_pcb");
+    let after_pcb = tmp.path().join("after.kicad_pcb");
+    let before_json = tmp.path().join("before.json");
+    let after_json = tmp.path().join("after.json");
+    fs::write(&before_pcb, &pcb_bytes).unwrap();
+    for p in [&before_pcb, &after_pcb] {
+        fs::write(p.with_extension("kicad_pro"), &pro_bytes).unwrap();
+        fs::write(p.with_extension("kicad_dru"), &dru_bytes).unwrap();
+    }
+    assert!(Command::new("kicad-cli")
+        .args([
+            "pcb",
+            "drc",
+            "--format",
+            "json",
+            "--severity-all",
+            "--all-track-errors",
+            "--units",
+            "mm",
+            "--refill-zones",
+            "--save-board",
+            "--output"
+        ])
+        .arg(&before_json)
+        .arg(&before_pcb)
+        .status()
+        .unwrap()
+        .success());
+    let saved_before_bytes = fs::read(&before_pcb).unwrap();
+    let mut exp = export_snapshot_from_bytes(
+        &saved_before_bytes,
+        Some(&pro_bytes),
+        Some(&dru_bytes),
+        ExportOptions {
+            max_expansions: 100_000,
+            zones_refilled: true,
+        },
+    )
+    .unwrap();
+    exp.input.source_id = sha256_hex(&pcb_bytes);
+    exp.input.routing_options = Some(kicad_route_engine::model::RoutingOptions {
+        net_filters: vec!["!SIG_[AB]".to_owned()],
+        protect_mode: Some(kicad_route_engine::model::ProtectMode::Existing),
+        ..Default::default()
+    });
+    let net_map: std::collections::BTreeMap<u32, String> = exp
+        .input
+        .nets
+        .iter()
+        .filter(|n| n.id != 0)
+        .map(|n| (n.id, n.name.clone()))
+        .collect();
+    let sel_codes = kicad_route_engine::kicad_format::apply::selected_net_codes(
+        &net_map,
+        exp.input.routing_options.as_ref(),
+    )
+    .unwrap()
+    .unwrap();
+    let sel: BTreeSet<String> = sel_codes.iter().map(|c| net_map[c].clone()).collect();
+    let expected_sel: BTreeSet<String> = ["/VIN", "GND", "/SIG_A_OUT", "/SIG_B_OUT"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(sel, expected_sel);
+    let req_bytes = serde_json::to_vec(&exp.input).unwrap();
+    let parsed_inp: Input = serde_json::from_slice(&req_bytes).unwrap();
+    let plan = kicad_route_engine::run_with_threads(parsed_inp, 1);
+    eprintln!(
+        "route_demo plan work_used={} tracks={} vias={}",
+        plan.work_used,
+        plan.added_tracks.len(),
+        plan.added_vias.len()
+    );
+    assert_eq!(plan.status, Status::Complete);
+    let applied = apply_edits_to_pcb_bytes(&pcb_bytes, &plan, &req_bytes).unwrap();
+    let drc_pro =
+        kicad_route_engine::kicad_format::sidecars::clear_drc_exclusions(&pro_bytes).unwrap();
+    fs::write(&after_pcb, &applied.bytes).unwrap();
+    fs::write(after_pcb.with_extension("kicad_pro"), &drc_pro).unwrap();
+    assert!(Command::new("kicad-cli")
+        .args([
+            "pcb",
+            "drc",
+            "--format",
+            "json",
+            "--severity-all",
+            "--all-track-errors",
+            "--units",
+            "mm",
+            "--refill-zones",
+            "--save-board",
+            "--output"
+        ])
+        .arg(&after_json)
+        .arg(&after_pcb)
+        .status()
+        .unwrap()
+        .success());
+    let b_rep = parse_drc_report(&fs::read(&before_json).unwrap()).unwrap();
+    let a_rep = parse_drc_report(&fs::read(&after_json).unwrap()).unwrap();
+    eprintln!("after unconnected_items: {:?}", a_rep.unconnected_items);
+    let b_opens = extract_unconnected_pairs(&b_rep).unwrap();
+    let a_opens = extract_unconnected_pairs(&a_rep).unwrap();
+    verify_saved_connectivity(
+        &saved_before_bytes,
+        &fs::read(&after_pcb).unwrap(),
+        &b_opens,
+        &a_opens,
+        Some(&sel),
+    )
+    .unwrap();
+}
