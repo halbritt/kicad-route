@@ -3228,6 +3228,13 @@ fn run_rust_export(
         }
     };
     exp.input.source_id = admitted.source_sha256.clone();
+    if has_copper_zones {
+        exp.input.stackup =
+            export::parse_stackup_from_bytes(&admitted.source_bytes).map_err(|e| {
+                let (st, msg) = format_error_to_op_status(e);
+                (st, msg, export_child.clone())
+            })?;
+    }
     apply_rules_and_limits_to_input(
         &mut exp.input,
         admitted.rules_bytes.as_deref(),
