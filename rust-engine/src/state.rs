@@ -4,10 +4,12 @@ use crate::{
     model::{Failure, Point, Status, Track, Via},
     spatial::{CopperAabb, SpatialIndex, StaticSpatialIndex, SweptAabb, TrackGeom, ViaGeom},
 };
+use rayon::prelude::*;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ops::ControlFlow,
+    sync::Arc,
 };
 
 #[derive(Debug)]
@@ -30,71 +32,19 @@ fn via_bounds(v: &Via) -> (Point, Point) {
     ([v.at[0] - r, v.at[1] - r], [v.at[0] + r, v.at[1] + r])
 }
 
-/// Input copper has no mutation/removal API. The net and spatial indexes are
-/// derived only from owned copper and are maintained by the same owning store.
 #[derive(Debug)]
-pub struct CopperStore {
+pub(crate) struct StaticCopper {
     layer_names: Vec<String>,
     input: Vec<Track>,
-    slots: Vec<Option<Track>>,
-    free_slots: Vec<u32>,
-    by_seq: BTreeMap<u64, u32>,
-    by_net: BTreeMap<u32, BTreeSet<u64>>,
     input_spatial: Vec<StaticSpatialIndex<TrackGeom>>,
-    generated_spatial: Vec<SpatialIndex<u64, u32>>,
     input_vias: Vec<Via>,
-    via_slots: Vec<Option<Via>>,
-    free_via_slots: Vec<u32>,
-    via_by_seq: BTreeMap<u64, u32>,
-    via_by_net: BTreeMap<u32, BTreeSet<u64>>,
     input_via_spatial: StaticSpatialIndex<ViaGeom>,
-    generated_via_spatial: SpatialIndex<u64, u32>,
-    journal: Vec<Undo>,
-    frames: Vec<Frame>,
-    next: u64,
     reserved: BTreeSet<String>,
     prefix: String,
     base_items: usize,
-    last_hit_generated: Cell<bool>,
 }
 
-// gap2 retains odd-nanometre half widths. The far cap has to overlap the
-// finite host; a tangency, a collinear overlap, or a near-centerline touch
-// does not need a new junction.
-fn short_tap(arm: &Track, host: &Track) -> Option<crate::model::Point> {
-    let lo = host.start.min(host.end);
-    let hi = host.start.max(host.end);
-    let gap2 = i128::from(host.width_nm) + i128::from(arm.width_nm);
-    [(arm.start, arm.end), (arm.end, arm.start)]
-        .into_iter()
-        .find_map(|(tap, far)| {
-            (lo < tap
-                && tap < hi
-                && crate::geometry::orientation(host.start, host.end, tap) == 0
-                && crate::geometry::orientation(host.start, host.end, far) != 0
-                && crate::geometry::point_near_segment(far, host.start, host.end, gap2, false))
-            .then_some(tap)
-        })
-}
-
-impl CopperStore {
-    #[allow(dead_code)]
-    pub(crate) fn new(
-        input: Vec<Track>,
-        reserved: BTreeSet<String>,
-        source: &str,
-        base_items: usize,
-    ) -> Self {
-        Self::new_multilayer(
-            input,
-            Vec::new(),
-            vec!["F.Cu".to_owned()],
-            reserved,
-            source,
-            base_items,
-        )
-    }
-
+impl StaticCopper {
     pub(crate) fn new_multilayer(
         input: Vec<Track>,
         input_vias: Vec<Via>,
@@ -102,6 +52,7 @@ impl CopperStore {
         reserved: BTreeSet<String>,
         source: &str,
         base_items: usize,
+        parallel: bool,
     ) -> Self {
         // Deterministic custom UUID (version 8), source prefix plus counter.
         // All input pad/track/via IDs are reserved; collisions advance the counter.
@@ -131,12 +82,7 @@ impl CopperStore {
                 },
             ));
         }
-        let input_spatial = per_layer_items
-            .into_iter()
-            .map(StaticSpatialIndex::new)
-            .collect();
-        let generated_spatial = (0..layer_count).map(|_| SpatialIndex::new()).collect();
-        let input_via_spatial =
+        let build_via_spatial = || {
             StaticSpatialIndex::new(input_vias.iter().enumerate().map(|(i, v)| {
                 let s = layer_names
                     .iter()
@@ -157,35 +103,196 @@ impl CopperStore {
                         layer_mask: span_mask(s, e),
                     },
                 )
-            }));
+            }))
+        };
+        let (input_spatial, input_via_spatial) = if parallel {
+            rayon::join(
+                || {
+                    per_layer_items
+                        .into_par_iter()
+                        .map(StaticSpatialIndex::new)
+                        .collect()
+                },
+                build_via_spatial,
+            )
+        } else {
+            (
+                per_layer_items
+                    .into_iter()
+                    .map(StaticSpatialIndex::new)
+                    .collect(),
+                build_via_spatial(),
+            )
+        };
         Self {
             layer_names,
             input,
+            input_spatial,
+            input_vias,
+            input_via_spatial,
+            reserved,
+            prefix,
+            base_items,
+        }
+    }
+}
+
+/// Input copper has no mutation/removal API. The net and spatial indexes are
+/// derived only from owned copper and are maintained by the same owning store.
+#[derive(Debug)]
+pub struct CopperStore {
+    static_copper: Arc<StaticCopper>,
+    slots: Vec<Option<Track>>,
+    free_slots: Vec<u32>,
+    by_seq: BTreeMap<u64, u32>,
+    by_net: BTreeMap<u32, BTreeSet<u64>>,
+    generated_spatial: Vec<SpatialIndex<u64, u32>>,
+    via_slots: Vec<Option<Via>>,
+    free_via_slots: Vec<u32>,
+    via_by_seq: BTreeMap<u64, u32>,
+    via_by_net: BTreeMap<u32, BTreeSet<u64>>,
+    generated_via_spatial: SpatialIndex<u64, u32>,
+    journal: Vec<Undo>,
+    frames: Vec<Frame>,
+    next: u64,
+    last_hit_generated: Cell<bool>,
+}
+
+// gap2 retains odd-nanometre half widths. The far cap has to overlap the
+// finite host; a tangency, a collinear overlap, or a near-centerline touch
+// does not need a new junction.
+fn short_tap(arm: &Track, host: &Track) -> Option<crate::model::Point> {
+    let lo = host.start.min(host.end);
+    let hi = host.start.max(host.end);
+    let gap2 = i128::from(host.width_nm) + i128::from(arm.width_nm);
+    [(arm.start, arm.end), (arm.end, arm.start)]
+        .into_iter()
+        .find_map(|(tap, far)| {
+            (lo < tap
+                && tap < hi
+                && crate::geometry::orientation(host.start, host.end, tap) == 0
+                && crate::geometry::orientation(host.start, host.end, far) != 0
+                && crate::geometry::point_near_segment(far, host.start, host.end, gap2, false))
+            .then_some(tap)
+        })
+}
+
+#[derive(Debug)]
+pub(crate) struct ReadCopperSnapshot {
+    static_copper: Arc<StaticCopper>,
+    slots: Vec<Option<Track>>,
+    free_slots: Vec<u32>,
+    by_seq: BTreeMap<u64, u32>,
+    by_net: BTreeMap<u32, BTreeSet<u64>>,
+    generated_spatial: Vec<SpatialIndex<u64, u32>>,
+    via_slots: Vec<Option<Via>>,
+    free_via_slots: Vec<u32>,
+    via_by_seq: BTreeMap<u64, u32>,
+    via_by_net: BTreeMap<u32, BTreeSet<u64>>,
+    generated_via_spatial: SpatialIndex<u64, u32>,
+    next: u64,
+}
+
+impl CopperStore {
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        input: Vec<Track>,
+        reserved: BTreeSet<String>,
+        source: &str,
+        base_items: usize,
+    ) -> Self {
+        Self::new_multilayer(
+            input,
+            Vec::new(),
+            vec!["F.Cu".to_owned()],
+            reserved,
+            source,
+            base_items,
+        )
+    }
+
+    pub(crate) fn new_multilayer(
+        input: Vec<Track>,
+        input_vias: Vec<Via>,
+        layer_names: Vec<String>,
+        reserved: BTreeSet<String>,
+        source: &str,
+        base_items: usize,
+    ) -> Self {
+        let static_copper = Arc::new(StaticCopper::new_multilayer(
+            input,
+            input_vias,
+            layer_names,
+            reserved,
+            source,
+            base_items,
+            false,
+        ));
+        Self::from_static(static_copper)
+    }
+
+    pub(crate) fn from_static(static_copper: Arc<StaticCopper>) -> Self {
+        let layer_count = static_copper.layer_names.len().max(1);
+        let generated_spatial = (0..layer_count).map(|_| SpatialIndex::new()).collect();
+        Self {
+            static_copper,
             slots: Vec::new(),
             free_slots: Vec::new(),
             by_seq: BTreeMap::new(),
             by_net: BTreeMap::new(),
-            input_spatial,
             generated_spatial,
-            input_vias,
             via_slots: Vec::new(),
             free_via_slots: Vec::new(),
             via_by_seq: BTreeMap::new(),
             via_by_net: BTreeMap::new(),
-            input_via_spatial,
             generated_via_spatial: SpatialIndex::new(),
             journal: Vec::new(),
             frames: Vec::new(),
             next: 1,
-            reserved,
-            prefix,
-            base_items,
+            last_hit_generated: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn read_snapshot(&self) -> ReadCopperSnapshot {
+        ReadCopperSnapshot {
+            static_copper: Arc::clone(&self.static_copper),
+            slots: self.slots.clone(),
+            free_slots: self.free_slots.clone(),
+            by_seq: self.by_seq.clone(),
+            by_net: self.by_net.clone(),
+            generated_spatial: self.generated_spatial.clone(),
+            via_slots: self.via_slots.clone(),
+            free_via_slots: self.free_via_slots.clone(),
+            via_by_seq: self.via_by_seq.clone(),
+            via_by_net: self.via_by_net.clone(),
+            generated_via_spatial: self.generated_via_spatial.clone(),
+            next: self.next,
+        }
+    }
+
+    pub(crate) fn from_read_snapshot(snapshot: &ReadCopperSnapshot) -> Self {
+        Self {
+            static_copper: Arc::clone(&snapshot.static_copper),
+            slots: snapshot.slots.clone(),
+            free_slots: snapshot.free_slots.clone(),
+            by_seq: snapshot.by_seq.clone(),
+            by_net: snapshot.by_net.clone(),
+            generated_spatial: snapshot.generated_spatial.clone(),
+            via_slots: snapshot.via_slots.clone(),
+            free_via_slots: snapshot.free_via_slots.clone(),
+            via_by_seq: snapshot.via_by_seq.clone(),
+            via_by_net: snapshot.via_by_net.clone(),
+            generated_via_spatial: snapshot.generated_via_spatial.clone(),
+            journal: Vec::new(),
+            frames: Vec::new(),
+            next: snapshot.next,
             last_hit_generated: Cell::new(false),
         }
     }
 
     fn layer_idx(&self, layer: &str) -> usize {
-        self.layer_names
+        self.static_copper
+            .layer_names
             .iter()
             .position(|l| l == layer)
             .expect("validated track layer exists in stackup")
@@ -198,7 +305,7 @@ impl CopperStore {
     }
 
     pub fn tracks(&self) -> impl Iterator<Item = &Track> {
-        self.input.iter().chain(self.generated())
+        self.static_copper.input.iter().chain(self.generated())
     }
 
     pub(crate) fn generated_item_count(&self) -> usize {
@@ -210,7 +317,7 @@ impl CopperStore {
     }
 
     pub(crate) fn is_input_id(&self, id: &str) -> bool {
-        self.reserved.contains(id)
+        self.static_copper.reserved.contains(id)
     }
 
     pub fn generated(&self) -> impl Iterator<Item = &Track> {
@@ -222,11 +329,14 @@ impl CopperStore {
     }
 
     pub fn input(&self) -> &[Track] {
-        &self.input
+        &self.static_copper.input
     }
 
     pub fn vias(&self) -> impl Iterator<Item = &Via> {
-        self.input_vias.iter().chain(self.generated_vias())
+        self.static_copper
+            .input_vias
+            .iter()
+            .chain(self.generated_vias())
     }
 
     pub fn generated_vias(&self) -> impl Iterator<Item = &Via> {
@@ -238,11 +348,15 @@ impl CopperStore {
     }
 
     pub fn input_vias(&self) -> &[Via] {
-        &self.input_vias
+        &self.static_copper.input_vias
     }
 
     pub fn via_count_for_net(&self, net: u32) -> usize {
-        self.input_vias.iter().filter(|v| v.net == net).count()
+        self.static_copper
+            .input_vias
+            .iter()
+            .filter(|v| v.net == net)
+            .count()
             + self.via_by_net.get(&net).map_or(0, BTreeSet::len)
     }
 
@@ -285,7 +399,9 @@ impl CopperStore {
             let Some(Some(t)) = self.slots.get(slot as usize) else {
                 return false;
             };
-            if !live_slots.insert(slot) || t.id != format!("{}{:012x}", self.prefix, seq) {
+            if !live_slots.insert(slot)
+                || t.id != format!("{}{:012x}", self.static_copper.prefix, seq)
+            {
                 return false;
             }
             expected_net.entry(t.net).or_default().insert(seq);
@@ -302,9 +418,10 @@ impl CopperStore {
         {
             return false;
         }
-        for (l_idx, l_name) in self.layer_names.iter().enumerate() {
-            let input_ok = self.input_spatial[l_idx].consistent(
-                self.input
+        for (l_idx, l_name) in self.static_copper.layer_names.iter().enumerate() {
+            let input_ok = self.static_copper.input_spatial[l_idx].consistent(
+                self.static_copper
+                    .input
                     .iter()
                     .enumerate()
                     .filter(|(_, t)| &t.layer == l_name)
@@ -341,7 +458,9 @@ impl CopperStore {
             let Some(Some(v)) = self.via_slots.get(slot as usize) else {
                 return false;
             };
-            if !live_via_slots.insert(slot) || v.id != format!("{}{:012x}", self.prefix, seq) {
+            if !live_via_slots.insert(slot)
+                || v.id != format!("{}{:012x}", self.static_copper.prefix, seq)
+            {
                 return false;
             }
             expected_via_net.entry(v.net).or_default().insert(seq);
@@ -360,21 +479,25 @@ impl CopperStore {
         live_via_slots.len() + free_via_set.len() == self.via_slots.len()
             && live_via_slots.is_disjoint(&free_via_set)
             && expected_via_net == self.via_by_net
-            && self
-                .input_via_spatial
-                .consistent(self.input_vias.iter().enumerate().map(|(i, v)| {
-                    (
-                        u32::try_from(i).expect("bounded input via count"),
-                        v.net,
-                        CopperAabb::from_bounds(via_bounds(v)),
-                        ViaGeom {
-                            at: [v.at[0] as i32, v.at[1] as i32],
-                            diameter: v.diameter_nm as i32,
-                            drill: v.drill_nm as i32,
-                            layer_mask: self.via_mask(v),
-                        },
-                    )
-                }))
+            && self.static_copper.input_via_spatial.consistent(
+                self.static_copper
+                    .input_vias
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        (
+                            u32::try_from(i).expect("bounded input via count"),
+                            v.net,
+                            CopperAabb::from_bounds(via_bounds(v)),
+                            ViaGeom {
+                                at: [v.at[0] as i32, v.at[1] as i32],
+                                diameter: v.diameter_nm as i32,
+                                drill: v.drill_nm as i32,
+                                layer_mask: self.via_mask(v),
+                            },
+                        )
+                    }),
+            )
             && self
                 .generated_via_spatial
                 .consistent(self.via_by_seq.iter().map(|(&seq, &slot)| {
@@ -412,13 +535,13 @@ impl CopperStore {
         mut visitor: impl FnMut(u32, TrackGeom) -> Result<ControlFlow<()>, Failure>,
     ) -> Result<ControlFlow<()>, Failure> {
         self.last_hit_generated.set(false);
-        let flow = self.input_spatial[layer_idx].visit_matching(
+        let flow = self.static_copper.input_spatial[layer_idx].visit_matching(
             bounds,
             net_filter,
             work,
             |ordinal, geom| {
                 work.charge(1)?;
-                visitor(self.input[ordinal as usize].net, *geom)
+                visitor(self.static_copper.input[ordinal as usize].net, *geom)
             },
         )?;
         if flow.is_break() {
@@ -458,12 +581,18 @@ impl CopperStore {
         mut visitor: impl FnMut(&Via, u32) -> Result<ControlFlow<()>, Failure>,
     ) -> Result<ControlFlow<()>, Failure> {
         self.last_hit_generated.set(false);
-        let flow =
-            self.input_via_spatial
-                .visit_matching(bounds, net_filter, work, |ordinal, geom| {
-                    work.charge(1)?;
-                    visitor(&self.input_vias[ordinal as usize], geom.layer_mask)
-                })?;
+        let flow = self.static_copper.input_via_spatial.visit_matching(
+            bounds,
+            net_filter,
+            work,
+            |ordinal, geom| {
+                work.charge(1)?;
+                visitor(
+                    &self.static_copper.input_vias[ordinal as usize],
+                    geom.layer_mask,
+                )
+            },
+        )?;
         if flow.is_break() {
             return Ok(ControlFlow::Break(()));
         }
@@ -537,11 +666,15 @@ impl CopperStore {
         work: &WorkBudget,
         mut visitor: impl FnMut(&'a Track) -> Result<ControlFlow<()>, Failure>,
     ) -> Result<ControlFlow<()>, Failure> {
-        let flow =
-            self.input_spatial[0].visit_matching(bounds, net_filter, work, |ordinal, _geom| {
+        let flow = self.static_copper.input_spatial[0].visit_matching(
+            bounds,
+            net_filter,
+            work,
+            |ordinal, _geom| {
                 work.charge(1)?;
-                visitor(&self.input[ordinal as usize])
-            })?;
+                visitor(&self.static_copper.input[ordinal as usize])
+            },
+        )?;
         if flow.is_break() {
             return Ok(ControlFlow::Break(()));
         }
@@ -700,9 +833,9 @@ impl CopperStore {
                 "bounded search cannot exhaust ID space"
             );
             let seq = self.next;
-            let id = format!("{}{:012x}", self.prefix, seq);
+            let id = format!("{}{:012x}", self.static_copper.prefix, seq);
             self.next = self.next.checked_add(1).expect("bounded ID counter");
-            if !self.reserved.contains(&id)
+            if !self.static_copper.reserved.contains(&id)
                 && !self.by_seq.contains_key(&seq)
                 && !self.via_by_seq.contains_key(&seq)
             {
@@ -713,7 +846,9 @@ impl CopperStore {
 
     pub(crate) fn insert(&mut self, mut t: Track, work: &WorkBudget) -> Result<(), Failure> {
         self.admit_journal(1, work)?;
-        if self.base_items + self.by_seq.len() + self.via_by_seq.len() >= work.limits.max_items {
+        if self.static_copper.base_items + self.by_seq.len() + self.via_by_seq.len()
+            >= work.limits.max_items
+        {
             return Err(work.failure(Status::AdmissionExceeded, "copper item limit exceeded"));
         }
         let l_idx = self.layer_idx(&t.layer);
@@ -815,7 +950,9 @@ impl CopperStore {
 
     pub(crate) fn insert_via(&mut self, mut v: Via, work: &WorkBudget) -> Result<(), Failure> {
         self.admit_journal(1, work)?;
-        if self.base_items + self.by_seq.len() + self.via_by_seq.len() >= work.limits.max_items {
+        if self.static_copper.base_items + self.by_seq.len() + self.via_by_seq.len()
+            >= work.limits.max_items
+        {
             return Err(work.failure(Status::AdmissionExceeded, "copper item limit exceeded"));
         }
         work.charge(1)?;
@@ -1264,7 +1401,7 @@ mod tests {
         let input_only = WorkBudget::new(Limits::default());
         let _s1 = input_only.scope();
         let mut input_hits = 0u64;
-        assert!(store.input_spatial[0]
+        assert!(store.static_copper.input_spatial[0]
             .visit(swept, &input_only, |_| {
                 input_hits += 1;
                 Ok::<_, Failure>(ControlFlow::Continue(()))

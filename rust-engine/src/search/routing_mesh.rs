@@ -8,6 +8,7 @@ use super::{
 use crate::diff_pair::octilinear_elbow_paths;
 use crate::model::Status;
 use crate::negotiate::{BlockedFrontier, CongestionHistory, TrialBudget};
+use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
@@ -164,10 +165,10 @@ impl Mesh<'_> {
         Ok(result)
     }
 
-    fn to_path(
+    fn to_path<S: std::hash::BuildHasher>(
         &self,
         start: Node,
-        parents: &HashMap<Node, (Node, PathEdge)>,
+        parents: &HashMap<Node, (Node, PathEdge), S>,
         roots: &BTreeMap<Node, Vec<PathEdge>>,
         tail: &[PathEdge],
     ) -> Result<Option<Path>, Failure> {
@@ -459,7 +460,7 @@ impl Mesh<'_> {
         let mut open = BinaryHeap::new();
         let mut costs = HashMap::new();
         let mut roots = BTreeMap::new();
-        let mut parents = HashMap::new();
+        let mut parents = FxHashMap::default();
         let mut source_layers = 0u32;
         for &(p, layer, via_only) in starts {
             engine.work.charge(1)?;

@@ -2,6 +2,7 @@ pub mod identity;
 pub use identity::{input_request_sha256, request_sha256};
 mod barrier_bound;
 mod budget;
+pub use budget::RouteControl;
 mod bus;
 mod components;
 mod corners;
@@ -20,13 +21,119 @@ pub mod state;
 mod zones;
 use components::{span_mask, Copper};
 use model::*;
+use rayon::prelude::*;
 use rules::{DruItemKind, EffectiveRules};
 use spatial::{
     ArtworkGeom, CopperAabb, DrillGeom, EdgeGeom, KeepoutGeom, MaskGeom, PadCore,
     SpokeCorridorGeom, StaticSpatialIndex, SweptAabb, ZoneFillGeom,
 };
 use state::CopperStore;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Deref};
+use std::sync::Arc;
+
+pub const NUM_PORTFOLIO_ARMS: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NetOrderMode {
+    Baseline,
+    EscapeConstrained,
+    FewestPinsWidth,
+    ReverseIntraTier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SolveStrategy {
+    pub arm_index: usize,
+    pub name: &'static str,
+    pub net_order: NetOrderMode,
+    pub history_weight_num: u64,
+    pub victim_offset: usize,
+    pub via_cost_num: u64,
+    pub via_cost_den: u64,
+}
+
+impl SolveStrategy {
+    pub const fn baseline() -> Self {
+        Self {
+            arm_index: 0,
+            name: "baseline",
+            net_order: NetOrderMode::Baseline,
+            history_weight_num: 1,
+            victim_offset: 0,
+            via_cost_num: 1,
+            via_cost_den: 1,
+        }
+    }
+
+    pub const fn for_arm(arm_index: usize) -> Self {
+        match arm_index {
+            0 => Self::baseline(),
+            1 => Self {
+                arm_index: 1,
+                name: "escape_first",
+                net_order: NetOrderMode::EscapeConstrained,
+                history_weight_num: 1,
+                victim_offset: 0,
+                via_cost_num: 1,
+                via_cost_den: 1,
+            },
+            2 => Self {
+                arm_index: 2,
+                name: "fewest_pins_wide_first",
+                net_order: NetOrderMode::FewestPinsWidth,
+                history_weight_num: 1,
+                victim_offset: 0,
+                via_cost_num: 1,
+                via_cost_den: 1,
+            },
+            3 => Self {
+                arm_index: 3,
+                name: "deep_history_2x",
+                net_order: NetOrderMode::Baseline,
+                history_weight_num: 2,
+                victim_offset: 0,
+                via_cost_num: 1,
+                via_cost_den: 1,
+            },
+            4 => Self {
+                arm_index: 4,
+                name: "victim_offset_1",
+                net_order: NetOrderMode::Baseline,
+                history_weight_num: 1,
+                victim_offset: 1,
+                via_cost_num: 1,
+                via_cost_den: 1,
+            },
+            5 => Self {
+                arm_index: 5,
+                name: "reverse_intra_tier",
+                net_order: NetOrderMode::ReverseIntraTier,
+                history_weight_num: 1,
+                victim_offset: 0,
+                via_cost_num: 1,
+                via_cost_den: 1,
+            },
+            6 => Self {
+                arm_index: 6,
+                name: "via_bias_2x",
+                net_order: NetOrderMode::Baseline,
+                history_weight_num: 1,
+                victim_offset: 0,
+                via_cost_num: 2,
+                via_cost_den: 1,
+            },
+            _ => Self {
+                arm_index: 7,
+                name: "via_bias_half",
+                net_order: NetOrderMode::Baseline,
+                history_weight_num: 1,
+                victim_offset: 0,
+                via_cost_num: 1,
+                via_cost_den: 2,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StaticMaskOccupancy {
@@ -35,7 +142,7 @@ enum StaticMaskOccupancy {
     Multi,
 }
 
-pub struct Engine {
+pub struct BoardModel {
     input: Input,
     jumper_groups: std::collections::BTreeMap<String, usize>,
     layer_names: Vec<String>,
@@ -45,7 +152,7 @@ pub struct Engine {
     max_pad_mask_clearance_nm: i64,
     pad_banks: barrier_bound::PadBanks,
     max_zone_local_clearance_nm: i64,
-    copper: CopperStore,
+    static_copper: Arc<state::StaticCopper>,
     pad_spatial: Vec<StaticSpatialIndex<PadCore>>,
     min_pad_span: Vec<i64>,
     hole_spatial: StaticSpatialIndex<DrillGeom>,
@@ -63,6 +170,12 @@ pub struct Engine {
     mask_group_id: Vec<usize>,
     mask_groups: Vec<Vec<usize>>,
     max_mask_expansion: i64,
+    setup_work: u64,
+}
+
+pub struct Engine {
+    model: Arc<BoardModel>,
+    copper: CopperStore,
     work: budget::WorkBudget,
     bus_plan: bus::BusPlan,
     last_negotiation_stats: Option<negotiate::NegotiationStats>,
@@ -70,6 +183,17 @@ pub struct Engine {
     prefer_higher_g: bool,
     surface_search_share: Option<u64>,
     delay_profile_layers: std::collections::BTreeMap<u32, std::collections::BTreeSet<String>>,
+    remaining_max_expansions: u64,
+    strategy: SolveStrategy,
+    parallel_subkernels: bool,
+}
+
+impl Deref for Engine {
+    type Target = BoardModel;
+
+    fn deref(&self) -> &Self::Target {
+        &self.model
+    }
 }
 /// Engine scope admission errors are distinct from an arbitrary caller error.
 #[derive(Debug, PartialEq, Eq)]
@@ -392,13 +516,11 @@ fn group_mask_components(
     (group_id, groups)
 }
 
-impl Engine {
-    pub fn new(input: Input) -> Result<Self, Failure> {
-        Self::new_with_control(input, None)
-    }
-    fn new_with_control(
+impl BoardModel {
+    pub(crate) fn new_with_control(
         mut input: Input,
         control: Option<budget::RouteControl>,
+        parallel: bool,
     ) -> Result<Self, Failure> {
         input.limits.validate()?;
         if input.version != INPUT_VERSION {
@@ -429,7 +551,7 @@ impl Engine {
         let layer_policy = layer_policy::ResolvedLayerPolicy::resolve(&input, &layer_names, &work)?;
         // All lower bounds and shortcuts use the same fixed-point via cost.
         layer_policy.via_step(effective_rules.via_cost.max(1), 0)?;
-        work.carry_setup_into_first_scope();
+        let setup_work = work.used();
         let layer_count = layer_names.len();
         let base_items = input.item_count();
         let reserved = input
@@ -544,10 +666,17 @@ impl Engine {
                 }
             }
         }
-        let pad_spatial = per_layer_pads
-            .into_iter()
-            .map(StaticSpatialIndex::new)
-            .collect();
+        let pad_spatial: Vec<StaticSpatialIndex<PadCore>> = if parallel {
+            per_layer_pads
+                .into_par_iter()
+                .map(StaticSpatialIndex::new)
+                .collect()
+        } else {
+            per_layer_pads
+                .into_iter()
+                .map(StaticSpatialIndex::new)
+                .collect()
+        };
         let drill_to_geom = |at: Point, drill: &DrillShape| -> DrillGeom {
             match *drill {
                 DrillShape::Circle { diameter_nm } => DrillGeom::Circle {
@@ -728,10 +857,17 @@ impl Engine {
                 }
             }
         }
-        let artwork_spatial = per_layer_art
-            .into_iter()
-            .map(StaticSpatialIndex::new)
-            .collect();
+        let artwork_spatial: Vec<StaticSpatialIndex<ArtworkGeom>> = if parallel {
+            per_layer_art
+                .into_par_iter()
+                .map(StaticSpatialIndex::new)
+                .collect()
+        } else {
+            per_layer_art
+                .into_iter()
+                .map(StaticSpatialIndex::new)
+                .collect()
+        };
 
         let mut per_layer_keepouts: Vec<Vec<(u32, u32, CopperAabb, KeepoutGeom)>> =
             vec![Vec::new(); layer_count];
@@ -763,10 +899,17 @@ impl Engine {
                 }
             }
         }
-        let keepout_spatial = per_layer_keepouts
-            .into_iter()
-            .map(StaticSpatialIndex::new)
-            .collect();
+        let keepout_spatial: Vec<StaticSpatialIndex<KeepoutGeom>> = if parallel {
+            per_layer_keepouts
+                .into_par_iter()
+                .map(StaticSpatialIndex::new)
+                .collect()
+        } else {
+            per_layer_keepouts
+                .into_iter()
+                .map(StaticSpatialIndex::new)
+                .collect()
+        };
 
         let mut per_layer_zone_fills: Vec<Vec<(u32, u32, CopperAabb, ZoneFillGeom)>> =
             vec![Vec::new(); layer_count];
@@ -794,10 +937,17 @@ impl Engine {
                 }
             }
         }
-        let zone_fill_spatial = per_layer_zone_fills
-            .into_iter()
-            .map(StaticSpatialIndex::new)
-            .collect();
+        let zone_fill_spatial: Vec<StaticSpatialIndex<ZoneFillGeom>> = if parallel {
+            per_layer_zone_fills
+                .into_par_iter()
+                .map(StaticSpatialIndex::new)
+                .collect()
+        } else {
+            per_layer_zone_fills
+                .into_iter()
+                .map(StaticSpatialIndex::new)
+                .collect()
+        };
 
         let spoke_corridors = zones::plan_spoke_corridors(&input, &layer_names, &effective_rules);
         let mut per_layer_corridors: Vec<Vec<(u32, u32, CopperAabb, SpokeCorridorGeom)>> =
@@ -814,10 +964,17 @@ impl Engine {
                 },
             ));
         }
-        let spoke_corridor_spatial = per_layer_corridors
-            .into_iter()
-            .map(StaticSpatialIndex::new)
-            .collect();
+        let spoke_corridor_spatial: Vec<StaticSpatialIndex<SpokeCorridorGeom>> = if parallel {
+            per_layer_corridors
+                .into_par_iter()
+                .map(StaticSpatialIndex::new)
+                .collect()
+        } else {
+            per_layer_corridors
+                .into_iter()
+                .map(StaticSpatialIndex::new)
+                .collect()
+        };
 
         let mut mask_items: [Vec<(u32, u32, CopperAabb, MaskGeom)>; 2] = [Vec::new(), Vec::new()];
         let mut mask_aperture_idx: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
@@ -826,12 +983,26 @@ impl Engine {
             .iter()
             .map(|m| CopperAabb::from_bounds(m.copper_bounds()))
             .collect();
-        let mut mask_static_nets: Vec<StaticMaskOccupancy> = input
-            .mask_apertures
-            .iter()
-            .zip(mask_aabbs.iter())
-            .map(|(m, &m_aabb)| compute_static_mask_occupancy(&input, &layer_names, m, m_aabb))
-            .collect();
+        let mut mask_static_nets: Vec<StaticMaskOccupancy> = if parallel {
+            (0..input.mask_apertures.len())
+                .into_par_iter()
+                .map(|i| {
+                    compute_static_mask_occupancy(
+                        &input,
+                        &layer_names,
+                        &input.mask_apertures[i],
+                        mask_aabbs[i],
+                    )
+                })
+                .collect()
+        } else {
+            input
+                .mask_apertures
+                .iter()
+                .zip(mask_aabbs.iter())
+                .map(|(m, &m_aabb)| compute_static_mask_occupancy(&input, &layer_names, m, m_aabb))
+                .collect()
+        };
         let (mask_group_id, mask_groups) = group_mask_components(
             &input.mask_apertures,
             &mask_aabbs,
@@ -955,19 +1126,44 @@ impl Engine {
             }
         }
         let [mask_f, mask_b] = mask_items;
-        let mask_spatial = [
-            StaticSpatialIndex::new(mask_f),
-            StaticSpatialIndex::new(mask_b),
-        ];
-
-        let copper = CopperStore::new_multilayer(
-            std::mem::take(&mut input.tracks),
-            std::mem::take(&mut input.vias),
-            layer_names.clone(),
-            reserved,
-            &input.source_id,
-            base_items,
-        );
+        let (mask_spatial, static_copper) = if parallel {
+            let (mask_spatial, static_copper) = rayon::join(
+                || {
+                    let (f, b) = rayon::join(
+                        || StaticSpatialIndex::new(mask_f),
+                        || StaticSpatialIndex::new(mask_b),
+                    );
+                    [f, b]
+                },
+                || {
+                    Arc::new(state::StaticCopper::new_multilayer(
+                        std::mem::take(&mut input.tracks),
+                        std::mem::take(&mut input.vias),
+                        layer_names.clone(),
+                        reserved,
+                        &input.source_id,
+                        base_items,
+                        true,
+                    ))
+                },
+            );
+            (mask_spatial, static_copper)
+        } else {
+            let mask_spatial = [
+                StaticSpatialIndex::new(mask_f),
+                StaticSpatialIndex::new(mask_b),
+            ];
+            let static_copper = Arc::new(state::StaticCopper::new_multilayer(
+                std::mem::take(&mut input.tracks),
+                std::mem::take(&mut input.vias),
+                layer_names.clone(),
+                reserved,
+                &input.source_id,
+                base_items,
+                false,
+            ));
+            (mask_spatial, static_copper)
+        };
         Ok(Self {
             input,
             jumper_groups,
@@ -978,7 +1174,7 @@ impl Engine {
             max_pad_mask_clearance_nm,
             pad_banks,
             max_zone_local_clearance_nm,
-            copper,
+            static_copper,
             pad_spatial,
             min_pad_span,
             hole_spatial,
@@ -996,6 +1192,73 @@ impl Engine {
             mask_group_id,
             mask_groups,
             max_mask_expansion,
+            setup_work,
+        })
+    }
+}
+
+pub(crate) struct ReadEngineSeed {
+    model: Arc<BoardModel>,
+    copper_snapshot: state::ReadCopperSnapshot,
+    limits: Limits,
+    control: Option<budget::RouteControl>,
+    prefer_higher_g: bool,
+    surface_search_share: Option<u64>,
+    delay_profile_layers: std::collections::BTreeMap<u32, std::collections::BTreeSet<String>>,
+    remaining_max_expansions: u64,
+    strategy: SolveStrategy,
+}
+
+impl ReadEngineSeed {
+    pub(crate) fn build_engine(&self) -> Engine {
+        Engine {
+            model: Arc::clone(&self.model),
+            copper: CopperStore::from_read_snapshot(&self.copper_snapshot),
+            work: budget::WorkBudget::with_control(self.limits, self.control),
+            bus_plan: bus::BusPlan::default(),
+            last_negotiation_stats: None,
+            last_block_generated: std::cell::Cell::new(false),
+            prefer_higher_g: self.prefer_higher_g,
+            surface_search_share: self.surface_search_share,
+            delay_profile_layers: self.delay_profile_layers.clone(),
+            remaining_max_expansions: self.remaining_max_expansions,
+            strategy: self.strategy,
+            parallel_subkernels: false,
+        }
+    }
+}
+
+impl Engine {
+    pub fn new(input: Input) -> Result<Self, Failure> {
+        Self::new_with_control(input, None)
+    }
+
+    fn new_with_control(
+        input: Input,
+        control: Option<budget::RouteControl>,
+    ) -> Result<Self, Failure> {
+        let model = Arc::new(BoardModel::new_with_control(input, control, false)?);
+        Ok(Self::from_model(
+            model,
+            control,
+            SolveStrategy::baseline(),
+            false,
+        ))
+    }
+
+    pub(crate) fn from_model(
+        model: Arc<BoardModel>,
+        control: Option<budget::RouteControl>,
+        strategy: SolveStrategy,
+        parallel_subkernels: bool,
+    ) -> Self {
+        let copper = CopperStore::from_static(Arc::clone(&model.static_copper));
+        let work =
+            budget::WorkBudget::with_setup_work(model.input.limits, control, model.setup_work);
+        let remaining_max_expansions = model.input.max_expansions;
+        Self {
+            model,
+            copper,
             work,
             last_negotiation_stats: None,
             bus_plan: bus::BusPlan::default(),
@@ -1003,7 +1266,26 @@ impl Engine {
             prefer_higher_g: false,
             surface_search_share: None,
             delay_profile_layers: std::collections::BTreeMap::new(),
-        })
+            remaining_max_expansions,
+            strategy,
+            parallel_subkernels,
+        }
+    }
+
+    pub(crate) fn read_seed(&self, max_work: u64) -> ReadEngineSeed {
+        let mut limits = self.work.limits;
+        limits.max_work = max_work;
+        ReadEngineSeed {
+            model: Arc::clone(&self.model),
+            copper_snapshot: self.copper.read_snapshot(),
+            limits,
+            control: self.work.control(),
+            prefer_higher_g: self.prefer_higher_g,
+            surface_search_share: self.surface_search_share,
+            delay_profile_layers: self.delay_profile_layers.clone(),
+            remaining_max_expansions: self.remaining_max_expansions,
+            strategy: self.strategy,
+        }
     }
     /// Group routing operations atomically. `Ok` commits this scope; `Err`
     /// or a panic unwinding through it rolls it back. Inner commits remain
@@ -1084,6 +1366,36 @@ impl Engine {
     }
     pub fn copper(&self) -> &CopperStore {
         &self.copper
+    }
+    pub(crate) fn batch_max_expansions(&self) -> u64 {
+        self.remaining_max_expansions
+    }
+    pub(crate) fn base_via_cost(&self) -> u64 {
+        let base = self.effective_rules.via_cost.max(1);
+        if self.strategy.via_cost_num == 1 && self.strategy.via_cost_den == 1 {
+            base
+        } else {
+            let scaled = (base.saturating_mul(self.strategy.via_cost_num)
+                / self.strategy.via_cost_den)
+                .max(1);
+            if self.layer_policy.via_step(scaled, 0).is_ok() {
+                scaled
+            } else {
+                base
+            }
+        }
+    }
+    pub(crate) fn strategy(&self) -> SolveStrategy {
+        self.strategy
+    }
+    pub(crate) fn parallel_subkernels(&self) -> bool {
+        self.parallel_subkernels
+    }
+    pub(crate) fn reset_read_work(&mut self, max_work: u64) {
+        let mut limits = self.work.limits;
+        limits.max_work = max_work;
+        self.work = budget::WorkBudget::with_control(limits, self.work.control());
+        self.last_block_generated.set(false);
     }
     pub(crate) fn bus_groups(&self) -> Vec<Vec<u32>> {
         self.bus_plan.groups.clone()
@@ -3611,28 +3923,28 @@ impl Output {
         }
     }
 }
-/// Route a typed request, identified by its full compact serde_json serialization.
-/// Original JSON formatting and omitted defaults cannot be recovered from Input.
-pub fn run(input: Input) -> Output {
-    let identity = input_request_sha256(&input);
-    let mut result = run_unidentified(input, None);
-    result.request_sha256 = Some(identity);
-    result
-}
-fn run_unidentified(input: Input, control: Option<budget::RouteControl>) -> Output {
-    run_with_thermal_contacts(input, control, &Default::default())
+#[derive(Debug)]
+pub struct PortfolioOutcome {
+    pub output: Output,
+    pub threads_used: usize,
+    pub winning_arm: Option<String>,
 }
 
-fn run_with_thermal_contacts(
-    input: Input,
-    control: Option<budget::RouteControl>,
+pub fn resolve_thread_count(requested: Option<usize>) -> usize {
+    match requested {
+        Some(n) => n.max(1),
+        None => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, NUM_PORTFOLIO_ARMS),
+    }
+}
+
+fn solve_engine_with_thermal_contacts(
+    engine: &mut Engine,
+    source: &str,
     contacts: &std::collections::BTreeSet<(String, String)>,
 ) -> Output {
-    let source = input.source_id.clone();
-    let mut engine = match Engine::new_with_control(input, control) {
-        Ok(e) => e,
-        Err(e) => return Output::failure(source, e),
-    };
     let routed = if contacts.is_empty() {
         engine.route_all_with_pairs()
     } else {
@@ -3640,7 +3952,7 @@ fn run_with_thermal_contacts(
         engine
             .operation(|tx| {
                 search::thermal_stitch::stitch(tx.engine, contacts, &mut tried)?;
-                tx.engine.input.max_expansions -= tried;
+                tx.engine.remaining_max_expansions -= tried;
                 let (expanded, pairs) = tx.engine.route_all_with_pairs()?;
                 Ok((expanded + tried, pairs))
             })
@@ -3655,7 +3967,7 @@ fn run_with_thermal_contacts(
             bus_groups: engine.bus_groups(),
             version: RESULT_VERSION,
             request_sha256: None,
-            source_id: source,
+            source_id: source.to_owned(),
             status: Status::Complete,
             added_tracks: engine.copper.generated().cloned().collect(),
             added_vias: engine.copper.generated_vias().cloned().collect(),
@@ -3664,23 +3976,196 @@ fn run_with_thermal_contacts(
             work_used: engine.work_used(),
             reason: None,
         },
-        Err(e) => Output::failure(source, e),
+        Err(e) => Output::failure(source.to_owned(), e),
     }
 }
-pub fn run_json(bytes: &[u8]) -> Output {
-    run_json_with_control(bytes, None)
+
+fn generated_track_length_nm(output: &Output) -> u128 {
+    output
+        .added_tracks
+        .iter()
+        .map(|t| {
+            let dx = t.end[0].abs_diff(t.start[0]) as u128;
+            let dy = t.end[1].abs_diff(t.start[1]) as u128;
+            (dx * dx + dy * dy).isqrt()
+        })
+        .sum()
 }
-fn run_json_with_control(bytes: &[u8], control: Option<budget::RouteControl>) -> Output {
+
+fn run_with_thermal_contacts_outcome(
+    input: Input,
+    control: Option<budget::RouteControl>,
+    contacts: &std::collections::BTreeSet<(String, String)>,
+    threads: usize,
+) -> PortfolioOutcome {
+    let threads = threads.max(1);
+    let source = input.source_id.clone();
+    if threads == 1 {
+        let mut engine = match Engine::new_with_control(input, control) {
+            Ok(e) => e,
+            Err(e) => {
+                return PortfolioOutcome {
+                    output: Output::failure(source, e),
+                    threads_used: 1,
+                    winning_arm: None,
+                };
+            }
+        };
+        let output = solve_engine_with_thermal_contacts(&mut engine, &source, contacts);
+        return PortfolioOutcome {
+            output,
+            threads_used: 1,
+            winning_arm: Some(SolveStrategy::baseline().name.to_owned()),
+        };
+    }
+
+    let pool = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => pool,
+        Err(e) => {
+            return PortfolioOutcome {
+                output: Output::failure(
+                    source,
+                    Failure::new(
+                        Status::InternalError,
+                        format!("cannot initialize router thread pool: {e}"),
+                    ),
+                ),
+                threads_used: threads,
+                winning_arm: None,
+            };
+        }
+    };
+
+    pool.install(|| {
+        let model = match BoardModel::new_with_control(input, control, true) {
+            Ok(m) => Arc::new(m),
+            Err(e) => {
+                return PortfolioOutcome {
+                    output: Output::failure(source, e),
+                    threads_used: threads,
+                    winning_arm: None,
+                };
+            }
+        };
+        let arm_count = threads.min(NUM_PORTFOLIO_ARMS);
+        let outcomes: Vec<((bool, usize, usize, u128, u64, usize), &'static str, Output)> = (0
+            ..arm_count)
+            .into_par_iter()
+            .map(|arm_idx| {
+                let strategy = SolveStrategy::for_arm(arm_idx);
+                let mut engine = Engine::from_model(Arc::clone(&model), control, strategy, true);
+                let out = solve_engine_with_thermal_contacts(&mut engine, &source, contacts);
+                let key = if out.status == Status::Complete {
+                    (
+                        false,
+                        0usize,
+                        out.added_vias.len(),
+                        generated_track_length_nm(&out),
+                        out.work_used,
+                        arm_idx,
+                    )
+                } else {
+                    (
+                        true,
+                        usize::MAX,
+                        usize::MAX,
+                        u128::MAX,
+                        out.work_used,
+                        arm_idx,
+                    )
+                };
+                (key, strategy.name, out)
+            })
+            .collect();
+        let (_, winning_arm, output) = outcomes
+            .into_iter()
+            .min_by_key(|(key, _, _)| *key)
+            .expect("portfolio has at least one arm");
+        PortfolioOutcome {
+            output,
+            threads_used: threads,
+            winning_arm: Some(winning_arm.to_owned()),
+        }
+    })
+}
+
+/// Route a typed request, identified by its full compact serde_json serialization.
+/// Original JSON formatting and omitted defaults cannot be recovered from Input.
+pub fn run(input: Input) -> Output {
+    run_with_threads(input, 1)
+}
+
+pub fn run_with_threads(input: Input, threads: usize) -> Output {
+    run_with_threads_and_control(input, None, threads)
+}
+
+pub fn run_with_threads_and_control(
+    input: Input,
+    control: Option<RouteControl>,
+    threads: usize,
+) -> Output {
+    let identity = input_request_sha256(&input);
+    let mut result =
+        run_with_thermal_contacts_and_threads(input, control, &Default::default(), threads);
+    result.request_sha256 = Some(identity);
+    result
+}
+
+fn run_with_thermal_contacts(
+    input: Input,
+    control: Option<budget::RouteControl>,
+    contacts: &std::collections::BTreeSet<(String, String)>,
+) -> Output {
+    run_with_thermal_contacts_and_threads(input, control, contacts, 1)
+}
+
+pub fn run_with_thermal_contacts_and_threads(
+    input: Input,
+    control: Option<RouteControl>,
+    contacts: &std::collections::BTreeSet<(String, String)>,
+    threads: usize,
+) -> Output {
+    run_with_thermal_contacts_outcome(input, control, contacts, threads).output
+}
+
+pub fn run_json(bytes: &[u8]) -> Output {
+    run_json_with_threads(bytes, 1)
+}
+
+pub fn run_json_with_threads(bytes: &[u8], threads: usize) -> Output {
+    run_json_with_threads_and_control(bytes, None, threads)
+}
+
+pub fn run_json_with_threads_and_control(
+    bytes: &[u8],
+    control: Option<RouteControl>,
+    threads: usize,
+) -> Output {
+    run_json_with_threads_and_control_outcome(bytes, control, threads).output
+}
+
+pub fn run_json_with_threads_and_control_outcome(
+    bytes: &[u8],
+    control: Option<RouteControl>,
+    threads: usize,
+) -> PortfolioOutcome {
+    let threads = threads.max(1);
     if bytes.len() > identity::MAX_REQUEST_BYTES {
-        return Output::failure(
-            String::new(),
-            Failure::new(Status::AdmissionExceeded, "JSON input exceeds 16 MiB"),
-        );
+        return PortfolioOutcome {
+            output: Output::failure(
+                String::new(),
+                Failure::new(Status::AdmissionExceeded, "JSON input exceeds 16 MiB"),
+            ),
+            threads_used: threads,
+            winning_arm: None,
+        };
     }
     // Deserialize directly into the contract: going through Value first would
     // erase duplicate keys, including a second `tracks` field hiding copper.
-    let mut result = match serde_json::from_slice::<Input>(bytes) {
-        Ok(input) => run_unidentified(input, control),
+    let mut outcome = match serde_json::from_slice::<Input>(bytes) {
+        Ok(input) => {
+            run_with_thermal_contacts_outcome(input, control, &Default::default(), threads)
+        }
         Err(error) => {
             let source = serde_json::from_slice::<serde_json::Value>(bytes)
                 .ok()
@@ -3697,9 +4182,17 @@ fn run_json_with_control(bytes: &[u8], control: Option<budget::RouteControl>) ->
             } else {
                 Status::Invalid
             };
-            Output::failure(source, Failure::new(status, message))
+            PortfolioOutcome {
+                output: Output::failure(source, Failure::new(status, message)),
+                threads_used: threads,
+                winning_arm: None,
+            }
         }
     };
-    result.request_sha256 = request_sha256(bytes);
-    result
+    outcome.output.request_sha256 = request_sha256(bytes);
+    outcome
+}
+
+fn run_json_with_control(bytes: &[u8], control: Option<budget::RouteControl>) -> Output {
+    run_json_with_threads_and_control(bytes, control, 1)
 }

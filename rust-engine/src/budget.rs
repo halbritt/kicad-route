@@ -6,7 +6,7 @@ const CONTROL_POLL_UNITS: u64 = 8192;
 
 /// Operation-wide wall clock and cancellation, independent of the work limit.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RouteControl {
+pub struct RouteControl {
     pub deadline: Instant,
     pub cancelled: fn() -> bool,
 }
@@ -33,6 +33,19 @@ impl WorkBudget {
             control,
             next_poll: Cell::new(if control.is_some() { 0 } else { u64::MAX }),
         }
+    }
+    pub fn with_setup_work(limits: Limits, control: Option<RouteControl>, setup_work: u64) -> Self {
+        Self {
+            limits,
+            used: Cell::new(setup_work),
+            active: Cell::new(false),
+            pending_setup_work: Cell::new(setup_work),
+            control,
+            next_poll: Cell::new(if control.is_some() { 0 } else { u64::MAX }),
+        }
+    }
+    pub fn control(&self) -> Option<RouteControl> {
+        self.control
     }
     pub fn used(&self) -> u64 {
         self.used.get()
@@ -76,6 +89,7 @@ impl WorkBudget {
         }
         Ok(())
     }
+    #[allow(dead_code)]
     pub fn carry_setup_into_first_scope(&self) {
         self.pending_setup_work.set(self.used());
     }

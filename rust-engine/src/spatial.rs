@@ -734,7 +734,7 @@ struct TreapNode<K, V> {
 const _: () = assert!(std::mem::size_of::<TreapNode<u64, u32>>() <= 112);
 const _: () = assert!(std::mem::size_of::<Option<TreapNode<u64, u32>>>() <= 112);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct SpatialIndex<K, V> {
     nodes: Vec<Option<TreapNode<K, V>>>,
     free: Vec<u32>,

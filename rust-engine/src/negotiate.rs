@@ -4,8 +4,9 @@ use crate::{
     model::{Failure, Point, Status, Via, MAX_EXPANSIONS},
     rules::DruItemKind,
     spatial::{CopperAabb, SweptAabb, TrackGeom},
-    Engine, Transaction, TransactionError,
+    Engine, NetOrderMode, Transaction, TransactionError,
 };
+use rayon::prelude::*;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -196,17 +197,34 @@ struct HistoryCheckpoint {
     evictions: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CongestionHistory {
     cells: BTreeMap<(u8, i64, i64), u64>,
     eviction_index: BTreeSet<(u64, u8, i64, i64)>,
     peak_cells: usize,
     evictions: u64,
+    weight_mul: u64,
+}
+
+impl Default for CongestionHistory {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CongestionHistory {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_weight_mul(1)
+    }
+
+    pub fn with_weight_mul(weight_mul: u64) -> Self {
+        Self {
+            cells: BTreeMap::new(),
+            eviction_index: BTreeSet::new(),
+            peak_cells: 0,
+            evictions: 0,
+            weight_mul: weight_mul.max(1),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -405,8 +423,10 @@ impl CongestionHistory {
         mut ckpt: Option<&mut HistoryCheckpoint>,
     ) -> Result<(), Failure> {
         engine.charge_work(1)?;
+        let cap = HISTORY_CAP.saturating_mul(self.weight_mul);
+        let scaled_delta = delta.saturating_mul(self.weight_mul);
         if let Some(&old_w) = self.cells.get(&key) {
-            let new_w = old_w.saturating_add(delta).min(HISTORY_CAP);
+            let new_w = old_w.saturating_add(scaled_delta).min(cap);
             if new_w != old_w {
                 if let Some(c) = ckpt.as_deref_mut() {
                     if c.seen.insert(key) {
@@ -434,7 +454,7 @@ impl CongestionHistory {
                 self.evictions = self.evictions.saturating_add(1);
             }
         }
-        let init_w = delta.min(HISTORY_CAP);
+        let init_w = scaled_delta.min(cap);
         if let Some(c) = ckpt.as_deref_mut() {
             if c.seen.insert(key) {
                 c.undo.push((key, None));
@@ -962,6 +982,57 @@ pub(crate) fn prioritize_pad_escapes(engine: &Engine, nets: &mut [u32]) -> Resul
     }
     let artwork = terminal_artwork_bounds(engine, &eligible)?;
     engine.work.charge(input.pads.len() as u64)?;
+    if engine.parallel_subkernels() {
+        let mut candidate_pads = Vec::new();
+        for p in &input.pads {
+            if eligible.contains_key(&p.net) {
+                let layer = p.layers.first().unwrap_or(&input.layer).as_str();
+                if let Some(area) = artwork.get(&(p.net, layer)) {
+                    engine.work.charge(p.shape.parts().len() as u64)?;
+                    for part in p.shape.parts() {
+                        if let crate::model::Shape::ConvexPolygon { vertices, .. } = part {
+                            engine.work.charge(vertices.len() as u64)?;
+                        }
+                    }
+                    if area.overlaps(CopperAabb::from_bounds(p.copper_bounds())) {
+                        continue;
+                    }
+                }
+                candidate_pads.push(p);
+            }
+        }
+        if candidate_pads.len() >= 8 {
+            let max_work = engine.work.remaining();
+            let seed = engine.read_seed(max_work);
+            let evals: Vec<Result<(u8, bool, u64), Failure>> = candidate_pads
+                .par_iter()
+                .map_init(
+                    || seed.build_engine(),
+                    |worker, p| {
+                        worker.reset_read_work(max_work);
+                        let rank = crate::search::pad_escape_rank(worker, p)?;
+                        let existing = if rank < 3 {
+                            existing_pad_escape(worker, p)?
+                        } else {
+                            false
+                        };
+                        Ok((rank, existing, worker.work_used()))
+                    },
+                )
+                .collect();
+            for (p, res) in candidate_pads.into_iter().zip(evals) {
+                let (pad_rank, has_existing, used) = res?;
+                engine.work.charge(used)?;
+                if let Some((_, rank)) = eligible.get_mut(&p.net) {
+                    if *rank > 1 && pad_rank < *rank && !has_existing {
+                        *rank = pad_rank;
+                    }
+                }
+            }
+            nets.sort_by_key(|net| eligible.get(net).map_or(3, |(_, rank)| *rank));
+            return Ok(());
+        }
+    }
     for p in &input.pads {
         if let Some((_, rank)) = eligible.get_mut(&p.net) {
             if *rank > 1 {
@@ -1021,16 +1092,56 @@ impl RouteUnitAdapter for SingleEndedAdapter {
             }
         }
         engine.charge_work(nets.len() as u64)?;
-        nets.sort_unstable_by_key(|&net| {
-            let (lo, hi, pad_count) = net_bounds[&net];
-            let hpwl = if pad_count == 0 {
-                0i128
-            } else {
-                (i128::from(hi[0]) - i128::from(lo[0])) + (i128::from(hi[1]) - i128::from(lo[1]))
-            };
-            (hpwl, pad_count, net)
-        });
-        prioritize_pad_escapes(engine, &mut nets)?;
+        let order_mode = engine.strategy().net_order;
+        match order_mode {
+            NetOrderMode::Baseline | NetOrderMode::ReverseIntraTier => {
+                nets.sort_unstable_by_key(|&net| {
+                    let (lo, hi, pad_count) = net_bounds[&net];
+                    let hpwl = if pad_count == 0 {
+                        0i128
+                    } else {
+                        (i128::from(hi[0]) - i128::from(lo[0]))
+                            + (i128::from(hi[1]) - i128::from(lo[1]))
+                    };
+                    (hpwl, pad_count, net)
+                });
+                prioritize_pad_escapes(engine, &mut nets)?;
+                if order_mode == NetOrderMode::ReverseIntraTier {
+                    nets.reverse();
+                }
+            }
+            NetOrderMode::EscapeConstrained => {
+                nets.sort_unstable_by_key(|&net| {
+                    let (lo, hi, pad_count) = net_bounds[&net];
+                    let hpwl = if pad_count == 0 {
+                        0i128
+                    } else {
+                        (i128::from(hi[0]) - i128::from(lo[0]))
+                            + (i128::from(hi[1]) - i128::from(lo[1]))
+                    };
+                    (pad_count, hpwl, net)
+                });
+                prioritize_pad_escapes(engine, &mut nets)?;
+            }
+            NetOrderMode::FewestPinsWidth => {
+                let default_layer = &engine.layer_names[0];
+                let default_w = engine.input.rules.width_nm;
+                nets.sort_unstable_by_key(|&net| {
+                    let (lo, hi, pad_count) = net_bounds[&net];
+                    let hpwl = if pad_count == 0 {
+                        0i128
+                    } else {
+                        (i128::from(hi[0]) - i128::from(lo[0]))
+                            + (i128::from(hi[1]) - i128::from(lo[1]))
+                    };
+                    let width = engine
+                        .effective_rules
+                        .track_width_for(net, default_layer)
+                        .unwrap_or(default_w);
+                    (pad_count, Reverse(width), hpwl, net)
+                });
+            }
+        }
         Ok(nets
             .into_iter()
             .map(|net| UnitSpec {
@@ -1938,19 +2049,30 @@ fn try_local_ripup_round(
             let pick_victim = |candidates: &[BlockerScore],
                                ripped_in_round: &BTreeSet<RouteUnitId>,
                                rip_counts: &BTreeMap<RouteUnitId, u32>,
-                               local_rip_deltas: &BTreeMap<RouteUnitId, u32>|
+                               local_rip_deltas: &BTreeMap<RouteUnitId, u32>,
+                               offset: usize|
              -> Option<usize> {
-                candidates.iter().position(|b| {
+                let mut iter = candidates.iter().enumerate().filter(|(_, b)| {
                     !ripped_in_round.contains(&b.unit)
                         && rip_counts.get(&b.unit).copied().unwrap_or(0)
                             + local_rip_deltas.get(&b.unit).copied().unwrap_or(0)
                             < MAX_RIPS_PER_UNIT
-                })
+                });
+                let first = iter.next()?.0;
+                if offset == 0 {
+                    return Some(first);
+                }
+                iter.nth(offset - 1).map(|(idx, _)| idx).or(Some(first))
             };
 
-            let Some(first_idx) =
-                pick_victim(&blockers, &ripped_in_round, rip_counts, &local_rip_deltas)
-            else {
+            let victim_offset = round_tx.engine.strategy().victim_offset;
+            let Some(first_idx) = pick_victim(
+                &blockers,
+                &ripped_in_round,
+                rip_counts,
+                &local_rip_deltas,
+                victim_offset,
+            ) else {
                 return Err(RoundOutcome::Unroutable);
             };
             let first_victim = blockers[first_idx].unit;
@@ -2047,6 +2169,7 @@ fn try_local_ripup_round(
                                 &ripped_in_round,
                                 rip_counts,
                                 &local_rip_deltas,
+                                0,
                             )
                         } else {
                             None
@@ -2215,6 +2338,7 @@ fn try_local_ripup_round(
                                 &ripped_in_round,
                                 rip_counts,
                                 &local_rip_deltas,
+                                0,
                             )
                         } else {
                             None
@@ -2332,7 +2456,7 @@ pub fn solve_with_adapter(
     adapter: &mut dyn RouteUnitAdapter,
     expanded: &mut u64,
 ) -> Result<NegotiationStats, Failure> {
-    let batch_limit = tx.engine.input().max_expansions;
+    let batch_limit = tx.engine.batch_max_expansions();
     if batch_limit == 0 || batch_limit > MAX_EXPANSIONS {
         return Err(Failure::new(
             Status::Invalid,
@@ -2376,7 +2500,7 @@ fn solve_with_adapter_units(
         original_order.insert(u.id, idx);
     }
 
-    let mut history = CongestionHistory::new();
+    let mut history = CongestionHistory::with_weight_mul(tx.engine.strategy().history_weight_num);
     let mut rip_counts: BTreeMap<RouteUnitId, u32> = BTreeMap::new();
     let mut failed_history_count: BTreeMap<RouteUnitId, u32> = BTreeMap::new();
     let mut failed_units: Vec<RouteUnitId> = Vec::new();

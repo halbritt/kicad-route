@@ -10,7 +10,8 @@ use crate::rules::{
 };
 use crate::search::PlacedViaKey;
 use crate::spatial::{DrillGeom, PadCore, SweptAabb, TrackGeom};
-use crate::{Engine, TransactionError};
+use crate::{Engine, NetOrderMode, TransactionError};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ops::ControlFlow;
 
@@ -3923,6 +3924,7 @@ fn enumerate_end_fanouts(
         }
     }
 
+    let mut candidates = Vec::new();
     for &li in &candidate_layers {
         let needs_via_escape = !allowed_layer_idxs.contains(&li);
         for &(_, dir) in &ranked_dirs {
@@ -3963,206 +3965,244 @@ fn enumerate_end_fanouts(
                 if p_fwd < -1.0 || n_fwd < -1.0 {
                     continue;
                 }
-                if needs_via_escape {
-                    let mut legal_escape = false;
-                    for &to_li in allowed_layer_idxs {
-                        let (from_l, to_l) = if is_end { (to_li, li) } else { (li, to_li) };
-                        if let Some((vp, vn, _, _)) =
-                            coupled_via_pair_check(engine, pair, g, dir, pos_on_left, from_l, to_l)?
-                        {
-                            let p_ok = vp.at == p_pad.at || !geometry::via_connects_pad(&vp, p_pad);
-                            let n_ok = vn.at == n_pad.at || !geometry::via_connects_pad(&vn, n_pad);
-                            if p_ok && n_ok {
-                                legal_escape = true;
+                candidates.push((li, needs_via_escape, dir, pos_on_left, g, gp, gn));
+            }
+        }
+    }
+
+    let eval_candidate = |eng: &Engine,
+                          li: usize,
+                          needs_via_escape: bool,
+                          dir: (f64, f64),
+                          pos_on_left: bool,
+                          g: Point,
+                          gp: Point,
+                          gn: Point|
+     -> Result<Option<EndFanout>, Failure> {
+        if needs_via_escape {
+            let mut legal_escape = false;
+            for &to_li in allowed_layer_idxs {
+                let (from_l, to_l) = if is_end { (to_li, li) } else { (li, to_li) };
+                if let Some((vp, vn, _, _)) =
+                    coupled_via_pair_check(eng, pair, g, dir, pos_on_left, from_l, to_l)?
+                {
+                    let p_ok = vp.at == p_pad.at || !geometry::via_connects_pad(&vp, p_pad);
+                    let n_ok = vn.at == n_pad.at || !geometry::via_connects_pad(&vn, n_pad);
+                    if p_ok && n_ok {
+                        legal_escape = true;
+                        break;
+                    }
+                }
+            }
+            if !legal_escape {
+                return Ok(None);
+            }
+        }
+        if let Some(imp) = &pair.impedance {
+            if !point_over_reference_zones(eng, gp, imp)
+                || !point_over_reference_zones(eng, gn, imp)
+            {
+                return Ok(None);
+            }
+        }
+
+        let path_short_and_non_oct = |path: &[Point], ew: i64| -> (usize, usize) {
+            let short_thresh = (ew.max(pair.width_nm) + 5_000) as f64;
+            let mut short_segs = 0usize;
+            if path.len() >= 3 {
+                for w in path.windows(2) {
+                    if w[0] != w[1] && dist_f64(w[0], w[1]) <= short_thresh {
+                        short_segs += 1;
+                    }
+                }
+                if dist_f64(path[0], path[path.len() - 1]) <= short_thresh {
+                    short_segs += 1;
+                }
+            }
+            let non_oct = path
+                .windows(2)
+                .filter(|w| {
+                    w[0] != w[1]
+                        && w[0][0] != w[1][0]
+                        && w[0][1] != w[1][1]
+                        && (w[1][0] - w[0][0]).abs() != (w[1][1] - w[0][1]).abs()
+                })
+                .count();
+            (short_segs, non_oct)
+        };
+
+        let mut best_overall: Option<((usize, u8, i64, usize, i64), EndFanout)> = None;
+        for &ew in &widths_to_try {
+            let mut p_paths = octilinear_elbow_paths(p_pad.at, gp);
+            if p_pad.at != gp
+                && !p_paths
+                    .iter()
+                    .any(|p| p.len() == 2 && p[0] == p_pad.at && p[1] == gp)
+            {
+                p_paths.push(vec![p_pad.at, gp]);
+            }
+            let mut n_paths = octilinear_elbow_paths(n_pad.at, gn);
+            if n_pad.at != gn
+                && !n_paths
+                    .iter()
+                    .any(|p| p.len() == 2 && p[0] == n_pad.at && p[1] == gn)
+            {
+                n_paths.push(vec![n_pad.at, gn]);
+            }
+            let path_legal = |points: &[Point], net| -> Result<bool, Failure> {
+                for seg in points.windows(2) {
+                    if !legal_edge_with_width(eng, net, li, seg[0], seg[1], ew)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
+            let mut best_ew: Option<((usize, i64, usize, i64), EndFanout)> = None;
+            for pp in &p_paths {
+                if !fanout_path_exits_pad_cleanly(pp, p_pad, ew, pair.width_nm) {
+                    continue;
+                }
+                if !path_legal(pp, pair.pos_net)? {
+                    continue;
+                }
+                for np in &n_paths {
+                    if !fanout_path_exits_pad_cleanly(np, n_pad, ew, pair.width_nm) {
+                        continue;
+                    }
+                    if !path_legal(np, pair.neg_net)? {
+                        continue;
+                    }
+                    let mut cross_ok = true;
+                    for ps in pp.windows(2) {
+                        if ps[0] == ps[1] {
+                            continue;
+                        }
+                        for ns in np.windows(2) {
+                            if ns[0] == ns[1] {
+                                continue;
+                            }
+                            if !fanout_trunk_pair_ok(pair, ps[0], ps[1], ew, ns[0], ns[1], ew)
+                                || !pair_mask_disjoint(eng, li, ps[0], ps[1], ew, ns[0], ns[1], ew)?
+                            {
+                                cross_ok = false;
                                 break;
                             }
                         }
-                    }
-                    if !legal_escape {
-                        continue;
-                    }
-                }
-                if let Some(imp) = &pair.impedance {
-                    if !point_over_reference_zones(engine, gp, imp)
-                        || !point_over_reference_zones(engine, gn, imp)
-                    {
-                        continue;
-                    }
-                }
-
-                let path_short_and_non_oct = |path: &[Point], ew: i64| -> (usize, usize) {
-                    let short_thresh = (ew.max(pair.width_nm) + 5_000) as f64;
-                    let mut short_segs = 0usize;
-                    if path.len() >= 3 {
-                        for w in path.windows(2) {
-                            if w[0] != w[1] && dist_f64(w[0], w[1]) <= short_thresh {
-                                short_segs += 1;
-                            }
-                        }
-                        if dist_f64(path[0], path[path.len() - 1]) <= short_thresh {
-                            short_segs += 1;
+                        if !cross_ok {
+                            break;
                         }
                     }
-                    let non_oct = path
+                    if !cross_ok {
+                        continue;
+                    }
+                    let lp: f64 = pp.windows(2).map(|w| dist_f64(w[0], w[1])).sum();
+                    let ln: f64 = np.windows(2).map(|w| dist_f64(w[0], w[1])).sum();
+                    let skew_nm = (lp - ln).abs().round() as i64;
+                    let pos_segs: Vec<_> = pp
                         .windows(2)
-                        .filter(|w| {
-                            w[0] != w[1]
-                                && w[0][0] != w[1][0]
-                                && w[0][1] != w[1][1]
-                                && (w[1][0] - w[0][0]).abs() != (w[1][1] - w[0][1]).abs()
+                        .filter(|w| w[0] != w[1])
+                        .map(|w| (w[0], w[1], ew))
+                        .collect();
+                    let neg_segs: Vec<_> = np
+                        .windows(2)
+                        .filter(|w| w[0] != w[1])
+                        .map(|w| (w[0], w[1], ew))
+                        .collect();
+                    let lname = eng.layer_name(li);
+                    let fan_tracks: Vec<Track> = pos_segs
+                        .iter()
+                        .map(|&(a, b, w)| Track {
+                            id: String::new(),
+                            net: pair.pos_net,
+                            start: a,
+                            end: b,
+                            width_nm: w,
+                            locked: false,
+                            layer: lname.to_owned(),
                         })
-                        .count();
-                    (short_segs, non_oct)
-                };
-
-                let mut best_overall: Option<((usize, u8, i64, usize, i64), EndFanout)> = None;
-                'esc: for &ew in &widths_to_try {
-                    let mut p_paths = octilinear_elbow_paths(p_pad.at, gp);
-                    if p_pad.at != gp
-                        && !p_paths
-                            .iter()
-                            .any(|p| p.len() == 2 && p[0] == p_pad.at && p[1] == gp)
-                    {
-                        p_paths.push(vec![p_pad.at, gp]);
-                    }
-                    let mut n_paths = octilinear_elbow_paths(n_pad.at, gn);
-                    if n_pad.at != gn
-                        && !n_paths
-                            .iter()
-                            .any(|p| p.len() == 2 && p[0] == n_pad.at && p[1] == gn)
-                    {
-                        n_paths.push(vec![n_pad.at, gn]);
-                    }
-                    let path_legal = |points: &[Point], net| -> Result<bool, Failure> {
-                        for seg in points.windows(2) {
-                            if !legal_edge_with_width(engine, net, li, seg[0], seg[1], ew)? {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
+                        .chain(neg_segs.iter().map(|&(a, b, w)| Track {
+                            id: String::new(),
+                            net: pair.neg_net,
+                            start: a,
+                            end: b,
+                            width_nm: w,
+                            locked: false,
+                            layer: lname.to_owned(),
+                        }))
+                        .collect();
+                    let est_uncoupled_nm = measure_tracks_uncoupled_nm(pair, &fan_tracks);
+                    let uncoupled_nm = lp.max(ln).round() as i64;
+                    let (sp, op) = path_short_and_non_oct(pp, ew);
+                    let (sn, on) = path_short_and_non_oct(np, ew);
+                    let short_seg_count = sp + sn;
+                    let non_oct_count = op + on;
+                    let key = (short_seg_count, skew_nm, non_oct_count, uncoupled_nm);
+                    let cand = EndFanout {
+                        gather: g,
+                        gp,
+                        gn,
+                        dir,
+                        layer_idx: li,
+                        pos_on_left,
+                        pos_segs,
+                        neg_segs,
+                        uncoupled_nm,
+                        est_uncoupled_nm,
+                        skew_nm,
+                        short_seg_count,
                     };
-                    let mut best_ew: Option<((usize, i64, usize, i64), EndFanout)> = None;
-                    for pp in &p_paths {
-                        if !fanout_path_exits_pad_cleanly(pp, p_pad, ew, pair.width_nm) {
-                            continue;
-                        }
-                        if !path_legal(pp, pair.pos_net)? {
-                            continue;
-                        }
-                        for np in &n_paths {
-                            if !fanout_path_exits_pad_cleanly(np, n_pad, ew, pair.width_nm) {
-                                continue;
-                            }
-                            if !path_legal(np, pair.neg_net)? {
-                                continue;
-                            }
-                            let mut cross_ok = true;
-                            for ps in pp.windows(2) {
-                                if ps[0] == ps[1] {
-                                    continue;
-                                }
-                                for ns in np.windows(2) {
-                                    if ns[0] == ns[1] {
-                                        continue;
-                                    }
-                                    if !fanout_trunk_pair_ok(
-                                        pair, ps[0], ps[1], ew, ns[0], ns[1], ew,
-                                    ) || !pair_mask_disjoint(
-                                        engine, li, ps[0], ps[1], ew, ns[0], ns[1], ew,
-                                    )? {
-                                        cross_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !cross_ok {
-                                    break;
-                                }
-                            }
-                            if !cross_ok {
-                                continue;
-                            }
-                            let lp: f64 = pp.windows(2).map(|w| dist_f64(w[0], w[1])).sum();
-                            let ln: f64 = np.windows(2).map(|w| dist_f64(w[0], w[1])).sum();
-                            let skew_nm = (lp - ln).abs().round() as i64;
-                            let pos_segs: Vec<_> = pp
-                                .windows(2)
-                                .filter(|w| w[0] != w[1])
-                                .map(|w| (w[0], w[1], ew))
-                                .collect();
-                            let neg_segs: Vec<_> = np
-                                .windows(2)
-                                .filter(|w| w[0] != w[1])
-                                .map(|w| (w[0], w[1], ew))
-                                .collect();
-                            let lname = engine.layer_name(li);
-                            let fan_tracks: Vec<Track> = pos_segs
-                                .iter()
-                                .map(|&(a, b, w)| Track {
-                                    id: String::new(),
-                                    net: pair.pos_net,
-                                    start: a,
-                                    end: b,
-                                    width_nm: w,
-                                    locked: false,
-                                    layer: lname.to_owned(),
-                                })
-                                .chain(neg_segs.iter().map(|&(a, b, w)| Track {
-                                    id: String::new(),
-                                    net: pair.neg_net,
-                                    start: a,
-                                    end: b,
-                                    width_nm: w,
-                                    locked: false,
-                                    layer: lname.to_owned(),
-                                }))
-                                .collect();
-                            let est_uncoupled_nm = measure_tracks_uncoupled_nm(pair, &fan_tracks);
-                            let uncoupled_nm = lp.max(ln).round() as i64;
-                            let (sp, op) = path_short_and_non_oct(pp, ew);
-                            let (sn, on) = path_short_and_non_oct(np, ew);
-                            let short_seg_count = sp + sn;
-                            let non_oct_count = op + on;
-                            let key = (short_seg_count, skew_nm, non_oct_count, uncoupled_nm);
-                            let cand = EndFanout {
-                                gather: g,
-                                gp,
-                                gn,
-                                dir,
-                                layer_idx: li,
-                                pos_on_left,
-                                pos_segs,
-                                neg_segs,
-                                uncoupled_nm,
-                                est_uncoupled_nm,
-                                skew_nm,
-                                short_seg_count,
-                            };
-                            if best_ew.as_ref().is_none_or(|(bk, _)| key < *bk) {
-                                best_ew = Some((key, cand));
-                            }
-                        }
-                    }
-                    if let Some((ew_key, fan)) = best_ew {
-                        if ew == pair.width_nm && ew_key.0 == 0 {
-                            out.push(fan);
-                            best_overall = None;
-                            break 'esc;
-                        }
-                        let okey = (
-                            ew_key.0,
-                            u8::from(ew < pair.width_nm),
-                            ew_key.1,
-                            ew_key.2,
-                            ew_key.3,
-                        );
-                        if best_overall.as_ref().is_none_or(|(bk, _)| okey < *bk) {
-                            best_overall = Some((okey, fan));
-                        }
+                    if best_ew.as_ref().is_none_or(|(bk, _)| key < *bk) {
+                        best_ew = Some((key, cand));
                     }
                 }
-                if let Some((_, fan)) = best_overall {
-                    out.push(fan);
+            }
+            if let Some((ew_key, fan)) = best_ew {
+                if ew == pair.width_nm && ew_key.0 == 0 {
+                    return Ok(Some(fan));
                 }
+                let okey = (
+                    ew_key.0,
+                    u8::from(ew < pair.width_nm),
+                    ew_key.1,
+                    ew_key.2,
+                    ew_key.3,
+                );
+                if best_overall.as_ref().is_none_or(|(bk, _)| okey < *bk) {
+                    best_overall = Some((okey, fan));
+                }
+            }
+        }
+        Ok(best_overall.map(|(_, fan)| fan))
+    };
+
+    if engine.parallel_subkernels() && candidates.len() >= 8 {
+        let max_work = engine.work.remaining();
+        let seed = engine.read_seed(max_work);
+        let results: Vec<Result<(Option<EndFanout>, u64), Failure>> = candidates
+            .par_iter()
+            .map_init(
+                || seed.build_engine(),
+                |worker, &(li, needs_via_escape, dir, pos_on_left, g, gp, gn)| {
+                    worker.reset_read_work(max_work);
+                    let fan =
+                        eval_candidate(worker, li, needs_via_escape, dir, pos_on_left, g, gp, gn)?;
+                    Ok((fan, worker.work_used()))
+                },
+            )
+            .collect();
+        for res in results {
+            let (fan_opt, used) = res?;
+            engine.work.charge(used)?;
+            if let Some(fan) = fan_opt {
+                out.push(fan);
+            }
+        }
+    } else {
+        for (li, needs_via_escape, dir, pos_on_left, g, gp, gn) in candidates {
+            if let Some(fan) =
+                eval_candidate(engine, li, needs_via_escape, dir, pos_on_left, g, gp, gn)?
+            {
+                out.push(fan);
             }
         }
     }
@@ -5608,7 +5648,8 @@ fn astar_coupled_centerline(
         (dx as f64 / l, dy as f64 / l)
     };
 
-    let via_base_cost = 600_000u64;
+    let strat = engine.strategy();
+    let via_base_cost = (600_000u64.saturating_mul(strat.via_cost_num) / strat.via_cost_den).max(1);
     let via_diam_est = engine
         .effective_rules
         .via_dims_for(pair.pos_net, false, &engine.layer_names)
@@ -5742,7 +5783,7 @@ fn astar_coupled_centerline(
     }
     let mut expansions = 0usize;
     let max_expansions =
-        (engine.input.max_expansions as usize).min(CENTERLINE_EXPANSIONS_PER_FANOUT);
+        (engine.batch_max_expansions() as usize).min(CENTERLINE_EXPANSIONS_PER_FANOUT);
     let mut snap_attempts = 0usize;
 
     let reconstruct_runs = |chain: &[Pose],
@@ -6378,7 +6419,7 @@ fn route_single_diff_pair(
     step_penalty: &dyn Fn(u8, Point) -> u64,
     via_penalty: &dyn Fn(Point, u8, u8) -> u64,
 ) -> Result<(), Failure> {
-    let mut budget = TrialBudget::fixed(engine.input.max_expansions);
+    let mut budget = TrialBudget::fixed(engine.batch_max_expansions());
     match route_single_diff_pair_inner(
         engine,
         pair,
@@ -6657,8 +6698,73 @@ impl RouteUnitAdapter for CompositeRouteAdapter {
             .map(|n| n.id)
             .collect();
         engine.charge_work(se_nets.len() as u64)?;
-        se_nets.sort_unstable();
-        crate::negotiate::prioritize_pad_escapes(engine, &mut se_nets)?;
+        let order_mode = engine.strategy().net_order;
+        match order_mode {
+            NetOrderMode::Baseline | NetOrderMode::ReverseIntraTier => {
+                se_nets.sort_unstable();
+                crate::negotiate::prioritize_pad_escapes(engine, &mut se_nets)?;
+                if order_mode == NetOrderMode::ReverseIntraTier {
+                    se_nets.reverse();
+                }
+            }
+            NetOrderMode::EscapeConstrained => {
+                let mut net_bounds: BTreeMap<u32, ([i64; 2], [i64; 2], usize)> = BTreeMap::new();
+                for &n in &se_nets {
+                    net_bounds.insert(n, ([i64::MAX, i64::MAX], [i64::MIN, i64::MIN], 0));
+                }
+                for pad in &engine.input().pads {
+                    if let Some((lo, hi, count)) = net_bounds.get_mut(&pad.net) {
+                        lo[0] = lo[0].min(pad.at[0]);
+                        lo[1] = lo[1].min(pad.at[1]);
+                        hi[0] = hi[0].max(pad.at[0]);
+                        hi[1] = hi[1].max(pad.at[1]);
+                        *count += 1;
+                    }
+                }
+                se_nets.sort_unstable_by_key(|&net| {
+                    let (lo, hi, pad_count) = net_bounds[&net];
+                    let hpwl = if pad_count == 0 {
+                        0i128
+                    } else {
+                        (i128::from(hi[0]) - i128::from(lo[0]))
+                            + (i128::from(hi[1]) - i128::from(lo[1]))
+                    };
+                    (pad_count, hpwl, net)
+                });
+                crate::negotiate::prioritize_pad_escapes(engine, &mut se_nets)?;
+            }
+            NetOrderMode::FewestPinsWidth => {
+                let mut net_bounds: BTreeMap<u32, ([i64; 2], [i64; 2], usize)> = BTreeMap::new();
+                for &n in &se_nets {
+                    net_bounds.insert(n, ([i64::MAX, i64::MAX], [i64::MIN, i64::MIN], 0));
+                }
+                for pad in &engine.input().pads {
+                    if let Some((lo, hi, count)) = net_bounds.get_mut(&pad.net) {
+                        lo[0] = lo[0].min(pad.at[0]);
+                        lo[1] = lo[1].min(pad.at[1]);
+                        hi[0] = hi[0].max(pad.at[0]);
+                        hi[1] = hi[1].max(pad.at[1]);
+                        *count += 1;
+                    }
+                }
+                let default_layer = &engine.layer_names[0];
+                let default_w = engine.input.rules.width_nm;
+                se_nets.sort_unstable_by_key(|&net| {
+                    let (lo, hi, pad_count) = net_bounds[&net];
+                    let hpwl = if pad_count == 0 {
+                        0i128
+                    } else {
+                        (i128::from(hi[0]) - i128::from(lo[0]))
+                            + (i128::from(hi[1]) - i128::from(lo[1]))
+                    };
+                    let width = engine
+                        .effective_rules
+                        .track_width_for(net, default_layer)
+                        .unwrap_or(default_w);
+                    (pad_count, std::cmp::Reverse(width), hpwl, net)
+                });
+            }
+        }
         out.extend(se_nets.into_iter().map(|net| UnitSpec {
             id: RouteUnitId::SingleNet(net),
             nets: vec![net],

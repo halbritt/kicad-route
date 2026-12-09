@@ -218,7 +218,7 @@ fn the_mesh_joins_a_plated_connector_and_surface_land_before_the_grid_can_cross_
     use crate::negotiate::TrialBudget;
     use crate::search::TargetBounds;
 
-    let mut input = board(false, false, true).input;
+    let mut input = board(false, false, true).input.clone();
     input.bounds.max[1] = 100 * MM;
     let destination = [11_250_000, 97 * MM];
     input.pads[1].at = destination;
@@ -300,7 +300,7 @@ fn the_mesh_joins_a_plated_connector_and_surface_land_before_the_grid_can_cross_
 
 #[test]
 fn a_recessed_plane_channel_needs_the_last_clear_point_beyond_the_first_mesh_step() {
-    let mut input = board(false, false, true).input;
+    let mut input = board(false, false, true).input.clone();
     // The opening is two steps to the west. A guard on the far side
     // prevents a third step. One mesh step from either pad cannot see it.
     for corner in &mut input.rule_areas[0].outer {
@@ -328,7 +328,7 @@ fn buried_copper_can_reach_a_distant_plated_pad_without_another_drill() {
     use crate::{components::Copper, negotiate::TrialBudget, search::TargetBounds};
 
     for closed in [false, true] {
-        let mut input = board(false, closed, true).input;
+        let mut input = board(false, closed, true).input.clone();
         input.bounds.max[1] = 100 * MM;
         let mut pad = input.pads[0].clone();
         pad.at = [10 * MM, 97 * MM];

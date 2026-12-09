@@ -87,6 +87,18 @@ fn write_stderr_line(text: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{text}");
 }
 
+fn parse_threads_value(raw: &str) -> Result<usize, String> {
+    if raw == "auto" {
+        return Ok(kicad_route_engine::resolve_thread_count(None));
+    }
+    match raw.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(n),
+        _ => Err(format!(
+            "invalid --threads value {raw:?}: expected 'auto' or positive integer"
+        )),
+    }
+}
+
 pub(crate) fn run_main(args: &[OsString]) -> u8 {
     if args
         .get(1)
@@ -96,7 +108,7 @@ pub(crate) fn run_main(args: &[OsString]) -> u8 {
             use std::io::Write as _;
             let _ = writeln!(
                 std::io::stdout().lock(),
-                "usage: kicad-route-engine <INPUT.json> <OUTPUT.json>"
+                "usage: kicad-route-engine [--threads <N|auto>] <INPUT.json> <OUTPUT.json>"
             );
         }
         return kicad_route_engine::orchestration::run_cli(&args[1..2]);
@@ -104,7 +116,48 @@ pub(crate) fn run_main(args: &[OsString]) -> u8 {
     if args.get(1).is_some_and(|arg| arg == "route-native") {
         return kicad_route_engine::orchestration::run_cli(&args[2..]);
     }
-    run(args, kicad_route_engine::run_json)
+    let mut threads = 1usize;
+    let mut forwarded = Vec::with_capacity(args.len());
+    if let Some(prog) = args.first() {
+        forwarded.push(prog.clone());
+    }
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        if arg == "--threads" {
+            let Some(val) = args.get(i + 1) else {
+                write_stderr_line(
+                    "missing value for --threads; expected 'auto' or positive integer",
+                );
+                return 8;
+            };
+            match parse_threads_value(&val.to_string_lossy()) {
+                Ok(n) => threads = n,
+                Err(msg) => {
+                    write_stderr_line(&msg);
+                    return 8;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--threads=") {
+            match parse_threads_value(val) {
+                Ok(n) => threads = n,
+                Err(msg) => {
+                    write_stderr_line(&msg);
+                    return 8;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        forwarded.push(args[i].clone());
+        i += 1;
+    }
+    run(&forwarded, |bytes| {
+        kicad_route_engine::run_json_with_threads(bytes, threads)
+    })
 }
 
 pub(crate) fn run(args: &[OsString], executor: impl FnOnce(&[u8]) -> Output) -> u8 {

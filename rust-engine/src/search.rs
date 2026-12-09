@@ -30,8 +30,9 @@ use crate::Engine;
 #[cfg(test)]
 use contact_bound::contact_steps;
 use contact_bound::TargetBounds;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap};
 
 fn add_search_cost(left: u64, right: u64) -> Result<u64, Failure> {
     left.checked_add(right).ok_or_else(|| {
@@ -125,7 +126,7 @@ impl ConflictFilter {
 // so even a narrow, off-grid region can receive a centerline landing.
 #[derive(Default)]
 struct FillLandings {
-    rows: HashMap<(*const OutlinePolygon, usize, i64), Vec<(i64, i64)>>,
+    rows: FxHashMap<(*const OutlinePolygon, usize, i64), Vec<(i64, i64)>>,
     entries: usize,
 }
 
@@ -170,7 +171,7 @@ impl FillLandings {
 }
 
 struct BackwardHeuristic {
-    dist: HashMap<(Point, u8), u64>,
+    dist: FxHashMap<(Point, u8), u64>,
     fallback: u64,
 }
 
@@ -183,13 +184,13 @@ pub struct Path {
 
 struct ViaHistoryArena {
     entries: Vec<Vec<PlacedViaKey>>,
-    intern: HashMap<Vec<PlacedViaKey>, u32>,
+    intern: FxHashMap<Vec<PlacedViaKey>, u32>,
     total_len: usize,
 }
 
 impl ViaHistoryArena {
     fn new() -> Self {
-        let mut intern = HashMap::new();
+        let mut intern = FxHashMap::default();
         intern.insert(Vec::new(), 0);
         Self {
             entries: vec![Vec::new()],
@@ -256,13 +257,13 @@ impl ViaHistoryArena {
 
 struct TrackViaBlockedArena {
     entries: Vec<Vec<u16>>,
-    intern: HashMap<Vec<u16>, u32>,
+    intern: FxHashMap<Vec<u16>, u32>,
     total_len: usize,
 }
 
 impl TrackViaBlockedArena {
     fn new() -> Self {
-        let mut intern = HashMap::new();
+        let mut intern = FxHashMap::default();
         intern.insert(Vec::new(), 0);
         Self {
             entries: vec![Vec::new()],
@@ -1076,7 +1077,7 @@ fn component_starts(
 ) -> Result<Vec<(Point, u8, bool)>, Failure> {
     let stackup = engine.all_layers_slice();
     let l_count = engine.layer_count();
-    let via_cost = engine.effective_rules.via_cost.max(1);
+    let via_cost = engine.base_via_cost();
     let mut track_starts: BTreeSet<(Point, u8)> = BTreeSet::new();
     let mut via_only_starts: BTreeSet<(Point, u8)> = BTreeSet::new();
     let mut via_seed_buf: Vec<(u8, PlacedViaKey, u64)> = Vec::new();
@@ -1277,7 +1278,7 @@ fn search_component_path(
     let landings = std::cell::RefCell::new(FillLandings::default());
     let stackup = engine.all_layers_slice();
     let l_count = engine.layer_count();
-    let via_cost = engine.effective_rules.via_cost.max(1);
+    let via_cost = engine.base_via_cost();
     let start_vec = match additional_starts {
         Some(starts) => starts.to_vec(),
         None => component_starts(
@@ -2875,8 +2876,8 @@ fn compute_backward_heuristic(
         phases.insert((s[0].rem_euclid(grid), s[1].rem_euclid(grid)));
     }
 
-    let mut best_d: HashMap<(Point, u8), u64> = HashMap::new();
-    let mut settled_d: HashMap<(Point, u8), u64> = HashMap::new();
+    let mut best_d: FxHashMap<(Point, u8), u64> = FxHashMap::default();
+    let mut settled_d: FxHashMap<(Point, u8), u64> = FxHashMap::default();
     let mut pq: BinaryHeap<Reverse<(u64, Point, u8)>> = BinaryHeap::new();
 
     for target in targets {
@@ -3232,7 +3233,7 @@ fn walk_multilayer(
     let mut via_arena = ViaHistoryArena::new();
     let mut tv_arena = TrackViaBlockedArena::new();
     let mut queue = BinaryHeap::new();
-    let mut best: HashMap<State, u64> = HashMap::new();
+    let mut best: FxHashMap<State, u64> = FxHashMap::default();
     let track_run_origin = net != 0 && engine.input.rules.same_net_hole_clearance_nm > 0;
     // Compare the subset histories and via counts within each group. All
     // other fields must match, including the origin of a run whose copper
@@ -3243,14 +3244,14 @@ fn walk_multilayer(
         via_count: 0,
         ..s
     };
-    type Settled = HashMap<State, Vec<(u32, u32, u16, u64)>>;
-    let mut settled_by_pos = Settled::new();
-    let mut parent: HashMap<State, (State, PathEdge)> = HashMap::new();
+    type Settled = FxHashMap<State, Vec<(u32, u32, u16, u64)>>;
+    let mut settled_by_pos = Settled::default();
+    let mut parent: FxHashMap<State, (State, PathEdge)> = FxHashMap::default();
     let can_cache_vias = frontier.is_some() && l_count >= 2;
     let only_through_vias =
         !engine.effective_rules.allow_blind_buried_vias && !engine.effective_rules.allow_microvias;
-    let mut via_cache: HashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)> =
-        HashMap::new();
+    let mut via_cache: FxHashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)> =
+        FxHashMap::default();
     for &(at, layer, via_only) in starts {
         engine.work.search_storage(
             queue.len() + best.len() + parent.len() + via_arena.total_len + tv_arena.total_len + 2,
@@ -3304,7 +3305,7 @@ fn walk_multilayer(
     };
 
     fn reconstruct_path(
-        parent: &HashMap<State, (State, PathEdge)>,
+        parent: &FxHashMap<State, (State, PathEdge)>,
         work: &WorkBudget,
         goal_state: State,
         goal_cost: u64,
@@ -3379,7 +3380,7 @@ fn walk_multilayer(
                     + via_cache.len()
                     + via_arena.total_len
                     + tv_arena.total_len;
-                let via_cost = engine.effective_rules.via_cost.max(1);
+                let via_cost = engine.base_via_cost();
                 let remaining = budget.current_limit.saturating_sub(*expanded);
                 let allowance =
                     retry_allowance.unwrap_or(remaining / engine.input.nets.len().max(1) as u64);
@@ -3877,8 +3878,8 @@ enum MeetRecord {
 }
 
 fn reconstruct_bi_path(
-    parent_fwd: &HashMap<State, (State, PathEdge)>,
-    parent_bwd: &HashMap<BiKey, BwdStep>,
+    parent_fwd: &FxHashMap<State, (State, PathEdge)>,
+    parent_bwd: &FxHashMap<BiKey, BwdStep>,
     work: &WorkBudget,
     rec: &MeetRecord,
     total_cost: u64,
@@ -4000,11 +4001,11 @@ fn seed_backward_a_star(
         &mut Vec<(u8, PlacedViaKey, u64)>,
         Option<&mut Vec<(u8, u8, bool)>>,
     ) -> Result<(), Failure>,
-    via_cache: &mut HashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)>,
+    via_cache: &mut FxHashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)>,
     q_bwd: &mut BinaryHeap<Reverse<(u64, TieG, BiKey)>>,
-    best_bwd: &mut HashMap<BiKey, u64>,
-    parent_bwd: &mut HashMap<BiKey, BwdStep>,
-    best_fwd_meet: &HashMap<BiKey, u64>,
+    best_bwd: &mut FxHashMap<BiKey, u64>,
+    parent_bwd: &mut FxHashMap<BiKey, BwdStep>,
+    best_fwd_meet: &FxHashMap<BiKey, u64>,
     best_mu: &mut Option<(u64, MeetRecord)>,
 ) -> Result<(), Failure> {
     let stackup = engine.all_layers_slice();
@@ -4589,18 +4590,18 @@ fn walk_multilayer_bidirectional(
     let mut reverse_sources: Option<ReverseSources> = None;
 
     let mut q_fwd: BinaryHeap<Reverse<(u64, TieG, State)>> = BinaryHeap::new();
-    let mut best_fwd: HashMap<State, u64> = HashMap::new();
-    let mut best_fwd_meet: HashMap<BiKey, u64> = HashMap::new();
-    let mut settled_fwd: std::collections::HashSet<State> = std::collections::HashSet::new();
-    let mut parent_fwd: HashMap<State, (State, PathEdge)> = HashMap::new();
+    let mut best_fwd: FxHashMap<State, u64> = FxHashMap::default();
+    let mut best_fwd_meet: FxHashMap<BiKey, u64> = FxHashMap::default();
+    let mut settled_fwd: FxHashSet<State> = FxHashSet::default();
+    let mut parent_fwd: FxHashMap<State, (State, PathEdge)> = FxHashMap::default();
 
     let mut q_bwd: BinaryHeap<Reverse<(u64, TieG, BiKey)>> = BinaryHeap::new();
-    let mut best_bwd: HashMap<BiKey, u64> = HashMap::new();
-    let mut settled_bwd: std::collections::HashSet<BiKey> = std::collections::HashSet::new();
-    let mut parent_bwd: HashMap<BiKey, BwdStep> = HashMap::new();
+    let mut best_bwd: FxHashMap<BiKey, u64> = FxHashMap::default();
+    let mut settled_bwd: FxHashSet<BiKey> = FxHashSet::default();
+    let mut parent_bwd: FxHashMap<BiKey, BwdStep> = FxHashMap::default();
 
-    let mut via_cache: HashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)> =
-        HashMap::new();
+    let mut via_cache: FxHashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)> =
+        FxHashMap::default();
     let mut via_only_unpopped = 0usize;
     for &(at, layer, via_only) in starts {
         engine
