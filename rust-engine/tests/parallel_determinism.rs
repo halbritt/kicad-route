@@ -270,11 +270,69 @@ fn parallel_runs_are_deterministic_across_repeated_invocations() {
 
 #[test]
 fn thermal_contacts_with_threads_are_deterministic() {
-    let input = congested_crossing_input();
-    let contacts: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut input = congested_crossing_input();
+    let pad_a = pad(501, 1, [3_000_000, 15_000_000], &["F.Cu"]);
+    let pad_b = pad(502, 1, [4_000_000, 15_000_000], &["F.Cu"]);
+    let mut pad_c = pad(503, 1, [6_000_000, 15_000_000], &["F.Cu"]);
+    pad_c.zone_connection = PadZoneConnection::Thermal;
+    let zone_id = id(600);
+    let pad_c_id = pad_c.id.clone();
+    input.pads.push(pad_a);
+    input.pads.push(pad_b);
+    input.pads.push(pad_c);
+    input.zones.push(Zone {
+        id: zone_id.clone(),
+        name: Some("THERMAL_Z".into()),
+        net: 1,
+        layers: vec!["F.Cu".into()],
+        outer: vec![
+            [2_000_000, 14_000_000],
+            [7_000_000, 14_000_000],
+            [7_000_000, 16_000_000],
+            [2_000_000, 16_000_000],
+        ],
+        holes: Vec::new(),
+        extra_polygons: Vec::new(),
+        priority: 0,
+        local_clearance_nm: 0,
+        min_thickness_nm: 100_000,
+        connection: ZoneConnection::Thermal,
+        thermal_gap_nm: 200_000,
+        thermal_spoke_width_nm: 200_000,
+        island_removal: ZoneIslandRemoval::Always,
+        island_area_min_nm2: 0,
+        fill_mode: ZoneFillMode::Polygon,
+        filled: true,
+        refillable: true,
+        locked: false,
+        layer_fills: vec![ZoneLayerFill {
+            layer: "F.Cu".into(),
+            polygons: vec![
+                OutlinePolygon {
+                    outer: vec![
+                        [2_500_000, 14_500_000],
+                        [4_500_000, 14_500_000],
+                        [4_500_000, 15_500_000],
+                        [2_500_000, 15_500_000],
+                    ],
+                    holes: Vec::new(),
+                },
+                OutlinePolygon {
+                    outer: vec![
+                        [5_500_000, 14_500_000],
+                        [6_500_000, 14_500_000],
+                        [6_500_000, 15_500_000],
+                        [5_500_000, 15_500_000],
+                    ],
+                    holes: Vec::new(),
+                },
+            ],
+        }],
+    });
+    let contacts = BTreeSet::from([(zone_id, pad_c_id)]);
     for threads in [1usize, 4, 8] {
         let first = run_with_thermal_contacts_and_threads(input.clone(), None, &contacts, threads);
-        assert_eq!(first.status, Status::Complete);
+        assert_eq!(first.status, Status::Complete, "{:?}", first.reason);
         let first_bytes = serde_json::to_vec(&first).unwrap();
         for _ in 0..5 {
             let next =
@@ -439,6 +497,68 @@ fn portfolio_outcome_reports_arm_and_never_regresses_quality() {
     assert_eq!(base.output.status, Status::Complete);
     assert_eq!(p8.output.status, Status::Complete);
     assert!(p8.output.added_vias.len() <= base.output.added_vias.len());
+}
+
+#[test]
+fn parallel_prioritize_pad_escapes_accounts_exact_work_and_enforces_max_work() {
+    // 5 symmetric horizontal nets (10 pads >= 8 threshold) so Arm 0 and Arm 1
+    // share the exact same ordering and prioritize_pad_escapes runs in parallel at threads=2.
+    let mut input = empty_input([40_000_000, 30_000_000], vec!["F.Cu".into(), "B.Cu".into()]);
+    input.nets.push(Net {
+        id: 0,
+        name: String::new(),
+    });
+    let mut next_id = 1u64;
+    for idx in 0..5u32 {
+        let net_id = idx + 1;
+        let y = 5_000_000 + i64::from(idx) * 4_000_000;
+        input.nets.push(Net {
+            id: net_id,
+            name: format!("PNET_{net_id}"),
+        });
+        input
+            .pads
+            .push(pad(next_id, net_id, [5_000_000, y], &["F.Cu"]));
+        next_id += 1;
+        input
+            .pads
+            .push(pad(next_id, net_id, [15_000_000, y], &["F.Cu"]));
+        next_id += 1;
+    }
+
+    let out_t1 = run_with_threads(input.clone(), 1);
+    let out_t2 = run_with_threads(input.clone(), 2);
+    assert_eq!(out_t1.status, Status::Complete);
+    assert_eq!(out_t2.status, Status::Complete);
+    assert_eq!(out_t2.work_used, out_t1.work_used);
+    assert_eq!(out_t2.expanded_states, out_t1.expanded_states);
+
+    let mut tight = input;
+    tight.limits.max_work = out_t1.work_used - 1;
+    let tight_t1 = run_with_threads(tight.clone(), 1);
+    let tight_t2 = run_with_threads(tight, 2);
+    assert_eq!(tight_t1.status, Status::WorkExhausted);
+    assert_eq!(tight_t2.status, Status::WorkExhausted);
+    assert_eq!(tight_t2.work_used, tight_t1.work_used);
+}
+
+#[test]
+fn parallel_enumerate_end_fanouts_accounts_exact_work_and_enforces_max_work() {
+    let input = diff_pair_mixed_input();
+    let out_t1 = run_with_threads(input.clone(), 1);
+    let out_t2 = run_with_threads(input.clone(), 2);
+    assert_eq!(out_t1.status, Status::Complete);
+    assert_eq!(out_t2.status, Status::Complete);
+    assert_eq!(out_t2.work_used, out_t1.work_used);
+    assert_eq!(out_t2.expanded_states, out_t1.expanded_states);
+
+    let mut tight = input;
+    tight.limits.max_work = out_t1.work_used - 1;
+    let tight_t1 = run_with_threads(tight.clone(), 1);
+    let tight_t2 = run_with_threads(tight, 2);
+    assert_eq!(tight_t1.status, Status::WorkExhausted);
+    assert_eq!(tight_t2.status, Status::WorkExhausted);
+    assert_eq!(tight_t2.work_used, tight_t1.work_used);
 }
 
 #[test]

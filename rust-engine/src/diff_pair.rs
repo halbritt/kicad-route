@@ -4184,6 +4184,7 @@ fn enumerate_end_fanouts(
                 || seed.build_engine(),
                 |worker, &(li, needs_via_escape, dir, pos_on_left, g, gp, gn)| {
                     worker.reset_read_work(max_work);
+                    let _scope = worker.work.scope();
                     let fan =
                         eval_candidate(worker, li, needs_via_escape, dir, pos_on_left, g, gp, gn)?;
                     Ok((fan, worker.work_used()))
@@ -4191,10 +4192,21 @@ fn enumerate_end_fanouts(
             )
             .collect();
         for res in results {
-            let (fan_opt, used) = res?;
-            engine.work.charge(used)?;
-            if let Some(fan) = fan_opt {
-                out.push(fan);
+            match res {
+                Ok((fan_opt, used)) => {
+                    engine.work.charge(used)?;
+                    if let Some(fan) = fan_opt {
+                        out.push(fan);
+                    }
+                }
+                Err(mut e) => {
+                    e.work_used = engine
+                        .work
+                        .used()
+                        .saturating_add(e.work_used)
+                        .min(engine.work.limits.max_work);
+                    return Err(e);
+                }
             }
         }
     } else {

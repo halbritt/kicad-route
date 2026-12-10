@@ -986,47 +986,113 @@ pub(crate) fn prioritize_pad_escapes(engine: &Engine, nets: &mut [u32]) -> Resul
         let mut candidate_pads = Vec::new();
         for p in &input.pads {
             if eligible.contains_key(&p.net) {
+                let mut art_work = 0u64;
+                let mut overlaps = false;
                 let layer = p.layers.first().unwrap_or(&input.layer).as_str();
                 if let Some(area) = artwork.get(&(p.net, layer)) {
-                    engine.work.charge(p.shape.parts().len() as u64)?;
+                    art_work += p.shape.parts().len() as u64;
                     for part in p.shape.parts() {
                         if let crate::model::Shape::ConvexPolygon { vertices, .. } = part {
-                            engine.work.charge(vertices.len() as u64)?;
+                            art_work += vertices.len() as u64;
                         }
                     }
-                    if area.overlaps(CopperAabb::from_bounds(p.copper_bounds())) {
-                        continue;
-                    }
+                    overlaps = area.overlaps(CopperAabb::from_bounds(p.copper_bounds()));
                 }
-                candidate_pads.push(p);
+                candidate_pads.push((p, art_work, overlaps));
             }
         }
         if candidate_pads.len() >= 8 {
             let max_work = engine.work.remaining();
             let seed = engine.read_seed(max_work);
-            let evals: Vec<Result<(u8, bool, u64), Failure>> = candidate_pads
+            enum PadEval {
+                Skipped,
+                Evaluated {
+                    rank_res: Result<(u8, u64), Failure>,
+                    existing_res: Option<Result<(bool, u64), Failure>>,
+                },
+            }
+            let evals: Vec<PadEval> = candidate_pads
                 .par_iter()
                 .map_init(
                     || seed.build_engine(),
-                    |worker, p| {
+                    |worker, &(p, _, overlaps)| {
+                        if overlaps {
+                            return PadEval::Skipped;
+                        }
                         worker.reset_read_work(max_work);
-                        let rank = crate::search::pad_escape_rank(worker, p)?;
-                        let existing = if rank < 3 {
-                            existing_pad_escape(worker, p)?
-                        } else {
-                            false
-                        };
-                        Ok((rank, existing, worker.work_used()))
+                        let _scope = worker.work.scope();
+                        match crate::search::pad_escape_rank(worker, p) {
+                            Ok(rank) => {
+                                let rank_work = worker.work_used();
+                                let existing_res = if rank < 3 {
+                                    Some(
+                                        existing_pad_escape(worker, p)
+                                            .map(|ex| (ex, worker.work_used())),
+                                    )
+                                } else {
+                                    None
+                                };
+                                PadEval::Evaluated {
+                                    rank_res: Ok((rank, rank_work)),
+                                    existing_res,
+                                }
+                            }
+                            Err(e) => PadEval::Evaluated {
+                                rank_res: Err(e),
+                                existing_res: None,
+                            },
+                        }
                     },
                 )
                 .collect();
-            for (p, res) in candidate_pads.into_iter().zip(evals) {
-                let (pad_rank, has_existing, used) = res?;
-                engine.work.charge(used)?;
-                if let Some((_, rank)) = eligible.get_mut(&p.net) {
-                    if *rank > 1 && pad_rank < *rank && !has_existing {
+            for ((p, art_work, overlaps), eval) in candidate_pads.into_iter().zip(evals) {
+                let Some((_, rank)) = eligible.get_mut(&p.net) else {
+                    continue;
+                };
+                if *rank <= 1 {
+                    continue;
+                }
+                engine.work.charge(art_work)?;
+                if overlaps {
+                    continue;
+                }
+                let PadEval::Evaluated {
+                    rank_res,
+                    existing_res,
+                } = eval
+                else {
+                    continue;
+                };
+                let (pad_rank, rank_work) = match rank_res {
+                    Ok(v) => v,
+                    Err(mut e) => {
+                        e.work_used = engine
+                            .work
+                            .used()
+                            .saturating_add(e.work_used)
+                            .min(engine.work.limits.max_work);
+                        return Err(e);
+                    }
+                };
+                if pad_rank < *rank {
+                    let (has_existing, full_work) = match existing_res {
+                        Some(Ok(v)) => v,
+                        Some(Err(mut e)) => {
+                            e.work_used = engine
+                                .work
+                                .used()
+                                .saturating_add(e.work_used)
+                                .min(engine.work.limits.max_work);
+                            return Err(e);
+                        }
+                        None => (false, rank_work),
+                    };
+                    engine.work.charge(full_work)?;
+                    if !has_existing {
                         *rank = pad_rank;
                     }
+                } else {
+                    engine.work.charge(rank_work)?;
                 }
             }
             nets.sort_by_key(|net| eligible.get(net).map_or(3, |(_, rank)| *rank));
