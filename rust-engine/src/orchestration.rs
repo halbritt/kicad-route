@@ -2161,6 +2161,8 @@ fn phase_pre_snapshot_admission(
             result.request.project_sha256 = admitted_source.project_sha256.clone();
         }
         if let Some(dru_bytes) = &admitted_source.dru_bytes {
+            crate::kicad_format::sidecars::check_dru_framing(dru_bytes)
+                .map_err(format_error_to_op_status)?;
             crate::rules::parse_kicad_dru(dru_bytes)
                 .map_err(|f| (map_routing_status(f.status), f.reason))?;
             if let Some(canon_src) = &result.source.canonical_path {
@@ -2578,11 +2580,7 @@ fn detect_board_has_teardrops(board_bytes: &[u8]) -> Result<bool, (OperationStat
         return Ok(true);
     }
     for z in root.find_children("zone") {
-        if z.find_child("teardrop").is_some()
-            || z.find_child("attr")
-                .and_then(|a| a.find_child("teardrop"))
-                .is_some()
-        {
+        if export::is_teardrop_zone(z) {
             return Ok(true);
         }
     }
@@ -2593,11 +2591,7 @@ fn detect_board_has_teardrops(board_bytes: &[u8]) -> Result<bool, (OperationStat
             }
         }
         for z in fp.find_children("zone") {
-            if z.find_child("teardrop").is_some()
-                || z.find_child("attr")
-                    .and_then(|a| a.find_child("teardrop"))
-                    .is_some()
-            {
+            if export::is_teardrop_zone(z) {
                 return Ok(true);
             }
         }
@@ -2639,11 +2633,7 @@ fn detect_unselected_teardrop_nets(
         }
     }
     let check_zone = |z: &SexprNode<'_>, outside: &mut BTreeSet<String>| {
-        let is_td = z.find_child("teardrop").is_some()
-            || z.find_child("attr")
-                .and_then(|a| a.find_child("teardrop"))
-                .is_some();
-        if !is_td {
+        if !export::is_teardrop_zone(z) {
             return;
         }
         if let Some(nn) = z
@@ -4191,6 +4181,11 @@ fn execute_staged_phases(
     } else {
         Vec::new()
     };
+    if config.bridge_mode == BridgeMode::Rust && !admitted.bridge_is_stock {
+        let msg = "--bridge-mode rust cannot be used with a non-stock --native-bridge".to_owned();
+        push_failed_phase(result, "native_export", Duration::ZERO, msg.clone(), None);
+        return Err((OperationStatus::UsageRefused, msg));
+    }
     let use_rust_bridge = admitted.bridge_is_stock && config.bridge_mode != BridgeMode::Python;
     let mut saved_before_drc: Option<SavedBeforeDrc> = None;
     let mut run_python_export = !use_rust_bridge;
@@ -6937,5 +6932,22 @@ elif cmd == "apply":
             assert!(parse_cli_args(&args(&bad)).is_err(), "{bad:?}");
         }
         assert_eq!(stock_bridge_sha256(), sha256_hex(STOCK_NATIVE_BRIDGE_BYTES));
+    }
+
+    #[test]
+    fn detects_attr_teardrop_atom_syntax_in_zones() {
+        let board = br#"(kicad_pcb
+            (version 20240108)
+            (generator "pcbnew")
+            (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+            (net 0 "")
+            (net 1 "SIGNAL")
+            (net 2 "OBSTACLE")
+            (zone (net 2) (net_name "OBSTACLE") (layer "F.Cu") (attr teardrop) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))
+        )"#;
+        assert!(detect_board_has_teardrops(board).unwrap());
+        let selected: BTreeSet<String> = ["SIGNAL".to_owned()].into_iter().collect();
+        let outside = detect_unselected_teardrop_nets(board, &selected).unwrap();
+        assert_eq!(outside, vec!["OBSTACLE".to_owned()]);
     }
 }

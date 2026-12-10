@@ -2128,3 +2128,74 @@ fn concurrent_kicad_cli_drc_invocations_isolate_env_on_cold_home() {
         assert_eq!(doc["threads_used"], 4);
     }
 }
+
+#[test]
+fn route_native_rejects_dru_comment_text_var_and_non_stock_rust_bridge_mode() {
+    let ws = Workspace::new("gate2-dru-and-bridge-mode");
+    let stock_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("tools/rust_engine_kicad.py");
+    let stock_copy = ws.path("stock_bridge.py");
+    fs::copy(&stock_src, &stock_copy).unwrap();
+    let stub = write_stub_bridge(&ws, "stub.py", &standard_stub_script("", ""));
+
+    let source = ws.write(
+        "board.kicad_pcb",
+        b"(kicad_pcb (version 20240108) (generator pcbnew) (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal)))",
+    );
+    let _dru = ws.write(
+        "board.kicad_dru",
+        b"(version 1)\n# ${PROJECTNAME}\n(rule w (constraint track_width (min 0.2mm)))\n",
+    );
+    for mode in ["auto", "rust"] {
+        let out = ws.path(&format!("out_dru_{mode}.kicad_pcb"));
+        let op_path = ws.path(&format!("op_dru_{mode}.json"));
+        let res = Command::new(engine_bin())
+            .args([
+                "route-native",
+                source.to_str().unwrap(),
+                out.to_str().unwrap(),
+                "--native-bridge",
+                stock_copy.to_str().unwrap(),
+                "--bridge-mode",
+                mode,
+                "--operation-result",
+                op_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "mode={mode} stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let op: Value = serde_json::from_slice(&fs::read(&op_path).unwrap()).unwrap();
+        assert_eq!(op["status"], "unsupported");
+    }
+
+    let clean_source = ws.write(
+        "clean.kicad_pcb",
+        b"(kicad_pcb (version 20240108) (generator pcbnew) (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal)))",
+    );
+    let out_non_stock = ws.path("out_non_stock.kicad_pcb");
+    let op_non_stock = ws.path("op_non_stock.json");
+    let refused = Command::new(engine_bin())
+        .args([
+            "route-native",
+            clean_source.to_str().unwrap(),
+            out_non_stock.to_str().unwrap(),
+            "--native-bridge",
+            stub.to_str().unwrap(),
+            "--bridge-mode",
+            "rust",
+            "--operation-result",
+            op_non_stock.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(8));
+    let op_doc: Value = serde_json::from_slice(&fs::read(&op_non_stock).unwrap()).unwrap();
+    assert_eq!(op_doc["status"], "usage_refused");
+}
