@@ -513,8 +513,9 @@ fn connectivity_teardrops_dp_coupled_and_size_checks() {
         },
     ];
     let coupled = resolve_dp_coupled_nets(&nets, &[], true);
-    assert!(coupled.contains("USB_P") && coupled.contains("USB_N"));
-    assert!(!coupled.contains("AUX"));
+    assert_eq!(coupled.get("USB_P").map(String::as_str), Some("USB_N"));
+    assert_eq!(coupled.get("USB_N").map(String::as_str), Some("USB_P"));
+    assert!(!coupled.contains_key("AUX"));
 
     let mut exp =
         export_snapshot_from_bytes(base_pcb.as_bytes(), None, None, ExportOptions::default())
@@ -1208,4 +1209,341 @@ fn kicad10_attr_teardrop_zone_classification_parity() {
     let empty_sel = BTreeSet::new();
     let outside = detect_unselected_refill_teardrops(pcb.as_bytes(), &empty_sel).unwrap();
     assert_eq!(outside, vec!["SIG".to_owned()]);
+}
+
+#[test]
+fn gate2_centering_shift_curved_edge_cuts_and_bounds_mismatch() {
+    // Off-origin board at (200, 200)..(220, 220) mm with curved gr_arc Edge.Cuts.
+    let pcb = r#"(kicad_pcb
+  (version 20241229)
+  (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+  (net 1 "SIG")
+  (gr_line (start 200 200) (end 220 200) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "70000000-0000-4000-8000-000000000001"))
+  (gr_line (start 220 200) (end 220 220) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "70000000-0000-4000-8000-000000000002"))
+  (gr_arc (start 220 220) (mid 210 225) (end 200 220) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "70000000-0000-4000-8000-000000000003"))
+  (gr_line (start 200 220) (end 200 200) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "70000000-0000-4000-8000-000000000004"))
+  (footprint "R1" (layer "F.Cu") (at 205 210) (uuid "70000000-0000-4000-8000-000000000010")
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net 1 "SIG") (uuid "70000000-0000-4000-8000-000000000011"))
+  )
+  (footprint "R2" (layer "F.Cu") (at 215 210) (uuid "70000000-0000-4000-8000-000000000020")
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net 1 "SIG") (uuid "70000000-0000-4000-8000-000000000021"))
+  )
+)"#;
+    let shift = [-210_000_000_i64, -212_500_000_i64];
+    let snap = parse_board_copper_snapshot(pcb.as_bytes()).unwrap();
+    let mut shifted_pads = snap.pads.clone();
+    for p in &mut shifted_pads {
+        p.at[0] += shift[0];
+        p.at[1] += shift[1];
+    }
+    let req = Input {
+        version: kicad_route_engine::model::INPUT_VERSION,
+        source_id: sha256_hex(pcb.as_bytes()),
+        layer: "F.Cu".into(),
+        bounds: kicad_route_engine::model::Bounds {
+            min: [200_000_000 + shift[0], 200_000_000 + shift[1]],
+            max: [220_000_000 + shift[0], 225_000_000 + shift[1]],
+        },
+        board_outline: None,
+        layers: vec!["F.Cu".into(), "B.Cu".into()],
+        nets: vec![Net {
+            id: 1,
+            name: "SIG".into(),
+        }],
+        pads: shifted_pads,
+        holes: Vec::new(),
+        tracks: Vec::new(),
+        vias: Vec::new(),
+        graphics: Vec::new(),
+        mask_apertures: Vec::new(),
+        rule_areas: Vec::new(),
+        zones: Vec::new(),
+        rules: kicad_route_engine::model::Rules {
+            width_nm: 250_000,
+            clearance_nm: 200_000,
+            grid_nm: 50_000,
+            edge_clearance_nm: 200_000,
+            hole_clearance_nm: 0,
+            same_net_hole_clearance_nm: 0,
+            solder_mask_expansion_nm: 0,
+            solder_mask_min_width_nm: 0,
+            solder_mask_to_copper_clearance_nm: 0,
+        },
+        board_design_settings: None,
+        project_rules: None,
+        custom_rules: None,
+        effective_rules: None,
+        max_expansions: 100_000,
+        limits: kicad_route_engine::model::Limits::default(),
+        components: Vec::new(),
+        stackup: Vec::new(),
+        routing_options: None,
+    };
+    let req_bytes = serde_json::to_vec(&req).unwrap();
+    let plan = Output {
+        version: RESULT_VERSION,
+        source_id: sha256_hex(pcb.as_bytes()),
+        request_sha256: Some(sha256_hex(&req_bytes)),
+        status: Status::Complete,
+        work_used: 0,
+        expanded_states: 0,
+        reason: None,
+        added_tracks: vec![Track {
+            id: "70000000-0000-4000-8000-000000000099".into(),
+            net: 1,
+            start: [205_000_000 + shift[0], 210_000_000 + shift[1]],
+            end: [215_000_000 + shift[0], 210_000_000 + shift[1]],
+            width_nm: 250_000,
+            locked: false,
+            layer: "F.Cu".into(),
+        }],
+        added_vias: Vec::new(),
+        removed_track_ids: Vec::new(),
+        diff_pairs: Vec::new(),
+        bus_groups: Vec::new(),
+    };
+    let applied = apply_edits_to_pcb_bytes(pcb.as_bytes(), &plan, &req_bytes).unwrap();
+    assert_eq!(applied.centering_shift, shift);
+    let written = std::str::from_utf8(&applied.bytes).unwrap();
+    assert!(
+        written.contains("(start 205 210) (end 215 210)"),
+        "inverse centering shift not applied:\n{written}"
+    );
+
+    // Mismatched bounds must fail with FormatError::Invalid rather than silently zeroing shift.
+    let mut bad_req = req;
+    bad_req.bounds.max[0] += 5_000_000;
+    let bad_req_bytes = serde_json::to_vec(&bad_req).unwrap();
+    let mut bad_plan = plan;
+    bad_plan.request_sha256 = Some(sha256_hex(&bad_req_bytes));
+    let err = apply_edits_to_pcb_bytes(pcb.as_bytes(), &bad_plan, &bad_req_bytes)
+        .err()
+        .expect("mismatched bounds must be rejected");
+    assert!(matches!(err, FormatError::Invalid(_)), "got {err:?}");
+}
+
+#[test]
+fn gate2_text_variables_buried_vias_dp_mutual_module_and_pro_null_parity() {
+    // 1. Text variables on silkscreen (${FILEPATH}) and hidden/visible copper/mask.
+    let base_4l = r#"(kicad_pcb
+  (version 20241229)
+  (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers
+    (0 "F.Cu" signal)
+    (1 "In1.Cu" signal)
+    (2 "In2.Cu" signal)
+    (31 "B.Cu" signal)
+    (37 "F.SilkS" user)
+    (44 "Edge.Cuts" user)
+  )
+  (setup (pad_to_mask_clearance 0))
+  (net 0 "")
+  (net 1 "A_P")
+  (net 2 "A_N")
+  (net 3 "B_P")
+  (net 4 "B_N")
+  (gr_line (start 0 0) (end 30 0) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "80000000-0000-4000-8000-000000000001"))
+  (gr_line (start 30 0) (end 30 20) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "80000000-0000-4000-8000-000000000002"))
+  (gr_line (start 30 20) (end 0 20) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "80000000-0000-4000-8000-000000000003"))
+  (gr_line (start 0 20) (end 0 0) (stroke (width 0.1) (type default)) (layer "Edge.Cuts") (uuid "80000000-0000-4000-8000-000000000004"))
+"#;
+    let silk_filepath = format!(
+        "{base_4l}  (gr_text \"${{FILEPATH}}\" (at 5 5) (layer \"F.SilkS\") (uuid \"80000000-0000-4000-8000-000000000010\"))\n)"
+    );
+    let err = export_snapshot_from_bytes(
+        silk_filepath.as_bytes(),
+        None,
+        None,
+        ExportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, FormatError::Unsupported(ref m) if m.contains("absolute PCB path")));
+
+    let silk_alias = format!(
+        "{base_4l}  (gr_text \"${{LEGEND}}\" (at 5 5) (layer \"F.SilkS\") (uuid \"80000000-0000-4000-8000-000000000011\"))\n)"
+    );
+    let pro_filepath = br#"{"meta":{"version":1},"text_variables":{"LEGEND":"${FILEPATH}"}}"#;
+    let err2 = export_snapshot_from_bytes(
+        silk_alias.as_bytes(),
+        Some(pro_filepath),
+        None,
+        ExportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err2, FormatError::Unsupported(ref m) if m.contains("80000000-0000-4000-8000-000000000011") && m.contains("absolute PCB path"))
+    );
+
+    let pro_projname = br#"{"meta":{"version":1},"text_variables":{"LEGEND":"${PROJECTNAME}"}}"#;
+    assert!(export_snapshot_from_bytes(
+        silk_alias.as_bytes(),
+        Some(pro_projname),
+        None,
+        ExportOptions::default(),
+    )
+    .is_ok());
+
+    let hidden_cu = format!(
+        "{base_4l}  (gr_text \"${{PROJECTNAME}}\" (at 5 5) (layer \"F.Cu\") (effects (hide yes)) (uuid \"80000000-0000-4000-8000-000000000012\"))\n)"
+    );
+    let err3 =
+        export_snapshot_from_bytes(hidden_cu.as_bytes(), None, None, ExportOptions::default())
+            .unwrap_err();
+    assert!(
+        matches!(err3, FormatError::Unsupported(ref m) if m.contains("${PROJECTNAME}") && m.contains("F.Cu"))
+    );
+
+    let mask_field = format!(
+        "{base_4l}  (footprint \"R1\" (layer \"F.Cu\") (at 10 10) (attr allow_soldermask_bridges) (uuid \"80000000-0000-4000-8000-000000000020\")\n    (property \"Value\" \"${{ALIAS}}\" (at 0 0) (layer \"B.Mask\") (uuid \"80000000-0000-4000-8000-000000000021\"))\n  )\n)"
+    );
+    let err4 =
+        export_snapshot_from_bytes(mask_field.as_bytes(), None, None, ExportOptions::default())
+            .unwrap_err();
+    assert!(
+        matches!(err4, FormatError::Unsupported(ref m) if m.contains("80000000-0000-4000-8000-000000000021") && m.contains("${ALIAS}"))
+    );
+
+    // 2. Buried via parse + apply roundtrip, plus .kicad_pro null & solder_mask_* propagation.
+    let buried_pcb = format!(
+        "{base_4l}  (via buried (at 15 10) (size 0.5) (drill 0.25) (layers \"In1.Cu\" \"In2.Cu\") (net 1) (uuid \"80000000-0000-4000-8000-000000000030\"))\n)"
+    );
+    let minimal_pcb = format!(
+        "{}",
+        buried_pcb.replace("(setup (pad_to_mask_clearance 0))", "(setup)")
+    );
+    let pro_null_and_mask = br#"{
+      "meta": {"version": 1},
+      "board": {"design_settings": {"rules": {
+        "allow_blind_buried_vias": true,
+        "min_track_width": null,
+        "solder_mask_expansion": 0.08,
+        "solder_mask_min_width": 0.05,
+        "solder_mask_to_copper_clearance": 0.04
+      }}},
+      "net_settings": {"classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.25, "diff_pair_width": 0.35, "via_diameter": 0.6, "via_drill": 0.3}]}
+    }"#;
+    let exp = export_snapshot_from_bytes(
+        minimal_pcb.as_bytes(),
+        Some(pro_null_and_mask),
+        None,
+        ExportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(exp.input.vias.len(), 1);
+    assert_eq!(exp.input.vias[0].kind, ViaKind::BlindBuried);
+    let bds = exp.input.board_design_settings.as_ref().unwrap();
+    assert_eq!(bds.min_track_width_nm, 200_000);
+    assert_eq!(bds.solder_mask_expansion_nm, 80_000);
+    assert_eq!(bds.solder_mask_min_width_nm, 50_000);
+    assert_eq!(bds.solder_mask_to_copper_clearance_nm, 40_000);
+
+    let req_bytes = serde_json::to_vec(&exp.input).unwrap();
+    let plan = Output {
+        version: RESULT_VERSION,
+        source_id: sha256_hex(minimal_pcb.as_bytes()),
+        request_sha256: Some(sha256_hex(&req_bytes)),
+        status: Status::Complete,
+        work_used: 0,
+        expanded_states: 0,
+        reason: None,
+        added_tracks: Vec::new(),
+        added_vias: vec![
+            Via {
+                id: "80000000-0000-4000-8000-000000000031".into(),
+                net: 1,
+                at: [18_000_000, 10_000_000],
+                diameter_nm: 600_000,
+                drill_nm: 300_000,
+                start_layer: "In1.Cu".into(),
+                end_layer: "In2.Cu".into(),
+                kind: ViaKind::BlindBuried,
+                locked: false,
+            },
+            Via {
+                id: "80000000-0000-4000-8000-000000000032".into(),
+                net: 1,
+                at: [20_000_000, 10_000_000],
+                diameter_nm: 600_000,
+                drill_nm: 300_000,
+                start_layer: "F.Cu".into(),
+                end_layer: "In1.Cu".into(),
+                kind: ViaKind::BlindBuried,
+                locked: false,
+            },
+        ],
+        removed_track_ids: Vec::new(),
+        diff_pairs: Vec::new(),
+        bus_groups: Vec::new(),
+    };
+    let applied = apply_edits_to_pcb_bytes(minimal_pcb.as_bytes(), &plan, &req_bytes).unwrap();
+    let out_str = std::str::from_utf8(&applied.bytes).unwrap();
+    assert!(out_str.contains("(via buried (at 18 10)"), "{out_str}");
+    assert!(out_str.contains("(via blind (at 20 10)"), "{out_str}");
+
+    // 3. Mutual DpCoupledNet verification: A_P paired with B_N must NOT get diff_pair_width floor.
+    let mut dp_inp = exp.input.clone();
+    dp_inp.routing_options = Some(RoutingOptions {
+        diff_pairs_mode: Some(kicad_route_engine::model::DiffPairsMode::Auto),
+        ..Default::default()
+    });
+    let eff = resolve_effective_rules(&mut dp_inp).unwrap();
+    let mismatched_pair = vec![kicad_route_engine::model::RoutedPair {
+        pos_net: 1,
+        neg_net: 4,
+        pos_name: "A_P".into(),
+        neg_name: "B_N".into(),
+        class_name: "Default".into(),
+        width_nm: 350_000,
+        gap_nm: 250_000,
+        class_width_nm: 350_000,
+        impedance: None,
+        disposition: kicad_route_engine::model::PairDisposition::Coupled,
+    }];
+    let matched_pair = vec![kicad_route_engine::model::RoutedPair {
+        pos_net: 1,
+        neg_net: 2,
+        pos_name: "A_P".into(),
+        neg_name: "A_N".into(),
+        class_name: "Default".into(),
+        width_nm: 350_000,
+        gap_nm: 250_000,
+        class_width_nm: 350_000,
+        impedance: None,
+        disposition: kicad_route_engine::model::PairDisposition::Coupled,
+    }];
+    let non_dp_track = Track {
+        id: "80000000-0000-4000-8000-000000000040".into(),
+        net: 1,
+        start: [5_000_000, 5_000_000],
+        end: [10_000_000, 5_000_000],
+        width_nm: 250_000,
+        locked: false,
+        layer: "F.Cu".into(),
+    };
+    assert!(verify_added_copper_sizes(
+        &dp_inp,
+        &eff,
+        &[non_dp_track.clone()],
+        &[],
+        &mismatched_pair
+    )
+    .is_ok());
+    assert!(verify_added_copper_sizes(&dp_inp, &eff, &[non_dp_track], &[], &matched_pair).is_err());
+
+    // 4. Legacy (module ...) pad extraction in parse_board_copper_snapshot.
+    let legacy_mod = format!(
+        "{base_4l}  (module \"R1\" (layer \"F.Cu\") (at 10 10)\n    (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\") (net 1 \"A_P\") (uuid \"80000000-0000-4000-8000-000000000050\"))\n  )\n)"
+    );
+    let mod_snap = parse_board_copper_snapshot(legacy_mod.as_bytes()).unwrap();
+    assert_eq!(mod_snap.pads.len(), 1);
+    assert_eq!(mod_snap.pads[0].id, "80000000-0000-4000-8000-000000000050");
 }

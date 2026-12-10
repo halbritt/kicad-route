@@ -310,7 +310,7 @@ fn is_mask_layer_name(name: &str) -> bool {
     matches!(name, "F.Mask" | "B.Mask")
 }
 
-fn parse_uuid_node(node: &SexprNode<'_>) -> Option<String> {
+pub(crate) fn parse_uuid_node(node: &SexprNode<'_>) -> Option<String> {
     if let Some(u) = node.find_child("uuid") {
         let s = u.children().first()?.as_str()?;
         let lower = s.to_ascii_lowercase();
@@ -331,7 +331,7 @@ fn parse_uuid_node(node: &SexprNode<'_>) -> Option<String> {
     None
 }
 
-fn parse_at_node(node: &SexprNode<'_>) -> Result<(Point, i64), FormatError> {
+pub(crate) fn parse_at_node(node: &SexprNode<'_>) -> Result<(Point, i64), FormatError> {
     let ch = node.children();
     if ch.len() < 2 {
         return Err(FormatError::invalid("(at ...) requires x and y"));
@@ -347,7 +347,7 @@ fn parse_at_node(node: &SexprNode<'_>) -> Result<(Point, i64), FormatError> {
     Ok(([x, y], mdeg))
 }
 
-fn parse_xy_pair(node: &SexprNode<'_>) -> Result<Point, FormatError> {
+pub(crate) fn parse_xy_pair(node: &SexprNode<'_>) -> Result<Point, FormatError> {
     let ch = node.children();
     if ch.len() < 2 {
         return Err(FormatError::invalid("coordinate pair requires x and y"));
@@ -394,7 +394,7 @@ fn transform_pt_i128(local_x: i128, local_y: i128, origin: Point, mdeg: i64) -> 
     ]
 }
 
-fn transform_pt(local: Point, origin: Point, mdeg: i64) -> Point {
+pub(crate) fn transform_pt(local: Point, origin: Point, mdeg: i64) -> Point {
     transform_pt_i128(i128::from(local[0]), i128::from(local[1]), origin, mdeg)
 }
 
@@ -513,7 +513,7 @@ fn node_is_hidden_text(node: &SexprNode<'_>) -> bool {
     false
 }
 
-fn node_layer_name<'a>(node: &'a SexprNode<'a>) -> Option<&'a str> {
+pub(crate) fn node_layer_name<'a>(node: &'a SexprNode<'a>) -> Option<&'a str> {
     if let Some(l) = node
         .find_child("layer")
         .and_then(|n| n.children().first()?.as_str())
@@ -563,12 +563,236 @@ fn footprint_allows_soldermask_bridges(fp: &SexprNode<'_>) -> bool {
     false
 }
 
+fn node_text_value<'a>(node: &'a SexprNode<'a>, tag: &str) -> Option<&'a str> {
+    match tag {
+        "fp_text" | "property" => node.children().get(1).and_then(|c| c.as_str()),
+        "gr_text" | "gr_text_box" | "fp_text_box" => node
+            .children()
+            .iter()
+            .find(|c| !c.is_atom("locked"))
+            .and_then(|c| c.as_str()),
+        _ => None,
+    }
+}
+
+fn text_variable_excerpt(text: &str) -> &str {
+    let Some(start) = text.find("${") else {
+        return text;
+    };
+    let search_end = (start + 128).min(text.len());
+    let mut end_idx = search_end;
+    while !text.is_char_boundary(end_idx) && end_idx > start {
+        end_idx -= 1;
+    }
+    if let Some(rel_close) = text[start + 2..end_idx].find('}') {
+        &text[start..start + 2 + rel_close + 1]
+    } else {
+        &text[start..end_idx]
+    }
+}
+
+fn extract_text_var_names(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("${") {
+        let after = &rest[pos + 2..];
+        if let Some(close) = after.find('}') {
+            out.push(&after[..close]);
+            rest = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn text_depends_on_filepath(
+    text: &str,
+    fp_props: Option<&BTreeMap<String, String>>,
+    pro_vars: Option<&BTreeMap<String, String>>,
+    visited: &mut HashSet<String>,
+    depth: usize,
+) -> bool {
+    if depth > 32 || !text.contains("${") {
+        return false;
+    }
+    for var in extract_text_var_names(text) {
+        if var == "FILEPATH" {
+            return true;
+        }
+        let lookup = if let Some(props) = fp_props {
+            match var {
+                "REFERENCE" => props.get("Reference"),
+                "VALUE" => props.get("Value"),
+                other => props.get(other),
+            }
+        } else {
+            None
+        }
+        .or_else(|| pro_vars.and_then(|m| m.get(var)));
+        if let Some(val) = lookup {
+            if !visited.contains(var) {
+                visited.insert(var.to_owned());
+                let dep = text_depends_on_filepath(val, fp_props, pro_vars, visited, depth + 1);
+                visited.remove(var);
+                if dep {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_single_text_node(
+    node: &SexprNode<'_>,
+    tag: &str,
+    layer: &str,
+    has_variants: bool,
+    fp_props: Option<&BTreeMap<String, String>>,
+    pro_vars: Option<&BTreeMap<String, String>>,
+) -> Result<(), FormatError> {
+    let Some(text) = node_text_value(node, tag) else {
+        return Ok(());
+    };
+    if !text.contains("${") {
+        return Ok(());
+    }
+    let id =
+        parse_uuid_node(node).unwrap_or_else(|| "00000000-0000-0000-0000-000000000000".to_owned());
+    if is_copper_layer_name(layer) || is_mask_layer_name(layer) {
+        let is_pcb_text = matches!(tag, "gr_text" | "fp_text");
+        let allowed = if is_pcb_text {
+            if text == "${LAYER}" && !layer.contains("${") {
+                true
+            } else if let Some(props) = fp_props.filter(|_| !has_variants) {
+                (text == "${REFERENCE}"
+                    && props.get("Reference").is_some_and(|v| !v.contains("${")))
+                    || (text == "${VALUE}" && props.get("Value").is_some_and(|v| !v.contains("${")))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !allowed {
+            let excerpt = text_variable_excerpt(text);
+            return Err(FormatError::unsupported(format!(
+                "text {id} on {layer} uses unsupported KiCad text variable '{excerpt}' whose shape can depend on the project or filename"
+            )));
+        }
+    } else {
+        let mut visited = HashSet::new();
+        if text_depends_on_filepath(text, fp_props, pro_vars, &mut visited, 0) {
+            return Err(FormatError::unsupported(format!(
+                "text {id} on {layer} depends on the absolute PCB path"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_pcb_text_variables(
+    root: &SexprNode<'_>,
+    pro_vars: Option<&BTreeMap<String, String>>,
+) -> Result<(), FormatError> {
+    let has_variants = root
+        .find_child("variants")
+        .is_some_and(|v| v.find_child("variant").is_some())
+        || root
+            .find_children("footprint")
+            .chain(root.find_children("module"))
+            .any(|fp| fp.find_child("variant").is_some());
+
+    for child in root.children() {
+        let tag = child.head().unwrap_or("");
+        match tag {
+            "gr_text" | "gr_text_box" => {
+                if let Some(layer) = node_layer_name(child) {
+                    check_single_text_node(child, tag, layer, has_variants, None, pro_vars)?;
+                }
+            }
+            "footprint" | "module" => {
+                let mut fp_props: BTreeMap<String, String> = BTreeMap::new();
+                for fp_child in child.children() {
+                    match fp_child.head().unwrap_or("") {
+                        "property" => {
+                            let ch = fp_child.children();
+                            if ch.len() >= 2 {
+                                if let (Some(k), Some(v)) = (ch[0].as_str(), ch[1].as_str()) {
+                                    fp_props.insert(k.to_owned(), v.to_owned());
+                                }
+                            }
+                        }
+                        "fp_text" => {
+                            let ch = fp_child.children();
+                            if ch.len() >= 2 {
+                                if let (Some(kind), Some(v)) = (ch[0].as_str(), ch[1].as_str()) {
+                                    match kind {
+                                        "reference" => {
+                                            fp_props
+                                                .entry("Reference".to_owned())
+                                                .or_insert_with(|| v.to_owned());
+                                        }
+                                        "value" => {
+                                            fp_props
+                                                .entry("Value".to_owned())
+                                                .or_insert_with(|| v.to_owned());
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for fp_child in child.children() {
+                    let ft = fp_child.head().unwrap_or("");
+                    match ft {
+                        "property" => {
+                            if !node_is_hidden_text(fp_child) {
+                                if let Some(layer) = node_layer_name(fp_child) {
+                                    check_single_text_node(
+                                        fp_child,
+                                        ft,
+                                        layer,
+                                        has_variants,
+                                        Some(&fp_props),
+                                        pro_vars,
+                                    )?;
+                                }
+                            }
+                        }
+                        "fp_text" | "fp_text_box" => {
+                            if let Some(layer) = node_layer_name(fp_child) {
+                                check_single_text_node(
+                                    fp_child,
+                                    ft,
+                                    layer,
+                                    has_variants,
+                                    Some(&fp_props),
+                                    pro_vars,
+                                )?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Pre-check a `.kicad_pcb` AST for C++-only features that require `pcbnew` fallback under
 /// `--bridge-mode auto` (or `Unsupported` under `--bridge-mode rust`).
 pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<(), FormatError> {
     if root.head() != Some("kicad_pcb") {
         return Err(FormatError::invalid("expected (kicad_pcb ...) root"));
     }
+    check_pcb_text_variables(root, None)?;
 
     for child in root.children() {
         let tag = child.head().unwrap_or("");
@@ -2290,7 +2514,7 @@ fn parse_via_node(
     for ch in node.children() {
         if let Some(s) = ch.as_str() {
             match s {
-                "blind" => kind = ViaKind::BlindBuried,
+                "blind" | "buried" => kind = ViaKind::BlindBuried,
                 "micro" => kind = ViaKind::Micro,
                 _ => {}
             }
@@ -2749,10 +2973,17 @@ fn center_exported_coordinates_if_needed(input: &mut Input) -> Result<[i64; 2], 
     }
     Ok(shift)
 }
+#[derive(Clone, Copy, Default)]
+struct SetupMaskPresence {
+    has_expansion: bool,
+    has_min_width: bool,
+    has_to_copper_clearance: bool,
+}
+
 fn parse_setup_settings(
     root: &SexprNode<'_>,
     layers: &LayerInfo,
-) -> Result<(BoardDesignSettings, bool, bool, bool), FormatError> {
+) -> Result<(BoardDesignSettings, bool, bool, bool, SetupMaskPresence), FormatError> {
     let mut bds = BoardDesignSettings {
         min_track_width_nm: 200_000,
         min_clearance_nm: 0,
@@ -2799,6 +3030,7 @@ fn parse_setup_settings(
     let mut tent_front = true;
     let mut tent_back = true;
     let mut allow_bridges_in_fp = false;
+    let mut setup_mask = SetupMaskPresence::default();
 
     if let Some(setup) = root.find_child("setup") {
         if let Some(v) = setup
@@ -2806,6 +3038,7 @@ fn parse_setup_settings(
             .and_then(|n| n.children().first())
             .and_then(|n| n.as_str())
         {
+            setup_mask.has_expansion = true;
             let nm = parse_mm_to_nm(v, false)?;
             if nm < 0 {
                 return Err(FormatError::unsupported(
@@ -2819,6 +3052,7 @@ fn parse_setup_settings(
             .and_then(|n| n.children().first())
             .and_then(|n| n.as_str())
         {
+            setup_mask.has_min_width = true;
             let nm = parse_mm_to_nm(v, false)?;
             if nm < 0 {
                 return Err(FormatError::unsupported(
@@ -2832,6 +3066,7 @@ fn parse_setup_settings(
             .and_then(|n| n.children().first())
             .and_then(|n| n.as_str())
         {
+            setup_mask.has_to_copper_clearance = true;
             let nm = parse_mm_to_nm(v, false)?;
             if nm < 0 {
                 return Err(FormatError::unsupported(
@@ -2875,7 +3110,7 @@ fn parse_setup_settings(
         ));
     }
 
-    Ok((bds, tent_front, tent_back, allow_bridges_in_fp))
+    Ok((bds, tent_front, tent_back, allow_bridges_in_fp, setup_mask))
 }
 
 fn default_kicad_netclass() -> NetClassDef {
@@ -2900,10 +3135,11 @@ fn default_kicad_netclass() -> NetClassDef {
 fn apply_pro_to_bds(
     bds: &mut BoardDesignSettings,
     pro_bytes: Option<&[u8]>,
-) -> Result<(), FormatError> {
+    setup_mask: SetupMaskPresence,
+) -> Result<BTreeMap<String, String>, FormatError> {
     let Some(bytes) = pro_bytes else {
         bds.netclasses = vec![default_kicad_netclass()];
-        return Ok(());
+        return Ok(BTreeMap::new());
     };
     let pro = parse_kicad_pro(bytes).map_err(|f| {
         if f.status == crate::model::Status::Unsupported {
@@ -2914,41 +3150,75 @@ fn apply_pro_to_bds(
     })?;
     let json_doc: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| FormatError::invalid(format!("malformed .kicad_pro JSON: {e}")))?;
+    let mut text_vars = BTreeMap::new();
+    if let Some(tv_obj) = json_doc.get("text_variables").and_then(|v| v.as_object()) {
+        for (k, v) in tv_obj {
+            if let Some(s) = v.as_str() {
+                text_vars.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
     if let Some(rules_obj) = json_doc
         .get("board")
         .and_then(|b| b.get("design_settings"))
         .and_then(|ds| ds.get("rules"))
         .and_then(|r| r.as_object())
     {
-        if rules_obj.contains_key("min_track_width") {
+        let non_null = |key: &str| rules_obj.get(key).is_some_and(|v| !v.is_null());
+        if non_null("min_track_width") {
             bds.min_track_width_nm = pro.minimums.min_track_width_nm;
         }
-        if rules_obj.contains_key("min_clearance") {
+        if non_null("min_clearance") {
             bds.min_clearance_nm = pro.minimums.min_clearance_nm;
         }
-        if rules_obj.contains_key("min_copper_edge_clearance") {
+        if non_null("min_copper_edge_clearance") {
             bds.min_edge_clearance_nm = pro.minimums.min_edge_clearance_nm;
         }
-        if rules_obj.contains_key("min_via_diameter") {
+        if non_null("min_via_diameter") {
             bds.min_via_diameter_nm = pro.minimums.min_via_diameter_nm;
         }
-        if rules_obj.contains_key("min_via_annular_width") {
+        if non_null("min_via_annular_width") {
             bds.min_via_annular_width_nm = pro.minimums.min_via_annular_width_nm;
         }
-        if rules_obj.contains_key("min_through_hole_diameter") {
+        if non_null("min_through_hole_diameter") {
             bds.min_through_hole_diameter_nm = pro.minimums.min_through_hole_diameter_nm;
         }
-        if rules_obj.contains_key("min_hole_clearance") {
+        if non_null("min_hole_clearance") {
             bds.min_hole_clearance_nm = pro.minimums.min_hole_clearance_nm;
         }
-        if rules_obj.contains_key("min_hole_to_hole") {
+        if non_null("min_hole_to_hole") {
             bds.min_hole_to_hole_nm = pro.minimums.min_hole_to_hole_nm;
         }
-        if rules_obj.contains_key("min_microvia_diameter") {
+        if non_null("min_microvia_diameter") {
             bds.min_microvia_diameter_nm = pro.minimums.min_microvia_diameter_nm;
         }
-        if rules_obj.contains_key("min_microvia_drill") {
+        if non_null("min_microvia_drill") {
             bds.min_microvia_drill_nm = pro.minimums.min_microvia_drill_nm;
+        }
+        if !setup_mask.has_expansion && non_null("solder_mask_expansion") {
+            if pro.minimums.solder_mask_expansion_nm < 0 {
+                return Err(FormatError::unsupported(
+                    "negative solder-mask rules are not represented",
+                ));
+            }
+            bds.solder_mask_expansion_nm = pro.minimums.solder_mask_expansion_nm;
+        }
+        if !setup_mask.has_min_width && non_null("solder_mask_min_width") {
+            if pro.minimums.solder_mask_min_width_nm < 0 {
+                return Err(FormatError::unsupported(
+                    "negative solder-mask rules are not represented",
+                ));
+            }
+            bds.solder_mask_min_width_nm = pro.minimums.solder_mask_min_width_nm;
+        }
+        if !setup_mask.has_to_copper_clearance && non_null("solder_mask_to_copper_clearance") {
+            if pro.minimums.solder_mask_to_copper_clearance_nm < 0 {
+                return Err(FormatError::unsupported(
+                    "negative solder-mask rules are not represented",
+                ));
+            }
+            bds.solder_mask_to_copper_clearance_nm =
+                pro.minimums.solder_mask_to_copper_clearance_nm;
         }
         if let Some(v) = pro.minimums.min_resolved_spokes {
             bds.min_resolved_spokes = Some(v);
@@ -2989,7 +3259,7 @@ fn apply_pro_to_bds(
             ));
         }
     }
-    Ok(())
+    Ok(text_vars)
 }
 
 fn extract_npth_mask_apertures(
@@ -3124,7 +3394,7 @@ fn footprint_ref_des(fp: &SexprNode<'_>) -> String {
     String::new()
 }
 
-fn is_teardrop_zone(zone: &SexprNode<'_>) -> bool {
+pub(crate) fn is_teardrop_zone(zone: &SexprNode<'_>) -> bool {
     zone.find_child("teardrop").is_some()
         || zone.find_children("attr").any(|a| {
             a.find_child("teardrop").is_some()
@@ -3384,6 +3654,12 @@ pub fn export_snapshot_from_bytes(
     dru_bytes: Option<&[u8]>,
     options: ExportOptions,
 ) -> Result<ExportResult, FormatError> {
+    if let Some(pro) = pro_bytes {
+        super::sidecars::check_pro_framing(pro)?;
+    }
+    if let Some(dru) = dru_bytes {
+        super::sidecars::check_dru_framing(dru)?;
+    }
     validate_native_pad_scalars(source_bytes)?;
     let text = std::str::from_utf8(source_bytes)
         .map_err(|e| FormatError::invalid(format!("native board is not valid UTF-8: {e}")))?;
@@ -3392,9 +3668,10 @@ pub fn export_snapshot_from_bytes(
 
     let layers = parse_layers(&root)?;
     let stackup = parse_stackup(&root)?;
-    let (mut bds, tent_front, tent_back, _allow_bridges_in_fp) =
+    let (mut bds, tent_front, tent_back, _allow_bridges_in_fp, setup_mask) =
         parse_setup_settings(&root, &layers)?;
-    apply_pro_to_bds(&mut bds, pro_bytes)?;
+    let pro_text_vars = apply_pro_to_bds(&mut bds, pro_bytes, setup_mask)?;
+    check_pcb_text_variables(&root, Some(&pro_text_vars))?;
 
     let (bounds, board_outline) = parse_board_bounds_and_outline(&root)?;
     let mut net_table = NetTable::new(&root)?;
@@ -3439,7 +3716,10 @@ pub fn export_snapshot_from_bytes(
     let mut anonymous_ra_counts: HashMap<String, usize> = HashMap::new();
 
     // Footprints
-    for fp in root.find_children("footprint") {
+    for fp in root
+        .find_children("footprint")
+        .chain(root.find_children("module"))
+    {
         if fp.find_child("net_tie_pad_groups").is_some()
             || fp
                 .find_child("attr")
@@ -4506,7 +4786,10 @@ pub fn parse_board_copper_snapshot(board_bytes: &[u8]) -> Result<CopperSnapshot,
     let mut teardrop_zones = Vec::new();
     let mut jumper_pad_id_groups = Vec::new();
 
-    for fp in root.find_children("footprint") {
+    for fp in root
+        .find_children("footprint")
+        .chain(root.find_children("module"))
+    {
         let (fp_at, fp_mdeg) = fp
             .find_child("at")
             .map(parse_at_node)
@@ -5292,16 +5575,16 @@ fn classify_pair_name(name: &str) -> Option<(String, PairConv, PairRole)> {
 }
 
 /// Resolve differential-pair coupled nets matching KiCad `DpCoupledNet` suffix semantics
-/// (`_P`/`_N`, `+`/`-`, `P`/`N`).
+/// (`_P`/`_N`, `+`/`-`, `P`/`N`), returning a symmetric partner map (`net <-> partner`).
 pub fn resolve_dp_coupled_nets(
     nets: &[Net],
     explicit_pairs: &[[String; 2]],
     diff_pairs_auto: bool,
-) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
     for pair in explicit_pairs {
-        out.insert(pair[0].clone());
-        out.insert(pair[1].clone());
+        out.insert(pair[0].clone(), pair[1].clone());
+        out.insert(pair[1].clone(), pair[0].clone());
     }
     if !diff_pairs_auto {
         return out;
@@ -5326,8 +5609,8 @@ pub fn resolve_dp_coupled_nets(
     }
     for (_, (p, n)) in groups {
         if let (Some(pn), Some(nn)) = (p, n) {
-            out.insert(pn.to_owned());
-            out.insert(nn.to_owned());
+            out.insert(pn.to_owned(), nn.to_owned());
+            out.insert(nn.to_owned(), pn.to_owned());
         }
     }
     out
@@ -5352,7 +5635,7 @@ pub fn verify_added_copper_sizes(
         if explicit_pairs
             .iter()
             .any(|e| e[0] == p.pos_name && e[1] == p.neg_name)
-            || (diff_auto && coupled.contains(&p.pos_name) && coupled.contains(&p.neg_name))
+            || (diff_auto && coupled.get(&p.pos_name) == Some(&p.neg_name))
         {
             pair_nets.insert(p.pos_net);
             pair_nets.insert(p.neg_net);

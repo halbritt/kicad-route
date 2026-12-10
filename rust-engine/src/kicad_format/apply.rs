@@ -2,8 +2,11 @@
 //! and `kicad-cli pcb drc --format json` parser & multiset violation differ.
 
 use super::{
-    export::{parse_board_copper_snapshot, verify_added_copper_sizes},
-    format_nm_as_mm, parse_mm_to_nm,
+    export::{
+        check_pcb_text_variables, node_layer_name, parse_at_node, parse_board_copper_snapshot,
+        parse_xy_pair, transform_pt, verify_added_copper_sizes,
+    },
+    format_nm_as_mm,
     sexpr::{parse_single_root, SexprNode},
     sidecars::parse_json_object_no_dup_keys,
     uuid_v5, FormatError, ENGINE_MAX_NM, UUID_NAMESPACE_URL,
@@ -150,46 +153,367 @@ fn collect_board_used_ids(root: &SexprNode<'_>) -> HashSet<String> {
     ids
 }
 
-fn extract_board_raw_bounds(root: &SexprNode<'_>) -> Result<([i64; 2], [i64; 2]), FormatError> {
+struct RawBounds {
+    min: [i64; 2],
+    max: [i64; 2],
+    exact: bool,
+}
+
+fn include_pt(min_pt: &mut [i64; 2], max_pt: &mut [i64; 2], any: &mut bool, p: Point) {
+    *any = true;
+    for k in 0..2 {
+        min_pt[k] = min_pt[k].min(p[k]);
+        max_pt[k] = max_pt[k].max(p[k]);
+    }
+}
+
+fn include_arc_bounds(
+    min_pt: &mut [i64; 2],
+    max_pt: &mut [i64; 2],
+    any: &mut bool,
+    start: Point,
+    mid: Point,
+    end: Point,
+) {
+    include_pt(min_pt, max_pt, any, start);
+    include_pt(min_pt, max_pt, any, mid);
+    include_pt(min_pt, max_pt, any, end);
+
+    let (sx, sy) = (start[0] as f64, start[1] as f64);
+    let (mx, my) = (mid[0] as f64, mid[1] as f64);
+    let (ex, ey) = (end[0] as f64, end[1] as f64);
+    let d = 2.0 * (sx * (my - ey) + mx * (ey - sy) + ex * (sy - my));
+    if d.abs() < 1e-6 {
+        return;
+    }
+    let s2 = sx * sx + sy * sy;
+    let m2 = mx * mx + my * my;
+    let e2 = ex * ex + ey * ey;
+    let cx = (s2 * (my - ey) + m2 * (ey - sy) + e2 * (sy - my)) / d;
+    let cy = (s2 * (ex - mx) + m2 * (sx - ex) + e2 * (mx - sx)) / d;
+    let r = (sx - cx).hypot(sy - cy);
+    let a_start = (sy - cy).atan2(sx - cx);
+    let tau = std::f64::consts::TAU;
+    let norm = |a: f64| -> f64 { (a - a_start).rem_euclid(tau) };
+    let dm = norm((my - cy).atan2(mx - cx));
+    let de = norm((ey - cy).atan2(ex - cx));
+    let ccw = dm <= de;
+    for (ang, pt) in [
+        (0.0, [(cx + r).round() as i64, cy.round() as i64]),
+        (
+            std::f64::consts::FRAC_PI_2,
+            [cx.round() as i64, (cy + r).round() as i64],
+        ),
+        (
+            std::f64::consts::PI,
+            [(cx - r).round() as i64, cy.round() as i64],
+        ),
+        (
+            3.0 * std::f64::consts::FRAC_PI_2,
+            [cx.round() as i64, (cy - r).round() as i64],
+        ),
+    ] {
+        let da = norm(ang);
+        let on_arc = if ccw { da <= de } else { da >= de || da == 0.0 };
+        if on_arc {
+            include_pt(min_pt, max_pt, any, pt);
+        }
+    }
+}
+
+fn include_edge_graphic_bounds(
+    node: &SexprNode<'_>,
+    tag: &str,
+    fp_xform: Option<(Point, i64)>,
+    min_pt: &mut [i64; 2],
+    max_pt: &mut [i64; 2],
+    any: &mut bool,
+    exact: &mut bool,
+) -> Result<(), FormatError> {
+    let xform = |p: Point| -> Point {
+        match fp_xform {
+            Some((orig, mdeg)) => transform_pt(p, orig, mdeg),
+            None => p,
+        }
+    };
+    let rot_exact = fp_xform.is_none_or(|(_, mdeg)| mdeg.rem_euclid(90_000) == 0);
+    match tag {
+        "gr_line" | "fp_line" => {
+            if let (Some(s), Some(e)) = (node.find_child("start"), node.find_child("end")) {
+                include_pt(min_pt, max_pt, any, xform(parse_xy_pair(s)?));
+                include_pt(min_pt, max_pt, any, xform(parse_xy_pair(e)?));
+                *exact &= rot_exact;
+            }
+        }
+        "gr_rect" | "fp_rect" => {
+            if let (Some(s), Some(e)) = (node.find_child("start"), node.find_child("end")) {
+                let sp = parse_xy_pair(s)?;
+                let ep = parse_xy_pair(e)?;
+                for corner in [sp, [ep[0], sp[1]], ep, [sp[0], ep[1]]] {
+                    include_pt(min_pt, max_pt, any, xform(corner));
+                }
+                *exact &= rot_exact;
+            }
+        }
+        "gr_poly" | "fp_poly" => {
+            if let Some(pts) = node.find_child("pts") {
+                for xy in pts.find_children("xy") {
+                    include_pt(min_pt, max_pt, any, xform(parse_xy_pair(xy)?));
+                }
+                *exact &= rot_exact;
+            }
+        }
+        "gr_circle" | "fp_circle" => {
+            if let (Some(c), Some(e)) = (node.find_child("center"), node.find_child("end")) {
+                let cp = xform(parse_xy_pair(c)?);
+                let ep = xform(parse_xy_pair(e)?);
+                let r = (((ep[0] - cp[0]) as f64).hypot((ep[1] - cp[1]) as f64)).round() as i64;
+                include_pt(min_pt, max_pt, any, [cp[0] - r, cp[1] - r]);
+                include_pt(min_pt, max_pt, any, [cp[0] + r, cp[1] + r]);
+                *exact = false;
+            }
+        }
+        "gr_arc" | "fp_arc" => {
+            if let (Some(s), Some(m), Some(e)) = (
+                node.find_child("start"),
+                node.find_child("mid"),
+                node.find_child("end"),
+            ) {
+                let sp = xform(parse_xy_pair(s)?);
+                let mp = xform(parse_xy_pair(m)?);
+                let ep = xform(parse_xy_pair(e)?);
+                include_arc_bounds(min_pt, max_pt, any, sp, mp, ep);
+                *exact = false;
+            }
+        }
+        "gr_bezier" | "gr_curve" | "fp_bezier" | "fp_curve" => {
+            if let Some(pts) = node.find_child("pts") {
+                for xy in pts.find_children("xy") {
+                    include_pt(min_pt, max_pt, any, xform(parse_xy_pair(xy)?));
+                }
+                *exact = false;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn extract_board_raw_bounds(root: &SexprNode<'_>) -> Result<Option<RawBounds>, FormatError> {
     let mut min_pt = [i64::MAX, i64::MAX];
     let mut max_pt = [i64::MIN, i64::MIN];
     let mut any = false;
-    let parse_pt = |n: &SexprNode<'_>| -> Result<Point, FormatError> {
-        let ch = n.children();
-        if ch.len() < 2 {
-            return Err(FormatError::invalid("Edge.Cuts point requires x and y"));
-        }
-        Ok([
-            parse_mm_to_nm(ch[0].as_str().unwrap_or(""), false)?,
-            parse_mm_to_nm(ch[1].as_str().unwrap_or(""), false)?,
-        ])
-    };
-    for gr in root.children() {
-        let is_edge = gr
-            .find_child("layer")
-            .and_then(|l| l.children().first())
-            .and_then(|c| c.as_str())
-            == Some("Edge.Cuts");
-        if !is_edge {
-            continue;
-        }
-        for key in ["start", "end"] {
-            if let Some(pt_node) = gr.find_child(key) {
-                let p = parse_pt(pt_node)?;
-                any = true;
-                for k in 0..2 {
-                    min_pt[k] = min_pt[k].min(p[k]);
-                    max_pt[k] = max_pt[k].max(p[k]);
+    let mut exact = true;
+
+    for child in root.children() {
+        let tag = child.head().unwrap_or("");
+        match tag {
+            "footprint" | "module" => {
+                let (fp_at, fp_mdeg) = child
+                    .find_child("at")
+                    .map(parse_at_node)
+                    .transpose()?
+                    .unwrap_or(([0, 0], 0));
+                for fp_child in child.children() {
+                    let ft = fp_child.head().unwrap_or("");
+                    if matches!(
+                        ft,
+                        "fp_line"
+                            | "fp_rect"
+                            | "fp_poly"
+                            | "fp_circle"
+                            | "fp_arc"
+                            | "fp_bezier"
+                            | "fp_curve"
+                    ) && node_layer_name(fp_child) == Some("Edge.Cuts")
+                    {
+                        include_edge_graphic_bounds(
+                            fp_child,
+                            ft,
+                            Some((fp_at, fp_mdeg)),
+                            &mut min_pt,
+                            &mut max_pt,
+                            &mut any,
+                            &mut exact,
+                        )?;
+                    }
                 }
             }
+            _ if node_layer_name(child) == Some("Edge.Cuts") => {
+                include_edge_graphic_bounds(
+                    child,
+                    tag,
+                    None,
+                    &mut min_pt,
+                    &mut max_pt,
+                    &mut any,
+                    &mut exact,
+                )?;
+            }
+            _ => {}
         }
     }
     if !any {
-        return Err(FormatError::unsupported(
-            "source board is missing Edge.Cuts bounds",
-        ));
+        Ok(None)
+    } else {
+        Ok(Some(RawBounds {
+            min: min_pt,
+            max: max_pt,
+            exact,
+        }))
     }
-    Ok((min_pt, max_pt))
+}
+
+fn recover_copper_shift(
+    snap: &super::export::CopperSnapshot,
+    req_input: &Input,
+) -> Result<Option<([i64; 2], bool)>, FormatError> {
+    let mut exact_shift: Option<[i64; 2]> = None;
+
+    let snap_tracks: HashMap<&str, (Point, Point)> = snap
+        .tracks
+        .iter()
+        .map(|t| (t.id.as_str(), (t.start, t.end)))
+        .collect();
+    for rt in &req_input.tracks {
+        if let Some(&(os, oe)) = snap_tracks.get(rt.id.as_str()) {
+            let ds = [rt.start[0] - os[0], rt.start[1] - os[1]];
+            let de = [rt.end[0] - oe[0], rt.end[1] - oe[1]];
+            if ds != de {
+                return Err(FormatError::invalid(
+                    "Rust plan request track coordinates do not match source board",
+                ));
+            }
+            if let Some(prev) = exact_shift {
+                if prev != ds {
+                    return Err(FormatError::invalid(
+                        "Rust plan request track coordinates do not match source board",
+                    ));
+                }
+            } else {
+                exact_shift = Some(ds);
+            }
+        }
+    }
+
+    let snap_vias: HashMap<&str, Point> = snap.vias.iter().map(|v| (v.id.as_str(), v.at)).collect();
+    for rv in &req_input.vias {
+        if let Some(&oat) = snap_vias.get(rv.id.as_str()) {
+            let dv = [rv.at[0] - oat[0], rv.at[1] - oat[1]];
+            if let Some(prev) = exact_shift {
+                if prev != dv {
+                    return Err(FormatError::invalid(
+                        "Rust plan request via coordinates do not match source board",
+                    ));
+                }
+            } else {
+                exact_shift = Some(dv);
+            }
+        }
+    }
+
+    let snap_pads: HashMap<&str, Point> = snap.pads.iter().map(|p| (p.id.as_str(), p.at)).collect();
+    let mut pad_shift: Option<[i64; 2]> = None;
+    let mut pads_all_identical = true;
+    for rp in &req_input.pads {
+        if let Some(&oat) = snap_pads.get(rp.id.as_str()) {
+            let dp = [rp.at[0] - oat[0], rp.at[1] - oat[1]];
+            if let Some(es) = exact_shift {
+                if (dp[0] - es[0]).abs() > 5 || (dp[1] - es[1]).abs() > 5 {
+                    return Err(FormatError::invalid(
+                        "Rust plan request pad coordinates do not match source board",
+                    ));
+                }
+            } else if let Some(ps) = pad_shift {
+                if (dp[0] - ps[0]).abs() > 5 || (dp[1] - ps[1]).abs() > 5 {
+                    return Err(FormatError::invalid(
+                        "Rust plan request pad coordinates do not match source board",
+                    ));
+                }
+                if dp != ps {
+                    pads_all_identical = false;
+                }
+            } else {
+                pad_shift = Some(dp);
+            }
+        }
+    }
+
+    if let Some(es) = exact_shift {
+        Ok(Some((es, true)))
+    } else if let Some(ps) = pad_shift {
+        Ok(Some((ps, pads_all_identical)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn compute_centering_shift(
+    root: &SexprNode<'_>,
+    snap: &super::export::CopperSnapshot,
+    req_input: &Input,
+) -> Result<[i64; 2], FormatError> {
+    let raw_bounds = extract_board_raw_bounds(root)?;
+    let copper_shift = recover_copper_shift(snap, req_input)?;
+
+    match (raw_bounds, copper_shift) {
+        (Some(rb), cs_opt) if rb.exact => {
+            let mut shift = [0i64; 2];
+            for k in 0..2 {
+                let s_min = req_input.bounds.min[k] - rb.min[k];
+                let s_max = req_input.bounds.max[k] - rb.max[k];
+                if s_min != s_max {
+                    return Err(FormatError::invalid(
+                        "Rust plan request bounds do not match source board bounds",
+                    ));
+                }
+                if let Some((cs, exact_c)) = cs_opt {
+                    let tol = if exact_c { 0 } else { 5 };
+                    if (cs[k] - s_min).abs() > tol {
+                        return Err(FormatError::invalid(
+                            "Rust plan request bounds do not match source board bounds",
+                        ));
+                    }
+                }
+                shift[k] = s_min;
+            }
+            Ok(shift)
+        }
+        (Some(rb), Some((cs, _))) => {
+            for k in 0..2 {
+                if (rb.min[k] + cs[k] - req_input.bounds.min[k]).abs() > 100_000
+                    || (rb.max[k] + cs[k] - req_input.bounds.max[k]).abs() > 100_000
+                {
+                    return Err(FormatError::invalid(
+                        "Rust plan request bounds do not match source board bounds",
+                    ));
+                }
+            }
+            Ok(cs)
+        }
+        (Some(rb), None) => {
+            let mut shift = [0i64; 2];
+            for k in 0..2 {
+                let s_min = req_input.bounds.min[k] - rb.min[k];
+                let s_max = req_input.bounds.max[k] - rb.max[k];
+                if (s_min - s_max).abs() > 100_000 {
+                    return Err(FormatError::invalid(
+                        "Rust plan request bounds do not match source board bounds",
+                    ));
+                }
+                shift[k] = if s_min.abs() <= 100_000 && s_max.abs() <= 100_000 {
+                    0
+                } else {
+                    (s_min + s_max) / 2
+                };
+            }
+            Ok(shift)
+        }
+        (None, Some((cs, _))) => Ok(cs),
+        (None, None) => Err(FormatError::unsupported(
+            "source board is missing Edge.Cuts bounds",
+        )),
+    }
 }
 
 fn collect_board_net_table(
@@ -270,19 +594,10 @@ pub fn apply_edits_to_pcb_bytes(
     if root.head() != Some("kicad_pcb") {
         return Err(FormatError::invalid("expected (kicad_pcb ...) root"));
     }
+    check_pcb_text_variables(&root, None)?;
 
-    // Compute centering shift if board coordinates were shifted during export.
-    let (orig_min, orig_max) = match extract_board_raw_bounds(&root) {
-        Ok(b) => b,
-        Err(_) => (req_input.bounds.min, req_input.bounds.max),
-    };
-    let mut shift = [0i64; 2];
-    for k in 0..2 {
-        let sk = req_input.bounds.min[k] - orig_min[k];
-        if req_input.bounds.max[k] - orig_max[k] == sk {
-            shift[k] = sk;
-        }
-    }
+    let snap = parse_board_copper_snapshot(source_bytes)?;
+    let shift = compute_centering_shift(&root, &snap, &req_input)?;
 
     let eff_rules =
         resolve_effective_rules(&mut req_input).map_err(|f| FormatError::invalid(f.reason))?;
@@ -348,7 +663,6 @@ pub fn apply_edits_to_pcb_bytes(
         }
     }
 
-    let snap = parse_board_copper_snapshot(source_bytes)?;
     let mut board_layer_idx: HashMap<String, usize> = HashMap::new();
     for (idx, l) in snap.layers.iter().enumerate() {
         board_layer_idx.insert(l.clone(), idx);
@@ -474,7 +788,13 @@ pub fn apply_edits_to_pcb_bytes(
         }
         let kind_tok = match v.kind {
             ViaKind::Through => "",
-            ViaKind::BlindBuried => "blind ",
+            ViaKind::BlindBuried => {
+                if s_idx == 0 || e_idx + 1 == snap.layers.len() {
+                    "blind "
+                } else {
+                    "buried "
+                }
+            }
             ViaKind::Micro => "micro ",
         };
         let orig_at = [v.at[0] - shift[0], v.at[1] - shift[1]];
