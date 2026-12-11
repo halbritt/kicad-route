@@ -1308,7 +1308,7 @@ fn parse_board_bounds_and_outline(
         if depth[i] % 2 == 0 {
             outer_idx_map.insert(i, polygons.len());
             polygons.push(OutlinePolygon {
-                outer: ring.clone(),
+                outer: export_outer_ring(ring.clone()),
                 holes: Vec::new(),
             });
         }
@@ -2389,7 +2389,7 @@ fn parse_graphic_shape(
             Ok(vec![(
                 base_id,
                 GraphicShape::Polygon {
-                    outer: corners,
+                    outer: export_outer_ring(corners),
                     holes: Vec::new(),
                     width_nm,
                     filled,
@@ -2418,7 +2418,7 @@ fn parse_graphic_shape(
             Ok(vec![(
                 base_id,
                 GraphicShape::Polygon {
-                    outer,
+                    outer: export_outer_ring(outer),
                     holes: Vec::new(),
                     width_nm,
                     filled,
@@ -2432,6 +2432,22 @@ fn parse_graphic_shape(
     }
 }
 
+// KiCad's polygon conversion emits outer rings with positive signed
+// area in board coordinates and starts at the lower-right extremum.
+fn export_outer_ring(mut points: Vec<Point>) -> Vec<Point> {
+    let area: i128 = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(a, b)| i128::from(a[0]) * i128::from(b[1]) - i128::from(b[0]) * i128::from(a[1]))
+        .sum();
+    if area < 0 {
+        points.reverse();
+    }
+    if let Some((index, _)) = points.iter().enumerate().max_by_key(|(_, p)| (p[1], p[0])) {
+        points.rotate_left(index);
+    }
+    points
+}
 fn parse_pts_ring(pts_node: &SexprNode<'_>, label: &str) -> Result<Vec<Point>, FormatError> {
     if pts_node.find_child("arc").is_some() {
         return Err(FormatError::unsupported(format!(
@@ -3539,7 +3555,9 @@ fn parse_rule_area_zone(
         no_zone_fills: not_allowed("copperpour"),
     };
     if ra.id == "00000000-0000-0000-0000-000000000000" {
-        let shape_key = serde_json::to_string(&ra).unwrap_or_default();
+        let shape_key = serde_json::to_value(&ra)
+            .map_err(|e| FormatError::invalid(e.to_string()))?
+            .to_string();
         let occ = anonymous_ra_counts.entry(shape_key.clone()).or_insert(0);
         let occ_idx = *occ;
         *occ += 1;
@@ -4114,12 +4132,19 @@ pub fn export_snapshot_from_bytes(
             } else {
                 None
             };
-            let emit_layers = if pad_cu_layers.as_slice() == ["F.Cu"] && layers.cu_layers.len() <= 2
-            {
-                Vec::new()
-            } else {
-                pad_cu_layers
-            };
+            let mut emit_layers =
+                if pad_cu_layers.as_slice() == ["F.Cu"] && layers.cu_layers.len() <= 2 {
+                    Vec::new()
+                } else {
+                    pad_cu_layers
+                };
+            // LSET::Seq iterates copper layer IDs, which put both outer
+            // faces before inner layers. Pad layer membership is independent of stack order.
+            emit_layers.sort_by_key(|layer| match layer.as_str() {
+                "F.Cu" => 0,
+                "B.Cu" => 1,
+                _ => 2,
+            });
             pads.push(Pad {
                 id: pad_id,
                 net: pad_net,

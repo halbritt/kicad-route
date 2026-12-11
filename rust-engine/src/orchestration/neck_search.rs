@@ -47,7 +47,11 @@ impl Map {
     ) -> Result<(), Limit> {
         for y in (center.1 - r).max(0)..=(center.1 + r).min(self.ny - 1) {
             let dy = y - center.1;
-            let w = ((r * r - dy * dy) as f64).sqrt() as i32;
+            let w = ((i64::from(r) * i64::from(r) - i64::from(dy) * i64::from(dy)) as f64).sqrt()
+                as i32;
+            if center.0 + w < 0 || center.0 - w >= self.nx {
+                continue;
+            }
             let left = self.idx(((center.0 - w).max(0), y));
             let right = self.idx(((center.0 + w).min(self.nx - 1), y));
             m.w((right - left + 5) as u64)?;
@@ -81,7 +85,8 @@ impl Map {
             last = Some(q);
             for y in (q.1 - r).max(top)..=(q.1 + r).min(bottom) {
                 let dy = y - q.1;
-                let w = ((r * r - dy * dy) as f64).sqrt() as i32;
+                let w = ((i64::from(r) * i64::from(r) - i64::from(dy) * i64::from(dy)) as f64)
+                    .sqrt() as i32;
                 let row = &mut rows[(y - top) as usize];
                 row.0 = row.0.min(q.0 - w);
                 row.1 = row.1.max(q.0 + w);

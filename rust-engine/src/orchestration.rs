@@ -3419,12 +3419,33 @@ fn run_rust_export(
     if config.routing_options != crate::model::RoutingOptions::default() {
         exp.input.routing_options = Some(config.routing_options.clone());
     }
-    let request_bytes = serialize_request_input(
-        &exp.input,
-        admitted.rules_bytes.is_some(),
-        admitted.limits_bytes.is_some(),
-    )
-    .map_err(|(st, msg)| (st, msg, export_child.clone()))?;
+    // Both exporters serialize the typed request after applying explicit routing
+    // options. A saved request can then be replayed and identified by the same
+    // digest regardless of which exporter decoded the board.
+    let request_bytes = if config.routing_options != crate::model::RoutingOptions::default() {
+        let bytes = serde_json::to_vec(&exp.input).map_err(|e| {
+            (
+                OperationStatus::InternalError,
+                format!("cannot serialize routing options: {e}"),
+                export_child.clone(),
+            )
+        })?;
+        if bytes.len() > MAX_REQUEST_BYTES {
+            return Err((
+                OperationStatus::AdmissionExceeded,
+                "exported request exceeds byte limit".into(),
+                export_child.clone(),
+            ));
+        }
+        bytes
+    } else {
+        serialize_request_input(
+            &exp.input,
+            admitted.rules_bytes.is_some(),
+            admitted.limits_bytes.is_some(),
+        )
+        .map_err(|(st, msg)| (st, msg, export_child.clone()))?
+    };
     let staged_request = staging_dir.join("request.json");
     write_file_create_new(&staged_request, &request_bytes, 0o600).map_err(|e| {
         (

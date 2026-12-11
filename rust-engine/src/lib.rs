@@ -4142,14 +4142,10 @@ fn run_with_thermal_contacts_outcome(
                         arm_idx,
                     )
                 } else {
-                    (
-                        true,
-                        usize::MAX,
-                        usize::MAX,
-                        u128::MAX,
-                        out.work_used,
-                        arm_idx,
-                    )
+                    // Failed arms publish no copper. Return the baseline arm's
+                    // actual stopping condition so diagnostic status is stable
+                    // across thread counts and unlike budget limits are not ranked.
+                    (true, usize::MAX, usize::MAX, u128::MAX, 0, arm_idx)
                 };
                 (key, strategy.name, out)
             })

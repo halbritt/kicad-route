@@ -430,7 +430,7 @@ pub(crate) fn solve(
             let stop = cutoff.min(limit.min(*expanded + (limit - *expanded) / 3));
             cluster::pass(engine, units, expanded, stop, round)?;
         }
-        if cutoff.saturating_sub(*expanded) > share && round >= 5 && true {
+        if cutoff.saturating_sub(*expanded) > share && round >= 5 {
             let stop = cutoff.min(limit.min(*expanded + (limit - *expanded) / 3));
             displace::exchange(engine, units, expanded, stop, round - 5)?;
         }
