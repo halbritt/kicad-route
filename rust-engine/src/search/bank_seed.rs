@@ -185,7 +185,11 @@ fn ordered_banks(engine: &Engine, units: &[UnitSpec]) -> Result<Vec<Vec<Pair>>, 
         {
             continue;
         }
-        row.sort_by_key(|p| p.start[along].abs_diff(p.end[along]));
+        if engine.strategy().bank_skew_first {
+            row.sort_by_key(|p| std::cmp::Reverse(p.start[along].abs_diff(p.end[along])));
+        } else {
+            row.sort_by_key(|p| p.start[along].abs_diff(p.end[along]));
+        }
         banks.push(row);
     }
     engine
@@ -308,7 +312,10 @@ fn seed_pair(
     let direction = (end[axis] - start[axis]).signum();
     let (lo, hi) = engine.input.pads[pair.target].copper_bounds();
     let edge = if direction > 0 { lo[axis] } else { hi[axis] };
+    let far_edge = if direction > 0 { hi[axis] } else { lo[axis] };
     let inner = edge - direction * gap;
+    let outer = far_edge + direction * gap;
+    let extended = engine.strategy().extended_bank_escape;
     let span = (inner - start[axis]) * direction;
     if span <= 0 {
         return Ok(());
@@ -387,13 +394,46 @@ fn seed_pair(
     }
     let mut rows: Vec<_> = return_rows.into_iter().collect();
     rows.sort_by_key(|&y| end[along].abs_diff(y));
+    if extended {
+        for &launch in &launches {
+            for &row in &rows {
+                if probes.exhausted() {
+                    return Ok(());
+                }
+                engine.work.charge(1)?;
+                if row == launch[along] || (row - launch[along]).signum() != towards {
+                    continue;
+                }
+                let mid = if axis == 0 {
+                    [launch[0], row]
+                } else {
+                    [row, launch[1]]
+                };
+                for tail in elbows(mid, end) {
+                    let edges = segments(face, &[start, launch])
+                        .chain([PathEdge::Via(via(launch))])
+                        .chain(segments(1 - face, &[launch, mid]))
+                        .chain(segments(1 - face, &tail))
+                        .collect();
+                    if probes.insert(engine, net, edges)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
     for launch in launches {
         for &row in &rows {
             engine.work.charge(1)?;
             if (row - launch[along]).signum() != towards {
                 continue;
             }
-            for cross in [inner, launch[axis]] {
+            let cross_choices: &[i64] = if extended {
+                &[inner, outer, launch[axis]]
+            } else {
+                &[inner, launch[axis]]
+            };
+            for &cross in cross_choices {
                 if !probes.next(engine)? {
                     return Ok(());
                 }
@@ -408,6 +448,22 @@ fn seed_pair(
                     continue;
                 }
                 for bridge in elbows(launch, at) {
+                    if extended {
+                        for finish in elbows(at, end) {
+                            if probes.exhausted() {
+                                return Ok(());
+                            }
+                            let edges = segments(face, &[start, launch])
+                                .chain([PathEdge::Via(via(launch))])
+                                .chain(segments(1 - face, &bridge))
+                                .chain([PathEdge::Via(via(at))])
+                                .chain(segments(face, &finish))
+                                .collect();
+                            if probes.insert(engine, net, edges)? {
+                                return Ok(());
+                            }
+                        }
+                    }
                     for channel in &channels {
                         if probes.exhausted() {
                             return Ok(());

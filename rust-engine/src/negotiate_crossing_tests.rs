@@ -164,6 +164,7 @@ fn failed_exchange_restores_victim_ids_prices_and_paid_expansions() {
                         &BTreeMap::new(),
                         &mut no_cap,
                         &mut 0,
+                        None,
                     )
                     .unwrap();
                     assert!(!resolved);
@@ -316,6 +317,7 @@ fn a_partial_branch_on_an_unscheduled_net_can_wait_for_its_turn() {
                 &BTreeMap::from([(1, 2), (2, 3)]),
                 &mut BTreeSet::new(),
                 &mut 0,
+                None,
             )?;
             assert!(ok && adapter.is_unit_complete(tx.engine, requester)?);
             assert!(!adapter.is_unit_complete(tx.engine, pending)?);

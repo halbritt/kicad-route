@@ -51,6 +51,12 @@ pub(crate) struct SolveStrategy {
     pub victim_offset: usize,
     pub via_cost_num: u64,
     pub via_cost_den: u64,
+    pub smallest_island_first: bool,
+    pub keep_bidir_small_targets: bool,
+    pub proportional_trial_cap: bool,
+    pub tight_global_passes: bool,
+    pub extended_bank_escape: bool,
+    pub bank_skew_first: bool,
 }
 
 impl SolveStrategy {
@@ -63,74 +69,89 @@ impl SolveStrategy {
             victim_offset: 0,
             via_cost_num: 1,
             via_cost_den: 1,
+            smallest_island_first: false,
+            keep_bidir_small_targets: false,
+            proportional_trial_cap: false,
+            tight_global_passes: false,
+            extended_bank_escape: false,
+            bank_skew_first: false,
         }
     }
 
     pub const fn for_arm(arm_index: usize) -> Self {
+        let b = Self::baseline();
         match arm_index {
-            0 => Self::baseline(),
+            0 => b,
             1 => Self {
                 arm_index: 1,
                 name: "escape_first",
                 net_order: NetOrderMode::EscapeConstrained,
-                history_weight_num: 1,
-                victim_offset: 0,
-                via_cost_num: 1,
-                via_cost_den: 1,
+                smallest_island_first: true,
+                proportional_trial_cap: true,
+                tight_global_passes: true,
+                extended_bank_escape: true,
+                ..b
             },
             2 => Self {
                 arm_index: 2,
                 name: "fewest_pins_wide_first",
                 net_order: NetOrderMode::FewestPinsWidth,
-                history_weight_num: 1,
-                victim_offset: 0,
-                via_cost_num: 1,
-                via_cost_den: 1,
+                smallest_island_first: true,
+                proportional_trial_cap: true,
+                tight_global_passes: true,
+                extended_bank_escape: true,
+                ..b
             },
             3 => Self {
                 arm_index: 3,
-                name: "deep_history_2x",
-                net_order: NetOrderMode::Baseline,
+                name: "fewest_pins_bidir_global",
+                net_order: NetOrderMode::FewestPinsWidth,
                 history_weight_num: 2,
-                victim_offset: 0,
-                via_cost_num: 1,
-                via_cost_den: 1,
+                smallest_island_first: true,
+                keep_bidir_small_targets: true,
+                proportional_trial_cap: true,
+                tight_global_passes: false,
+                extended_bank_escape: true,
+                ..b
             },
             4 => Self {
                 arm_index: 4,
                 name: "victim_offset_1",
-                net_order: NetOrderMode::Baseline,
-                history_weight_num: 1,
                 victim_offset: 1,
-                via_cost_num: 1,
-                via_cost_den: 1,
+                smallest_island_first: true,
+                proportional_trial_cap: true,
+                tight_global_passes: true,
+                extended_bank_escape: true,
+                ..b
             },
             5 => Self {
                 arm_index: 5,
-                name: "reverse_intra_tier",
-                net_order: NetOrderMode::ReverseIntraTier,
-                history_weight_num: 1,
-                victim_offset: 0,
-                via_cost_num: 1,
-                via_cost_den: 1,
+                name: "bank_skew_deep_history",
+                net_order: NetOrderMode::FewestPinsWidth,
+                history_weight_num: 2,
+                victim_offset: 1,
+                smallest_island_first: true,
+                proportional_trial_cap: true,
+                tight_global_passes: true,
+                extended_bank_escape: true,
+                bank_skew_first: true,
+                ..b
             },
             6 => Self {
                 arm_index: 6,
                 name: "via_bias_2x",
-                net_order: NetOrderMode::Baseline,
-                history_weight_num: 1,
-                victim_offset: 0,
                 via_cost_num: 2,
-                via_cost_den: 1,
+                smallest_island_first: true,
+                ..b
             },
             _ => Self {
                 arm_index: 7,
                 name: "via_bias_half",
-                net_order: NetOrderMode::Baseline,
-                history_weight_num: 1,
-                victim_offset: 0,
-                via_cost_num: 1,
                 via_cost_den: 2,
+                smallest_island_first: true,
+                keep_bidir_small_targets: true,
+                extended_bank_escape: true,
+                ..b
             },
         }
     }
@@ -3929,6 +3950,7 @@ pub struct PortfolioOutcome {
     pub output: Output,
     pub threads_used: usize,
     pub winning_arm: Option<String>,
+    pub alternates: Vec<(String, Output)>,
 }
 
 pub fn resolve_thread_count(requested: Option<usize>) -> usize {
@@ -3981,7 +4003,7 @@ fn solve_engine_with_thermal_contacts(
     }
 }
 
-fn generated_track_length_nm(output: &Output) -> u128 {
+pub fn generated_track_length_nm(output: &Output) -> u128 {
     output
         .added_tracks
         .iter()
@@ -3991,6 +4013,27 @@ fn generated_track_length_nm(output: &Output) -> u128 {
             (dx * dx + dy * dy).isqrt()
         })
         .sum()
+}
+
+fn same_generated_copper(a: &Output, b: &Output) -> bool {
+    a.added_vias.len() == b.added_vias.len()
+        && a.added_tracks.len() == b.added_tracks.len()
+        && a.added_vias.iter().zip(&b.added_vias).all(|(x, y)| {
+            x.net == y.net
+                && x.at == y.at
+                && x.diameter_nm == y.diameter_nm
+                && x.drill_nm == y.drill_nm
+                && x.start_layer == y.start_layer
+                && x.end_layer == y.end_layer
+                && x.kind == y.kind
+        })
+        && a.added_tracks.iter().zip(&b.added_tracks).all(|(x, y)| {
+            x.net == y.net
+                && x.start == y.start
+                && x.end == y.end
+                && x.width_nm == y.width_nm
+                && x.layer == y.layer
+        })
 }
 
 fn run_with_thermal_contacts_outcome(
@@ -4009,6 +4052,7 @@ fn run_with_thermal_contacts_outcome(
                     output: Output::failure(source, e),
                     threads_used: 1,
                     winning_arm: None,
+                    alternates: Vec::new(),
                 };
             }
         };
@@ -4017,6 +4061,7 @@ fn run_with_thermal_contacts_outcome(
             output,
             threads_used: 1,
             winning_arm: Some(SolveStrategy::baseline().name.to_owned()),
+            alternates: Vec::new(),
         };
     }
 
@@ -4033,6 +4078,7 @@ fn run_with_thermal_contacts_outcome(
                 ),
                 threads_used: threads,
                 winning_arm: None,
+                alternates: Vec::new(),
             };
         }
     };
@@ -4045,6 +4091,7 @@ fn run_with_thermal_contacts_outcome(
                     output: Output::failure(source, e),
                     threads_used: threads,
                     winning_arm: None,
+                    alternates: Vec::new(),
                 };
             }
         };
@@ -4056,10 +4103,13 @@ fn run_with_thermal_contacts_outcome(
                 let strategy = SolveStrategy::for_arm(arm_idx);
                 let mut engine = Engine::from_model(Arc::clone(&model), control, strategy, true);
                 let out = solve_engine_with_thermal_contacts(&mut engine, &source, contacts);
+                let zone_split_risk = usize::from(
+                    !model.input.zones.is_empty() && strategy.via_cost_num > strategy.via_cost_den,
+                );
                 let key = if out.status == Status::Complete {
                     (
                         false,
-                        0usize,
+                        zone_split_risk,
                         out.added_vias.len(),
                         generated_track_length_nm(&out),
                         out.work_used,
@@ -4078,14 +4128,30 @@ fn run_with_thermal_contacts_outcome(
                 (key, strategy.name, out)
             })
             .collect();
-        let (_, winning_arm, output) = outcomes
-            .into_iter()
-            .min_by_key(|(key, _, _)| *key)
-            .expect("portfolio has at least one arm");
+        let mut outcomes = outcomes;
+        outcomes.sort_by_key(|(key, _, _)| *key);
+        let mut iter = outcomes.into_iter();
+        let (_, winning_arm, output) = iter.next().expect("portfolio has at least one arm");
+        let mut alternates: Vec<(String, Output)> = Vec::new();
+        if output.status == Status::Complete {
+            for (_, arm_name, cand) in iter {
+                if cand.status != Status::Complete {
+                    break;
+                }
+                if !same_generated_copper(&output, &cand)
+                    && !alternates
+                        .iter()
+                        .any(|(_, prev)| same_generated_copper(prev, &cand))
+                {
+                    alternates.push((arm_name.to_owned(), cand));
+                }
+            }
+        }
         PortfolioOutcome {
             output,
             threads_used: threads,
             winning_arm: Some(winning_arm.to_owned()),
+            alternates,
         }
     })
 }
@@ -4110,14 +4176,6 @@ pub fn run_with_threads_and_control(
         run_with_thermal_contacts_and_threads(input, control, &Default::default(), threads);
     result.request_sha256 = Some(identity);
     result
-}
-
-fn run_with_thermal_contacts(
-    input: Input,
-    control: Option<budget::RouteControl>,
-    contacts: &std::collections::BTreeSet<(String, String)>,
-) -> Output {
-    run_with_thermal_contacts_and_threads(input, control, contacts, 1)
 }
 
 pub fn run_with_thermal_contacts_and_threads(
@@ -4159,6 +4217,7 @@ pub fn run_json_with_threads_and_control_outcome(
             ),
             threads_used: threads,
             winning_arm: None,
+            alternates: Vec::new(),
         };
     }
     // Deserialize directly into the contract: going through Value first would
@@ -4187,13 +4246,14 @@ pub fn run_json_with_threads_and_control_outcome(
                 output: Output::failure(source, Failure::new(status, message)),
                 threads_used: threads,
                 winning_arm: None,
+                alternates: Vec::new(),
             }
         }
     };
-    outcome.output.request_sha256 = request_sha256(bytes);
+    let req_sha = request_sha256(bytes);
+    outcome.output.request_sha256 = req_sha.clone();
+    for (_, alt) in &mut outcome.alternates {
+        alt.request_sha256 = req_sha.clone();
+    }
     outcome
-}
-
-fn run_json_with_control(bytes: &[u8], control: Option<budget::RouteControl>) -> Output {
-    run_json_with_threads_and_control(bytes, control, 1)
 }

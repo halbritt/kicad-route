@@ -544,7 +544,11 @@ fn parallel_prioritize_pad_escapes_accounts_exact_work_and_enforces_max_work() {
 
 #[test]
 fn parallel_enumerate_end_fanouts_accounts_exact_work_and_enforces_max_work() {
-    let input = diff_pair_mixed_input();
+    // Isolate the differential pair so Arm 0 and Arm 1 execute identical
+    // diff-pair fanout enumeration without single-ended search differences.
+    let mut input = diff_pair_mixed_input();
+    input.nets.retain(|n| n.id <= 2);
+    input.pads.retain(|p| p.net <= 2);
     let out_t1 = run_with_threads(input.clone(), 1);
     let out_t2 = run_with_threads(input.clone(), 2);
     assert_eq!(out_t1.status, Status::Complete);
@@ -612,4 +616,91 @@ fn cli_threads_flag_handles_valid_and_invalid_values() {
     }
 
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn large_tree_smallest_island_and_portfolio_alternates_are_sorted_and_distinct() {
+    let mut inp = congested_crossing_input();
+    let tree_net = 20u32;
+    inp.nets.push(Net {
+        id: tree_net,
+        name: "VCC_TREE".into(),
+    });
+    // 20 connected pads along y = 2_000_000 (> 16 items, exercising
+    // smallest_island_first + TargetQuadrantSummary) plus two isolated islands.
+    let mut prev_pt: Option<Point> = None;
+    for i in 0..20u64 {
+        let pt = [3_000_000 + (i as i64) * 1_750_000, 2_000_000];
+        inp.pads.push(pad(800 + i, tree_net, pt, &["F.Cu", "B.Cu"]));
+        if let Some(p) = prev_pt {
+            inp.tracks.push(Track {
+                id: id(900 + i),
+                net: tree_net,
+                start: p,
+                end: pt,
+                width_nm: 200_000,
+                locked: true,
+                layer: "B.Cu".into(),
+            });
+        }
+        prev_pt = Some(pt);
+    }
+    inp.pads
+        .push(pad(950, tree_net, [10_000_000, 28_000_000], &["F.Cu"]));
+    inp.pads
+        .push(pad(951, tree_net, [30_000_000, 28_000_000], &["F.Cu"]));
+
+    let json_bytes = serde_json::to_vec(&inp).unwrap();
+    let t1 = run_json_with_threads_and_control_outcome(&json_bytes, None, 1);
+    assert_eq!(t1.output.status, Status::Complete, "{:?}", t1.output.reason);
+    assert!(t1.alternates.is_empty());
+    assert_eq!(
+        serde_json::to_vec(&t1.output).unwrap(),
+        serde_json::to_vec(&run_json(&json_bytes)).unwrap()
+    );
+
+    let t8 = run_json_with_threads_and_control_outcome(&json_bytes, None, 8);
+    assert_eq!(t8.output.status, Status::Complete, "{:?}", t8.output.reason);
+    assert!(
+        !t8.alternates.is_empty(),
+        "expected distinct portfolio alternates"
+    );
+    let win_key = (
+        t8.output.added_vias.len(),
+        kicad_route_engine::generated_track_length_nm(&t8.output),
+    );
+    let mut prev_key = win_key;
+    let mut seen_copper =
+        vec![serde_json::to_vec(&(&t8.output.added_vias, &t8.output.added_tracks)).unwrap()];
+    for (arm_name, alt) in &t8.alternates {
+        assert!(!arm_name.is_empty());
+        assert_eq!(alt.status, Status::Complete);
+        assert_eq!(alt.request_sha256, t8.output.request_sha256);
+        let k = (
+            alt.added_vias.len(),
+            kicad_route_engine::generated_track_length_nm(alt),
+        );
+        assert!(k >= prev_key, "alternates not sorted: {k:?} < {prev_key:?}");
+        prev_key = k;
+        let copper_sig = serde_json::to_vec(&(&alt.added_vias, &alt.added_tracks)).unwrap();
+        assert!(
+            !seen_copper.contains(&copper_sig),
+            "duplicate generated copper in alternates for arm {arm_name}"
+        );
+        seen_copper.push(copper_sig);
+    }
+
+    let t8_repeat = run_json_with_threads_and_control_outcome(&json_bytes, None, 8);
+    assert_eq!(
+        serde_json::to_vec(&t8.output).unwrap(),
+        serde_json::to_vec(&t8_repeat.output).unwrap()
+    );
+    assert_eq!(t8.alternates.len(), t8_repeat.alternates.len());
+    for ((n1, a1), (n2, a2)) in t8.alternates.iter().zip(&t8_repeat.alternates) {
+        assert_eq!(n1, n2);
+        assert_eq!(
+            serde_json::to_vec(a1).unwrap(),
+            serde_json::to_vec(a2).unwrap()
+        );
+    }
 }

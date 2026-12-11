@@ -2469,7 +2469,14 @@ fn phase_rust_route_with_hook(
     threads: usize,
     result: &mut OperationResult,
     after_route_hook: Option<&mut dyn FnMut()>,
-) -> Result<(crate::model::Output, PathBuf), (OperationStatus, String)> {
+) -> Result<
+    (
+        crate::model::Output,
+        PathBuf,
+        Vec<(String, crate::model::Output)>,
+    ),
+    (OperationStatus, String),
+> {
     if let Err(err) = check_cancel_or_deadline(deadline) {
         push_failed_phase(result, "rust_route", Duration::ZERO, err.1.clone(), None);
         return Err(err);
@@ -2492,6 +2499,7 @@ fn phase_rust_route_with_hook(
     result.threads_used = outcome.threads_used;
     result.winning_arm = outcome.winning_arm;
     let route_output = outcome.output;
+    let mut alternates = outcome.alternates;
     result.routing = Some(summarize_routing(&route_output));
     if let Some(hook) = after_route_hook {
         hook();
@@ -2536,6 +2544,13 @@ fn phase_rust_route_with_hook(
         push_failed_phase(result, "rust_route", t_route.elapsed(), msg.clone(), None);
         return Err((OperationStatus::InternalError, msg));
     }
+    alternates.retain(|(_, alt)| {
+        alt.version == RESULT_VERSION
+            && alt.status == Status::Complete
+            && alt.request_sha256.as_deref() == Some(req_sha)
+            && alt.source_id == source_sha256
+            && alt.removed_track_ids.is_empty()
+    });
     result.phases.push(PhaseRecord {
         phase: "rust_route".to_owned(),
         status: "ok".to_owned(),
@@ -2543,7 +2558,7 @@ fn phase_rust_route_with_hook(
         detail: None,
         child: None,
     });
-    Ok((route_output, staged_plan))
+    Ok((route_output, staged_plan, alternates))
 }
 
 fn format_error_to_op_status(err: FormatError) -> (OperationStatus, String) {
@@ -3541,6 +3556,234 @@ fn build_refilled_copper(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_adopt_portfolio_alternate(
+    config: &OperationConfig,
+    admitted: &AdmittedInputs,
+    staging_dir: &Path,
+    deadline: Instant,
+    stage_lease: Option<&std::process::ChildStdin>,
+    request_bytes: &[u8],
+    parsed_input: &Input,
+    rules_input: &Input,
+    eff_rules: &crate::rules::EffectiveRules,
+    selected_names: Option<&BTreeSet<String>>,
+    has_copper_zones: bool,
+    needs_refill: bool,
+    drc_pro_bytes: Option<&[u8]>,
+    published_table: Option<&[u8]>,
+    before_ref: &SavedBeforeDrc,
+    alternates: &[(String, Output)],
+    better_than: Option<(usize, u128)>,
+    route_output: &mut Output,
+    staged_plan: &Path,
+    result: &mut OperationResult,
+) -> Result<Option<Vec<u8>>, (OperationStatus, String)> {
+    if alternates.is_empty() {
+        return Ok(None);
+    }
+    let before_opens =
+        apply::extract_unconnected_pairs(&before_ref.report).map_err(format_error_to_op_status)?;
+    let dest_name = config
+        .output
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("candidate.kicad_pcb"));
+    let pub_dir = parent_dir_or_dot(&config.output);
+    let partial_net_filter = !config.routing_options.net_filters.is_empty();
+
+    for (alt_idx, (alt_name, alt_out)) in alternates.iter().enumerate() {
+        if let Some(limit) = better_than {
+            let alt_metric = (
+                alt_out.added_vias.len(),
+                crate::generated_track_length_nm(alt_out),
+            );
+            if alt_metric >= limit {
+                continue;
+            }
+        }
+        let mut cand_out = alt_out.clone();
+        let mut request_alt_refill = better_than.is_none() && has_copper_zones;
+        for sub_attempt in 0..2usize {
+            check_cancel_or_deadline(deadline)?;
+            let t_alt = Instant::now();
+            if export::verify_added_copper_sizes(
+                rules_input,
+                eff_rules,
+                &cand_out.added_tracks,
+                &cand_out.added_vias,
+                &cand_out.diff_pairs,
+            )
+            .is_err()
+            {
+                break;
+            }
+            let Ok(applied) =
+                apply::apply_edits_to_pcb_bytes(&admitted.source_bytes, &cand_out, request_bytes)
+            else {
+                break;
+            };
+            let alt_dir = staging_dir.join(format!("apply-validate-alt-{alt_idx}-{sub_attempt}"));
+            let after_dir = alt_dir.join("after");
+            if fs::create_dir_all(&after_dir).is_err() {
+                break;
+            }
+            let temporary = after_dir.join(dest_name);
+            if write_file_create_new(&temporary, &applied.bytes, 0o644).is_err() {
+                break;
+            }
+            let after_fp = match published_table {
+                Some(pub_tbl) => {
+                    match relocated_footprint_table(pub_tbl, pub_dir, Some(&after_dir)) {
+                        Ok(b) => Some(b),
+                        Err(_) => break,
+                    }
+                }
+                None => None,
+            };
+            if write_drc_sidecars(
+                &temporary,
+                drc_pro_bytes,
+                admitted.dru_bytes.as_deref(),
+                after_fp.as_deref(),
+            )
+            .is_err()
+            {
+                break;
+            }
+            let (after_report, after_child) = match run_kicad_cli_drc(
+                &temporary,
+                &after_dir.join("after-drc.json"),
+                needs_refill,
+                needs_refill,
+                deadline,
+                config.max_child_output_bytes,
+                stage_lease,
+            ) {
+                Ok(r) => r,
+                Err((
+                    st @ (OperationStatus::Cancelled | OperationStatus::OperationTimeout),
+                    msg,
+                    _,
+                )) => return Err((st, msg)),
+                Err(_) => break,
+            };
+            let saved_candidate_bytes = if needs_refill {
+                let Ok(b) = read_bounded_regular(
+                    &temporary,
+                    MAX_CANDIDATE_BYTES,
+                    "refilled alternate board",
+                ) else {
+                    break;
+                };
+                if let Some(sel_names) = selected_names {
+                    if !matches!(
+                        detect_unselected_teardrop_nets(&b, sel_names),
+                        Ok(ref outside) if outside.is_empty()
+                    ) {
+                        break;
+                    }
+                }
+                b
+            } else {
+                applied.bytes
+            };
+            let introduced = apply::diff_violations(&before_ref.report, &after_report);
+            let Ok(after_opens) = apply::extract_unconnected_pairs(&after_report) else {
+                break;
+            };
+            let conn_res = export::verify_saved_connectivity(
+                &before_ref.board_bytes,
+                &saved_candidate_bytes,
+                &before_opens,
+                &after_opens,
+                selected_names,
+            );
+            let is_selected_open = matches!(
+                &conn_res,
+                Err(FormatError::NativeValidation(m))
+                    if m.contains("still has ") || m.contains("still reports open connections on selected nets")
+            );
+            if request_alt_refill
+                && ((is_selected_open && !after_report.unconnected_items.is_empty())
+                    || (conn_res.is_ok() && !introduced.is_empty()))
+            {
+                if let Ok(Some(measured)) = build_refilled_copper(
+                    &saved_candidate_bytes,
+                    applied.centering_shift,
+                    &introduced,
+                    &after_report.unconnected_items,
+                ) {
+                    let t_rep = Instant::now();
+                    if refill::repair_with_threads(
+                        parsed_input.clone(),
+                        measured,
+                        &mut cand_out,
+                        route_control(deadline),
+                        config.threads,
+                    )
+                    .is_ok()
+                    {
+                        result.phases.push(PhaseRecord {
+                            phase: "rust_refill_repair".into(),
+                            status: "ok".into(),
+                            elapsed_ms: t_rep.elapsed().as_millis() as u64,
+                            detail: Some(format!("repaired portfolio alternate {alt_name}")),
+                            child: None,
+                        });
+                        request_alt_refill = false;
+                        continue;
+                    }
+                }
+            }
+            if !introduced.is_empty() || conn_res.is_err() {
+                break;
+            }
+            let unconnected_bad = if partial_net_filter {
+                after_report.unconnected_items.len() > before_ref.report.unconnected_items.len()
+            } else {
+                !after_report.unconnected_items.is_empty()
+            };
+            if unconnected_bad {
+                break;
+            }
+            if has_copper_zones {
+                match run_pour_facts_check(
+                    config,
+                    &admitted.bridge_path,
+                    &before_ref.board_path,
+                    &temporary,
+                    &alt_dir.join("pour-facts.json"),
+                    deadline,
+                    stage_lease,
+                ) {
+                    Ok(_) => {}
+                    Err((
+                        st @ (OperationStatus::Cancelled | OperationStatus::OperationTimeout),
+                        msg,
+                        _,
+                    )) => return Err((st, msg)),
+                    Err(_) => break,
+                }
+            }
+            *route_output = cand_out;
+            result.winning_arm = Some(alt_name.clone());
+            result.routing = Some(summarize_routing(route_output));
+            if let Ok(plan_bytes) = serde_json::to_vec(route_output) {
+                let _ = fs::write(staged_plan, plan_bytes);
+            }
+            result.phases.push(PhaseRecord {
+                phase: "native_apply_validate".to_owned(),
+                status: "ok".to_owned(),
+                elapsed_ms: t_alt.elapsed().as_millis() as u64,
+                detail: Some(format!("selected portfolio alternate {alt_name}")),
+                child: Some(after_child),
+            });
+            return Ok(Some(saved_candidate_bytes));
+        }
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_rust_apply_validate(
     config: &OperationConfig,
     op_id: &str,
@@ -3552,6 +3795,8 @@ fn run_rust_apply_validate(
     req_sha: &str,
     published_table: Option<&[u8]>,
     route_output: &mut Output,
+    alternates: &[(String, Output)],
+    staged_plan: &Path,
     saved_before_drc: &mut Option<SavedBeforeDrc>,
     result: &mut OperationResult,
 ) -> Result<Vec<u8>, (OperationStatus, String)> {
@@ -4046,6 +4291,30 @@ fn run_rust_apply_validate(
                         msg.clone(),
                         None,
                     );
+                    if let Some(alt_bytes) = try_adopt_portfolio_alternate(
+                        config,
+                        admitted,
+                        staging_dir,
+                        deadline,
+                        stage_lease,
+                        request_bytes,
+                        &parsed_input,
+                        &rules_input,
+                        &eff_rules,
+                        selected_names.as_ref(),
+                        has_copper_zones,
+                        needs_refill,
+                        drc_pro_bytes.as_deref(),
+                        published_table,
+                        before_ref,
+                        alternates,
+                        None,
+                        route_output,
+                        staged_plan,
+                        result,
+                    )? {
+                        return Ok(alt_bytes);
+                    }
                     return Err((st, msg));
                 }
                 applied = match apply::apply_edits_to_pcb_bytes(
@@ -4073,68 +4342,132 @@ fn run_rust_apply_validate(
                     detail: None,
                     child: None,
                 });
+                let repaired_metric = (
+                    route_output.added_vias.len(),
+                    crate::generated_track_length_nm(route_output),
+                );
+                if let Some(alt_bytes) = try_adopt_portfolio_alternate(
+                    config,
+                    admitted,
+                    staging_dir,
+                    deadline,
+                    stage_lease,
+                    request_bytes,
+                    &parsed_input,
+                    &rules_input,
+                    &eff_rules,
+                    selected_names.as_ref(),
+                    has_copper_zones,
+                    needs_refill,
+                    drc_pro_bytes.as_deref(),
+                    published_table,
+                    before_ref,
+                    alternates,
+                    Some(repaired_metric),
+                    route_output,
+                    staged_plan,
+                    result,
+                )? {
+                    return Ok(alt_bytes);
+                }
                 request_refill = false;
                 attempt += 1;
                 continue;
             }
         }
 
-        if let Err(err) = conn_res {
-            let (st, msg) = format_error_to_op_status(err);
-            return fail(result, t_apply, st, msg, Some(after_child));
-        }
-        if !introduced.is_empty() {
-            let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
-            for (finding, count) in &introduced {
-                let kind = serde_json::from_str::<serde_json::Value>(finding)
-                    .ok()
-                    .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
-                    .unwrap_or_else(|| "unknown".to_owned());
-                *by_type.entry(kind).or_insert(0) += count;
-            }
-            let summary = by_type
-                .into_iter()
-                .map(|(k, c)| format!("{k} ({c})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return fail(
-                result,
-                t_apply,
-                OperationStatus::NativeValidationFailed,
-                format!("candidate introduces native DRC violations: {summary}"),
-                Some(after_child),
-            );
-        }
+        let validation_err: Option<(OperationStatus, String, Option<ChildProcessRecord>)> =
+            if let Err(err) = conn_res {
+                let (st, msg) = format_error_to_op_status(err);
+                Some((st, msg, Some(after_child.clone())))
+            } else if !introduced.is_empty() {
+                let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
+                for (finding, count) in &introduced {
+                    let kind = serde_json::from_str::<serde_json::Value>(finding)
+                        .ok()
+                        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
+                        .unwrap_or_else(|| "unknown".to_owned());
+                    *by_type.entry(kind).or_insert(0) += count;
+                }
+                let summary = by_type
+                    .into_iter()
+                    .map(|(k, c)| format!("{k} ({c})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some((
+                    OperationStatus::NativeValidationFailed,
+                    format!("candidate introduces native DRC violations: {summary}"),
+                    Some(after_child.clone()),
+                ))
+            } else {
+                let partial_net_filter = !config.routing_options.net_filters.is_empty();
+                let unconnected_bad = if partial_net_filter {
+                    after_report.unconnected_items.len() > before_ref.report.unconnected_items.len()
+                } else {
+                    !after_report.unconnected_items.is_empty()
+                };
+                if unconnected_bad {
+                    Some((
+                        OperationStatus::NativeValidationFailed,
+                        "candidate still has unconnected items after native DRC".to_owned(),
+                        Some(after_child.clone()),
+                    ))
+                } else if has_copper_zones {
+                    let pour_report_path = attempt_dir.join("pour-facts.json");
+                    run_pour_facts_check(
+                        config,
+                        &admitted.bridge_path,
+                        &before_ref.board_path,
+                        &temporary,
+                        &pour_report_path,
+                        deadline,
+                        stage_lease,
+                    )
+                    .err()
+                    .map(|(st, msg, child)| (st, msg, child.or_else(|| Some(after_child.clone()))))
+                } else {
+                    None
+                }
+            };
 
-        let partial_net_filter = !config.routing_options.net_filters.is_empty();
-        let unconnected_bad = if partial_net_filter {
-            after_report.unconnected_items.len() > before_ref.report.unconnected_items.len()
-        } else {
-            !after_report.unconnected_items.is_empty()
-        };
-        if unconnected_bad {
-            return fail(
+        if let Some((st, msg, child)) = validation_err {
+            push_failed_phase(
                 result,
-                t_apply,
-                OperationStatus::NativeValidationFailed,
-                "candidate still has unconnected items after native DRC".to_owned(),
-                Some(after_child),
+                "native_apply_validate",
+                t_apply.elapsed(),
+                msg.clone(),
+                child,
             );
-        }
-
-        if has_copper_zones {
-            let pour_report_path = attempt_dir.join("pour-facts.json");
-            if let Err((st, msg, child)) = run_pour_facts_check(
-                config,
-                &admitted.bridge_path,
-                &before_ref.board_path,
-                &temporary,
-                &pour_report_path,
-                deadline,
-                stage_lease,
+            if !matches!(
+                st,
+                OperationStatus::Cancelled | OperationStatus::OperationTimeout
             ) {
-                return fail(result, t_apply, st, msg, child.or(Some(after_child)));
+                if let Some(alt_bytes) = try_adopt_portfolio_alternate(
+                    config,
+                    admitted,
+                    staging_dir,
+                    deadline,
+                    stage_lease,
+                    request_bytes,
+                    &parsed_input,
+                    &rules_input,
+                    &eff_rules,
+                    selected_names.as_ref(),
+                    has_copper_zones,
+                    needs_refill,
+                    drc_pro_bytes.as_deref(),
+                    published_table,
+                    before_ref,
+                    alternates,
+                    None,
+                    route_output,
+                    staged_plan,
+                    result,
+                )? {
+                    return Ok(alt_bytes);
+                }
             }
+            return Err((st, msg));
         }
 
         result.phases.push(PhaseRecord {
@@ -4431,7 +4764,7 @@ fn execute_staged_phases(
         result.request.request_json = String::from_utf8(request_bytes.clone()).ok();
 
         // Phase 4: rust_route
-        let (mut route_output, staged_plan) = phase_rust_route_with_hook(
+        let (mut route_output, staged_plan, alternates) = phase_rust_route_with_hook(
             &request_bytes,
             &req_sha,
             &admitted.source_sha256,
@@ -4458,6 +4791,7 @@ fn execute_staged_phases(
             use_rust_bridge,
             &mut saved_before_drc,
             &mut route_output,
+            &alternates,
             staged_plan,
             result,
             hooks,
@@ -4470,7 +4804,7 @@ fn execute_staged_phases(
     result.request.request_json = String::from_utf8(request_bytes.clone()).ok();
 
     // Phase 4: rust_route
-    let (mut route_output, staged_plan) = phase_rust_route_with_hook(
+    let (mut route_output, staged_plan, alternates) = phase_rust_route_with_hook(
         &request_bytes,
         &req_sha,
         &admitted.source_sha256,
@@ -4497,6 +4831,7 @@ fn execute_staged_phases(
         use_rust_bridge,
         &mut saved_before_drc,
         &mut route_output,
+        &alternates,
         staged_plan,
         result,
         hooks,
@@ -4521,6 +4856,7 @@ fn execute_phase5_and_publish(
     use_rust_apply: bool,
     saved_before_drc: &mut Option<SavedBeforeDrc>,
     route_output: &mut Output,
+    alternates: &[(String, Output)],
     staged_plan: PathBuf,
     result: &mut OperationResult,
     hooks: &mut Option<CommitHooks<'_>>,
@@ -4563,6 +4899,8 @@ fn execute_phase5_and_publish(
             req_sha,
             published_table.as_deref(),
             route_output,
+            alternates,
+            &staged_plan,
             saved_before_drc,
             result,
         )?

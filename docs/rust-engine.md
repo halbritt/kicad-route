@@ -276,7 +276,12 @@ to Rust. Rust can join the islands once using the original operation's
 remaining work and expansion budgets. Its previous tracks and vias are fixed
 during this search. It reapplies the combined routing edits to the original
 board and repeats connectivity, DRC and pour checks before publication.
-The operation result records both native checks and the Rust repair.
+When `--threads` is 2 or more and distinct completed portfolio arms exist, Rust
+also checks whether an alternate arm with fewer vias or shorter track length
+than the refill-repaired primary (or any completed alternate when primary repair
+or native validation fails) passes native refill, DRC, connectivity and pour
+checks cleanly, adopting that validated arm if it does.
+The operation result records the native checks, any Rust repair, and the winning arm.
 
 The version1 input uses integer nanometres, explicit net and item IDs, bounds,
 rules, fixed copper, an expansion budget and optional resource `limits`. Rust

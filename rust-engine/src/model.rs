@@ -1051,7 +1051,7 @@ pub struct RoutedPair {
     pub disposition: PairDisposition,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Output {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub diff_pairs: Vec<RoutedPair>,

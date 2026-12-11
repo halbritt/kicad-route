@@ -6936,3 +6936,77 @@ fn rotated_surface_land_with_only_diagonal_exits_is_constrained() {
     let _scope = engine.work.scope();
     assert_eq!(pad_escape_rank(&engine, &engine.input.pads[0]).unwrap(), 2);
 }
+
+#[test]
+fn target_quadrant_summary_is_admissible_across_grid_and_layers() {
+    let mut input: Input = serde_json::from_value(serde_json::json!({
+        "version": 1, "source_id": "a".repeat(64), "layer": "F.Cu",
+        "layers": ["F.Cu", "In1.Cu", "B.Cu"],
+        "bounds": {"min": [0, 0], "max": [2000, 2000]},
+        "rules": {"grid_nm": 100, "width_nm": 40, "clearance_nm": 20, "edge_clearance_nm": 10},
+        "nets": [{"id": 1, "name": "tree"}],
+        "pads": [], "tracks": [], "max_expansions": 1000
+    }))
+    .unwrap();
+    for i in 0..20u64 {
+        let x = 200 + ((i * 370) % 1600) as i64;
+        let y = 200 + ((i * 530) % 1600) as i64;
+        let mut p = pad(i + 1, 1, [x, y], Shape::Circle { radius_nm: 60 });
+        p.layers = match i % 3 {
+            0 => vec!["F.Cu".into()],
+            1 => vec!["B.Cu".into()],
+            _ => vec!["F.Cu".into(), "In1.Cu".into(), "B.Cu".into()],
+        };
+        input.pads.push(p);
+    }
+    let engine = Engine::new(input).unwrap();
+    let _scope = engine.work.scope();
+    let stackup = engine.all_layers_slice();
+    let goal_bounds: Vec<TargetBounds<'_>> = engine
+        .input
+        .pads
+        .iter()
+        .map(|p| TargetBounds::new(Copper::Pad(p), stackup, &engine.work).unwrap())
+        .collect();
+    let max_eff_width = 120i64;
+    let summary = TargetQuadrantSummary::build(
+        stackup,
+        &goal_bounds,
+        &engine.effective_rules,
+        1,
+        max_eff_width,
+        &engine.work,
+    )
+    .unwrap();
+    let grid = engine.input.rules.grid_nm;
+    let min_step = engine.layer_policy.minimum_step(1);
+    let via_cost = engine.effective_rules.via_cost.max(1);
+    for l in 0..3usize {
+        for gx in (0..=2000).step_by(200) {
+            for gy in (0..=2000).step_by(200) {
+                let exact = component_estimate_multilayer(
+                    [gx, gy],
+                    l,
+                    stackup,
+                    &goal_bounds,
+                    &engine.effective_rules,
+                    1,
+                    max_eff_width,
+                    min_step,
+                    via_cost,
+                    grid,
+                    false,
+                    &engine.work,
+                )
+                .unwrap();
+                let fast = summary
+                    .estimate([gx, gy], l, min_step, via_cost, grid, &engine.work)
+                    .unwrap();
+                assert!(
+                    fast <= exact,
+                    "quadrant summary overestimated at ([{gx},{gy}], l={l}): fast={fast} > exact={exact}"
+                );
+            }
+        }
+    }
+}

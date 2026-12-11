@@ -1799,6 +1799,41 @@ fn analyze_blockers_with_lookup(
     Ok(ranked)
 }
 
+fn trial_cap_for_engine(
+    engine: &Engine,
+    batch_limit: u64,
+    unit_count: usize,
+    max_ok_unit_exp: u64,
+) -> Option<u64> {
+    let strat = engine.strategy();
+    if strat.tight_global_passes && unit_count >= 8 {
+        let half = batch_limit / 2;
+        let share = (batch_limit / unit_count as u64).max(1);
+        let floor = (share / 2).clamp(450, 1_000);
+        if half < floor {
+            return None;
+        }
+        let ceil = share.clamp(1_100, 1_800).min(half);
+        if max_ok_unit_exp == 0 {
+            return Some(floor.max(800).min(ceil));
+        }
+        return Some(max_ok_unit_exp.saturating_mul(2).clamp(floor, ceil));
+    }
+    if strat.proportional_trial_cap && unit_count >= 8 {
+        let half = batch_limit / 2;
+        let floor = ((batch_limit / unit_count as u64).saturating_mul(2)).clamp(1_200, 6_000);
+        if half < floor {
+            return None;
+        }
+        let ceil = (batch_limit / 6).max(floor).min(half);
+        if max_ok_unit_exp == 0 {
+            return Some(floor.max(2_500).min(ceil));
+        }
+        return Some(max_ok_unit_exp.saturating_mul(4).clamp(floor, ceil));
+    }
+    trial_cap_for(batch_limit, max_ok_unit_exp)
+}
+
 fn trial_cap_for(batch_limit: u64, max_ok_unit_exp: u64) -> Option<u64> {
     let half = batch_limit / 2;
     if half < TRIAL_EXPANSION_CAP {
@@ -2073,6 +2108,7 @@ fn try_local_ripup_round(
     pad_counts: &BTreeMap<u32, usize>,
     no_trial_cap: &mut BTreeSet<RouteUnitId>,
     max_ok_unit_exp: &mut u64,
+    backlog_pass: Option<usize>,
 ) -> Result<(bool, Option<BlockerScore>), Failure> {
     let blockers = match precomputed_blockers {
         Some(b) => b,
@@ -2131,7 +2167,10 @@ fn try_local_ripup_round(
                 iter.nth(offset - 1).map(|(idx, _)| idx).or(Some(first))
             };
 
-            let victim_offset = round_tx.engine.strategy().victim_offset;
+            let victim_offset = match backlog_pass {
+                Some(bp) => (round_tx.engine.strategy().victim_offset + bp + 1) % 3,
+                None => round_tx.engine.strategy().victim_offset,
+            };
             let Some(first_idx) = pick_victim(
                 &blockers,
                 &ripped_in_round,
@@ -2156,16 +2195,54 @@ fn try_local_ripup_round(
             ripped_in_round.insert(first_victim);
             reroute_queue.push_back((first_victim, archived));
 
+            let strat = round_tx.engine.strategy();
+            let prop_cap = strat.proportional_trial_cap;
+            let max_co_victims = if backlog_pass.is_some() {
+                5
+            } else if prop_cap {
+                2
+            } else {
+                MAX_CO_VICTIMS
+            };
+            let max_rips_round = if backlog_pass.is_some() {
+                12
+            } else if strat.tight_global_passes {
+                3
+            } else if prop_cap {
+                6
+            } else {
+                MAX_RIPS_PER_ROUND
+            };
+            let inner_trial_cap = if backlog_pass.is_some() {
+                trial_cap.map(|c| (c / 2).clamp(800, 5_000))
+            } else if strat.tight_global_passes {
+                trial_cap.map(|c| (c / 2).max(500))
+            } else if prop_cap {
+                trial_cap.map(|c| (c / 2).max(900))
+            } else {
+                trial_cap
+            };
             let mut co_victims = 1usize;
             loop {
                 let unit_exp_before = *expanded;
                 let can_rip_more_u =
-                    co_victims < MAX_CO_VICTIMS && rips_this_round < MAX_RIPS_PER_ROUND;
-                let u_cap = (can_rip_more_u
-                    && !no_trial_cap.contains(&unit.id)
-                    && !local_no_trial_cap.contains(&unit.id))
-                .then_some(trial_cap)
-                .flatten();
+                    co_victims < max_co_victims && rips_this_round < max_rips_round;
+                let u_cap = if strat.tight_global_passes {
+                    if can_rip_more_u
+                        && !no_trial_cap.contains(&unit.id)
+                        && !local_no_trial_cap.contains(&unit.id)
+                    {
+                        inner_trial_cap
+                    } else {
+                        trial_cap.map(|c| (c.saturating_mul(3) / 2).max(2_400))
+                    }
+                } else {
+                    (can_rip_more_u
+                        && !no_trial_cap.contains(&unit.id)
+                        && !local_no_trial_cap.contains(&unit.id))
+                    .then_some(inner_trial_cap)
+                    .flatten()
+                };
                 // The checkpoint proposes one owner. On the changed copper the
                 // requester has to complete within the effort it already spent.
                 let proof_limit = first_exchange_allowance
@@ -2212,7 +2289,7 @@ fn try_local_ripup_round(
                             .frontier_probes
                             .saturating_add(next_frontier.len() as u64);
                         let can_rip_more =
-                            co_victims < MAX_CO_VICTIMS && rips_this_round < MAX_RIPS_PER_ROUND;
+                            co_victims < max_co_victims && rips_this_round < max_rips_round;
                         let next_blockers = if can_rip_more {
                             match pre_b {
                                 Some(b) => b,
@@ -2275,7 +2352,16 @@ fn try_local_ripup_round(
                             local_units_ripped += 1;
                             ripped_in_round.insert(co_v);
                             reroute_queue.push_back((co_v, archived));
-                        } else if u_hit_cap {
+                        } else if u_hit_cap
+                            && (!prop_cap
+                                || backlog_pass.is_some()
+                                || (next_blockers.is_empty() && next_frontier.probes().is_empty()))
+                        {
+                            let retry_cap = if prop_cap {
+                                trial_cap.map(|c| c.clamp(1_800, 9_000))
+                            } else {
+                                None
+                            };
                             adapter
                                 .rip_unit(round_tx.engine, unit.id)
                                 .map_err(RoundOutcome::Fatal)?;
@@ -2289,7 +2375,7 @@ fn try_local_ripup_round(
                                 history,
                                 batch_limit,
                                 expanded,
-                                None,
+                                retry_cap,
                                 rip_counts,
                                 None,
                                 None,
@@ -2339,12 +2425,23 @@ fn try_local_ripup_round(
                     .get(&victim_id)
                     .expect("victim unit exists in unit spec map");
                 let v_exp_before = *expanded;
-                let can_rip_more_v = rips_this_round < MAX_RIPS_PER_ROUND;
-                let v_cap = (can_rip_more_v
-                    && !no_trial_cap.contains(&victim_id)
-                    && !local_no_trial_cap.contains(&victim_id))
-                .then_some(trial_cap)
-                .flatten();
+                let can_rip_more_v = rips_this_round < max_rips_round;
+                let v_cap = if strat.tight_global_passes {
+                    if can_rip_more_v
+                        && !no_trial_cap.contains(&victim_id)
+                        && !local_no_trial_cap.contains(&victim_id)
+                    {
+                        inner_trial_cap
+                    } else {
+                        trial_cap.map(|c| (c.saturating_mul(3) / 2).max(2_400))
+                    }
+                } else {
+                    (can_rip_more_v
+                        && !no_trial_cap.contains(&victim_id)
+                        && !local_no_trial_cap.contains(&victim_id))
+                    .then_some(inner_trial_cap)
+                    .flatten()
+                };
                 match try_unit_with_cap(
                     round_tx.engine,
                     adapter,
@@ -2381,7 +2478,7 @@ fn try_local_ripup_round(
                         stats.frontier_probes = stats
                             .frontier_probes
                             .saturating_add(v_frontier.len() as u64);
-                        let can_rip_more = rips_this_round < MAX_RIPS_PER_ROUND;
+                        let can_rip_more = rips_this_round < max_rips_round;
                         let v_blockers = if can_rip_more {
                             match pre_vb {
                                 Some(b) => b,
@@ -2444,7 +2541,16 @@ fn try_local_ripup_round(
                             ripped_in_round.insert(w_id);
                             reroute_queue.push_back((w_id, archived));
                             reroute_queue.push_front((victim_id, None));
-                        } else if v_hit_cap {
+                        } else if v_hit_cap
+                            && (!prop_cap
+                                || backlog_pass.is_some()
+                                || (v_blockers.is_empty() && v_frontier.probes().is_empty()))
+                        {
+                            let retry_cap = if prop_cap {
+                                trial_cap.map(|c| c.clamp(1_800, 9_000))
+                            } else {
+                                None
+                            };
                             adapter
                                 .rip_unit(round_tx.engine, victim_id)
                                 .map_err(RoundOutcome::Fatal)?;
@@ -2458,7 +2564,7 @@ fn try_local_ripup_round(
                                 history,
                                 batch_limit,
                                 expanded,
-                                None,
+                                retry_cap,
                                 rip_counts,
                                 None,
                                 None,
@@ -2515,6 +2621,124 @@ fn try_local_ripup_round(
         }
         Err(other) => Err(unwrap_round_tx_err(other)),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_incremental_backlog_passes(
+    tx: &mut Transaction<'_>,
+    adapter: &mut dyn RouteUnitAdapter,
+    net_to_unit: &BTreeMap<u32, RouteUnitId>,
+    spec_by_id: &BTreeMap<RouteUnitId, UnitSpec>,
+    original_order: &BTreeMap<RouteUnitId, usize>,
+    pad_counts: &BTreeMap<u32, usize>,
+    failed_units: &mut Vec<RouteUnitId>,
+    failed_history_count: &mut BTreeMap<RouteUnitId, u32>,
+    history: &mut CongestionHistory,
+    stats: &mut NegotiationStats,
+    batch_limit: u64,
+    expanded: &mut u64,
+    no_trial_cap: &mut BTreeSet<RouteUnitId>,
+    max_ok_unit_exp: &mut u64,
+) -> Result<usize, Failure> {
+    for &u_id in failed_units.iter() {
+        adapter.rip_unit(tx.engine, u_id)?;
+    }
+    let mut passes_used = 0usize;
+    for b_pass in 0..3 {
+        if failed_units.is_empty() || *expanded >= batch_limit {
+            break;
+        }
+        passes_used += 1;
+        stats.global_passes = stats.global_passes.saturating_add(1);
+        failed_units.sort_by_key(|id| {
+            (
+                spec_by_id[id].priority_tier,
+                Reverse(failed_history_count.get(id).copied().unwrap_or(0)),
+                original_order[id],
+            )
+        });
+        let total_failed = failed_units.len();
+        let mut next_failed = Vec::new();
+        let mut pass_rip_counts: BTreeMap<RouteUnitId, u32> = BTreeMap::new();
+        for (idx, &u_id) in failed_units.iter().enumerate() {
+            tx.engine.charge_work(1)?;
+            let u = &spec_by_id[&u_id];
+            adapter.rip_unit(tx.engine, u.id)?;
+            let shares = ((total_failed - idx) * (3 - b_pass)).max(2) as u64;
+            let b_cap = Some((batch_limit.saturating_sub(*expanded) / shares).clamp(1_200, 12_000));
+            let unit_exp_before = *expanded;
+            match try_unit_with_cap(
+                tx.engine,
+                adapter,
+                net_to_unit,
+                spec_by_id,
+                u,
+                history,
+                batch_limit,
+                expanded,
+                b_cap,
+                &pass_rip_counts,
+                None,
+                None,
+            ) {
+                Ok(()) => {
+                    *max_ok_unit_exp =
+                        (*max_ok_unit_exp).max(expanded.saturating_sub(unit_exp_before));
+                }
+                Err(TryUnitErr::Fatal(e)) => {
+                    return Err(if e.status == Status::Unroutable {
+                        crate::scoped_routing_failure(e, first_net_of(u.id, spec_by_id))
+                    } else {
+                        e
+                    });
+                }
+                Err(TryUnitErr::Blocked {
+                    frontier,
+                    blockers,
+                    hit_trial_cap,
+                }) => {
+                    stats.frontier_probes =
+                        stats.frontier_probes.saturating_add(frontier.len() as u64);
+                    let (resolved, top_b) = try_local_ripup_round(
+                        tx,
+                        adapter,
+                        net_to_unit,
+                        spec_by_id,
+                        u,
+                        &frontier,
+                        blockers,
+                        history,
+                        &mut pass_rip_counts,
+                        stats,
+                        batch_limit,
+                        expanded,
+                        b_cap,
+                        hit_trial_cap,
+                        None,
+                        None,
+                        pad_counts,
+                        no_trial_cap,
+                        max_ok_unit_exp,
+                        Some(b_pass),
+                    )?;
+                    if !resolved {
+                        adapter.rip_unit(tx.engine, u.id)?;
+                        if let Some(top) = top_b {
+                            if let Some(top_spec) = spec_by_id.get(&top.unit) {
+                                history.stamp_unit_footprint_logged(top_spec, tx.engine, None)?;
+                            }
+                        } else {
+                            history.stamp_frontier_logged(&frontier, tx.engine, None)?;
+                        }
+                        *failed_history_count.entry(u.id).or_insert(0) += 1;
+                        next_failed.push(u.id);
+                    }
+                }
+            }
+        }
+        *failed_units = next_failed;
+    }
+    Ok(passes_used)
 }
 
 pub fn solve_with_adapter(
@@ -2641,7 +2865,7 @@ fn solve_with_adapter_units(
         let can_rip_any =
             routed_rippable_count > 0 || (u.priority_tier == 0 && routed_any_count > 0);
         let t_cap = if can_rip_any && !no_trial_cap.contains(&u.id) {
-            trial_cap_for(batch_limit, max_ok_unit_exp)
+            trial_cap_for_engine(tx.engine, batch_limit, units.len(), max_ok_unit_exp)
         } else {
             None
         };
@@ -2705,7 +2929,8 @@ fn solve_with_adapter_units(
                 saw_truncated_frontier |= frontier.is_truncated();
                 stats.initial_failed += 1;
                 stats.frontier_probes = stats.frontier_probes.saturating_add(frontier.len() as u64);
-                let round_cap = trial_cap_for(batch_limit, max_ok_unit_exp);
+                let round_cap =
+                    trial_cap_for_engine(tx.engine, batch_limit, units.len(), max_ok_unit_exp);
                 let (resolved, top_b) = try_local_ripup_round(
                     tx,
                     adapter,
@@ -2726,6 +2951,7 @@ fn solve_with_adapter_units(
                     &pad_counts,
                     &mut no_trial_cap,
                     &mut max_ok_unit_exp,
+                    None,
                 )
                 .map_err(|mut e| {
                     e.expanded_states = *expanded;
@@ -2755,7 +2981,9 @@ fn solve_with_adapter_units(
                     stats.initial_failed -= 1;
                     checked_exchange = true;
                     continue;
-                } else if hit_trial_cap {
+                } else if hit_trial_cap
+                    && !(tx.engine.strategy().proportional_trial_cap && top_b.is_some())
+                {
                     adapter.rip_unit(tx.engine, u.id).map_err(|mut e| {
                         e.expanded_states = *expanded;
                         stats.history_cells_peak = history.peak_len();
@@ -2765,6 +2993,11 @@ fn solve_with_adapter_units(
                         e
                     })?;
                     let retry_before = *expanded;
+                    let fallback_cap = if tx.engine.strategy().proportional_trial_cap {
+                        round_cap.map(|c| c.saturating_mul(3).max(6_000))
+                    } else {
+                        None
+                    };
                     match try_unit_with_cap(
                         tx.engine,
                         adapter,
@@ -2774,7 +3007,7 @@ fn solve_with_adapter_units(
                         &history,
                         batch_limit,
                         expanded,
-                        None,
+                        fallback_cap,
                         &rip_counts,
                         None,
                         None,
@@ -2831,6 +3064,30 @@ fn solve_with_adapter_units(
                         }
                     }
                 } else {
+                    if hit_trial_cap {
+                        adapter.rip_unit(tx.engine, u.id).map_err(|mut e| {
+                            e.expanded_states = *expanded;
+                            stats.history_cells_peak = history.peak_len();
+                            stats.history_evictions = history.evictions();
+                            stats.expanded_states = *expanded;
+                            tx.engine.set_last_negotiation_stats(Some(stats));
+                            e
+                        })?;
+                        if let Some(ref top) = top_b {
+                            if let Some(top_spec) = spec_by_id.get(&top.unit) {
+                                history
+                                    .stamp_unit_footprint_logged(top_spec, tx.engine, None)
+                                    .map_err(|mut e| {
+                                        e.expanded_states = *expanded;
+                                        stats.history_cells_peak = history.peak_len();
+                                        stats.history_evictions = history.evictions();
+                                        stats.expanded_states = *expanded;
+                                        tx.engine.set_last_negotiation_stats(Some(stats));
+                                        e
+                                    })?;
+                            }
+                        }
+                    }
                     saw_any_blockers |= top_b.is_some();
                     *failed_history_count.entry(u.id).or_insert(0) += 1;
                     failed_units.push(u.id);
@@ -2878,7 +3135,68 @@ fn solve_with_adapter_units(
         ));
     }
 
-    for _pass in 0..MAX_GLOBAL_PASSES {
+    let mut backlog_passes_used = 0usize;
+    if (tx.engine.strategy().tight_global_passes || tx.engine.strategy().proportional_trial_cap)
+        && !failed_units.is_empty()
+        && failed_units.len().saturating_mul(2) <= units.len()
+    {
+        backlog_passes_used = run_incremental_backlog_passes(
+            tx,
+            adapter,
+            &net_to_unit,
+            &spec_by_id,
+            &original_order,
+            &pad_counts,
+            &mut failed_units,
+            &mut failed_history_count,
+            &mut history,
+            &mut stats,
+            batch_limit,
+            expanded,
+            &mut no_trial_cap,
+            &mut max_ok_unit_exp,
+        )
+        .map_err(|mut e| {
+            e.expanded_states = *expanded;
+            stats.history_cells_peak = history.peak_len();
+            stats.history_evictions = history.evictions();
+            stats.expanded_states = *expanded;
+            tx.engine.set_last_negotiation_stats(Some(stats));
+            e
+        })?;
+        if failed_units.is_empty() {
+            for u in &units {
+                let complete = adapter.is_unit_complete(tx.engine, u.id).map_err(|mut e| {
+                    e.expanded_states = *expanded;
+                    stats.history_cells_peak = history.peak_len();
+                    stats.history_evictions = history.evictions();
+                    stats.expanded_states = *expanded;
+                    tx.engine.set_last_negotiation_stats(Some(stats));
+                    e
+                })?;
+                if !complete {
+                    failed_units.push(u.id);
+                }
+            }
+            if failed_units.is_empty() {
+                stats.history_cells_peak = history.peak_len();
+                stats.history_evictions = history.evictions();
+                stats.expanded_states = *expanded;
+                tx.engine.set_last_negotiation_stats(Some(stats));
+                return Ok(stats);
+            }
+        }
+        first_failed = failed_units[0];
+        min_failed_tier = failed_units
+            .iter()
+            .filter_map(|id| spec_by_id.get(id).map(|s| s.priority_tier))
+            .min()
+            .unwrap_or(1);
+    }
+
+    let remaining_global =
+        MAX_GLOBAL_PASSES.saturating_sub(backlog_passes_used.min(MAX_GLOBAL_PASSES - 1));
+    for pass in 0..remaining_global {
         stats.global_passes = stats.global_passes.saturating_add(1);
         let mut reordered = units.clone();
         reordered.sort_by_key(|u| {
@@ -2905,7 +3223,7 @@ fn solve_with_adapter_units(
                 let can_rip_any =
                     rippable_routed_in_pass > 0 || (u.priority_tier == 0 && routed_any_in_pass > 0);
                 let t_cap = if can_rip_any && !no_trial_cap.contains(&u.id) {
-                    trial_cap_for(batch_limit, max_ok_unit_exp)
+                    trial_cap_for_engine(pass_tx.engine, batch_limit, units.len(), max_ok_unit_exp)
                 } else {
                     None
                 };
@@ -2939,7 +3257,12 @@ fn solve_with_adapter_units(
                     }) => {
                         stats.frontier_probes =
                             stats.frontier_probes.saturating_add(frontier.len() as u64);
-                        let round_cap = trial_cap_for(batch_limit, max_ok_unit_exp);
+                        let round_cap = trial_cap_for_engine(
+                            pass_tx.engine,
+                            batch_limit,
+                            units.len(),
+                            max_ok_unit_exp,
+                        );
                         match try_local_ripup_round(
                             pass_tx,
                             adapter,
@@ -2960,6 +3283,7 @@ fn solve_with_adapter_units(
                             &pad_counts,
                             &mut no_trial_cap,
                             &mut max_ok_unit_exp,
+                            None,
                         ) {
                             Ok((true, _)) => {
                                 routed_any_in_pass += 1;
@@ -2970,7 +3294,11 @@ fn solve_with_adapter_units(
                             Ok((false, mut top_b)) => {
                                 let mut stamp_f = &frontier;
                                 let full_f_holder: BlockedFrontier;
-                                if hit_trial_cap {
+                                let defer_capped_blocker =
+                                    pass_tx.engine.strategy().proportional_trial_cap
+                                        && top_b.is_some()
+                                        && pass + 1 < remaining_global;
+                                if hit_trial_cap && !defer_capped_blocker {
                                     pass_tx.engine.charge_work(1).map_err(PassOutcome::Fatal)?;
                                     adapter
                                         .rip_unit(pass_tx.engine, u.id)

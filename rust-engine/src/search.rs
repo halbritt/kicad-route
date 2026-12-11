@@ -487,7 +487,9 @@ pub(crate) fn join_open_components(
             return Ok(path);
         }
     }
-    let origin = if batch {
+    let origin = if batch && engine.strategy().smallest_island_first {
+        smallest_island_origin(engine, groups)?
+    } else if batch {
         prewired_trees::origin(engine, groups)?
     } else {
         0
@@ -498,6 +500,67 @@ pub(crate) fn join_open_components(
     );
     groups.swap(0, origin);
     result
+}
+
+fn smallest_island_origin(engine: &Engine, groups: &[Vec<Copper<'_>>]) -> Result<usize, Failure> {
+    if groups.len() < 2 {
+        return Ok(0);
+    }
+    engine.work.charge(groups.len() as u64)?;
+    let mut min_len = usize::MAX;
+    let mut max_len = 0usize;
+    let mut max_idx = 0usize;
+    let mut total_items = 0usize;
+    for (idx, g) in groups.iter().enumerate() {
+        engine.work.charge(g.len() as u64)?;
+        if g.iter()
+            .any(|c| !matches!(c, Copper::Pad(_) | Copper::Via(_) | Copper::Track(_)))
+        {
+            return prewired_trees::origin(engine, groups);
+        }
+        total_items += g.len();
+        min_len = min_len.min(g.len());
+        if g.len() > max_len {
+            max_len = g.len();
+            max_idx = idx;
+        }
+    }
+    if min_len >= max_len {
+        return prewired_trees::origin(engine, groups);
+    }
+    if engine.strategy().keep_bidir_small_targets
+        && total_items.saturating_sub(max_len) <= 8
+        && total_items.saturating_sub(min_len) > 8
+    {
+        return Ok(max_idx);
+    }
+    let group_aabb = |g: &[Copper<'_>]| -> (Point, Point) {
+        let mut lo = [i64::MAX, i64::MAX];
+        let mut hi = [i64::MIN, i64::MIN];
+        for c in g {
+            let (a, b) = c.copper_bounds();
+            lo[0] = lo[0].min(a[0]);
+            lo[1] = lo[1].min(a[1]);
+            hi[0] = hi[0].max(b[0]);
+            hi[1] = hi[1].max(b[1]);
+        }
+        (lo, hi)
+    };
+    let (t_lo, t_hi) = group_aabb(&groups[max_idx]);
+    let mut best: Option<((usize, u128, usize), usize)> = None;
+    for (idx, g) in groups.iter().enumerate() {
+        if idx == max_idx || g.is_empty() {
+            continue;
+        }
+        let (lo, hi) = group_aabb(g);
+        let gap_x = (t_lo[0] - hi[0]).max(lo[0] - t_hi[0]).max(0) as u128;
+        let gap_y = (t_lo[1] - hi[1]).max(lo[1] - t_hi[1]).max(0) as u128;
+        let key = (g.len(), gap_x + gap_y, idx);
+        if best.is_none_or(|(old_k, _)| key < old_k) {
+            best = Some((key, idx));
+        }
+    }
+    Ok(best.map_or(0, |(_, idx)| idx))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1592,24 +1655,51 @@ fn search_component_path(
     } else {
         (None, None)
     };
+    let target_quadrants = if engine.strategy().smallest_island_first
+        && goal_bounds.len() > 16
+        && !engine.effective_rules.allow_blind_buried_vias
+        && !engine.effective_rules.allow_microvias
+    {
+        Some(TargetQuadrantSummary::build(
+            stackup,
+            &goal_bounds,
+            &engine.effective_rules,
+            net,
+            max_eff_width,
+            &engine.work,
+        )?)
+    } else {
+        None
+    };
     loop {
         let use_bidirectional =
             reversible && conflict_filter.zones.is_empty() && track_via_conflicts.is_empty();
         let h_fwd_fn = |p, layer_idx| {
-            let h_comp = component_estimate_multilayer(
-                p,
-                layer_idx,
-                stackup,
-                &goal_bounds,
-                &engine.effective_rules,
-                net,
-                max_eff_width,
-                minimum_step,
-                engine.layer_policy.scale(via_cost),
-                engine.input.rules.grid_nm,
-                disallow_smd_via_in_pad,
-                &engine.work,
-            )?;
+            let h_comp = if let Some(ref summary) = target_quadrants {
+                summary.estimate(
+                    p,
+                    layer_idx,
+                    minimum_step,
+                    engine.layer_policy.scale(via_cost),
+                    engine.input.rules.grid_nm,
+                    &engine.work,
+                )?
+            } else {
+                component_estimate_multilayer(
+                    p,
+                    layer_idx,
+                    stackup,
+                    &goal_bounds,
+                    &engine.effective_rules,
+                    net,
+                    max_eff_width,
+                    minimum_step,
+                    engine.layer_policy.scale(via_cost),
+                    engine.input.rules.grid_nm,
+                    disallow_smd_via_in_pad,
+                    &engine.work,
+                )?
+            };
             if h_comp == 0 {
                 return Ok(0);
             }
@@ -3026,6 +3116,126 @@ fn component_estimate(
     })
 }
 
+struct TargetQuadrantSummary {
+    layer_has_track: Vec<bool>,
+    boxes: Vec<(usize, Point, Point)>,
+}
+
+impl TargetQuadrantSummary {
+    fn build(
+        stackup: &[String],
+        targets: &[TargetBounds<'_>],
+        rules: &EffectiveRules,
+        net: u32,
+        max_eff_width: i64,
+        work: &WorkBudget,
+    ) -> Result<Self, Failure> {
+        let r_max = (max_eff_width + 1) / 2;
+        let mut layer_has_track = Vec::with_capacity(stackup.len());
+        for l_name in stackup {
+            match rules.track_width_for(net, l_name) {
+                Ok(_) => layer_has_track.push(true),
+                Err(e) if e.status == Status::Unroutable => layer_has_track.push(false),
+                Err(e) => return Err(e),
+            }
+        }
+        let mut boxes = Vec::new();
+        for l_idx in 0..stackup.len() {
+            let bit = 1u32 << l_idx;
+            let mut u_lo = [i64::MAX, i64::MAX];
+            let mut u_hi = [i64::MIN, i64::MIN];
+            let mut count = 0usize;
+            work.charge(targets.len() as u64)?;
+            for t in targets {
+                if (t.mask & bit) == 0 {
+                    continue;
+                }
+                count += 1;
+                u_lo[0] = u_lo[0].min(t.lo[0].saturating_sub(r_max));
+                u_lo[1] = u_lo[1].min(t.lo[1].saturating_sub(r_max));
+                u_hi[0] = u_hi[0].max(t.hi[0].saturating_add(r_max));
+                u_hi[1] = u_hi[1].max(t.hi[1].saturating_add(r_max));
+            }
+            if count == 0 {
+                continue;
+            }
+            if count <= 4 {
+                for t in targets {
+                    if (t.mask & bit) != 0 {
+                        boxes.push((
+                            l_idx,
+                            [t.lo[0].saturating_sub(r_max), t.lo[1].saturating_sub(r_max)],
+                            [t.hi[0].saturating_add(r_max), t.hi[1].saturating_add(r_max)],
+                        ));
+                    }
+                }
+                continue;
+            }
+            let mid = [u_lo[0].midpoint(u_hi[0]), u_lo[1].midpoint(u_hi[1])];
+            let mut quads: [Option<(Point, Point)>; 4] = [None; 4];
+            work.charge(targets.len() as u64)?;
+            for t in targets {
+                if (t.mask & bit) == 0 {
+                    continue;
+                }
+                let cx = t.lo[0].midpoint(t.hi[0]);
+                let cy = t.lo[1].midpoint(t.hi[1]);
+                let q = usize::from(cx > mid[0]) + 2 * usize::from(cy > mid[1]);
+                let lo = [t.lo[0].saturating_sub(r_max), t.lo[1].saturating_sub(r_max)];
+                let hi = [t.hi[0].saturating_add(r_max), t.hi[1].saturating_add(r_max)];
+                match &mut quads[q] {
+                    Some((q_lo, q_hi)) => {
+                        q_lo[0] = q_lo[0].min(lo[0]);
+                        q_lo[1] = q_lo[1].min(lo[1]);
+                        q_hi[0] = q_hi[0].max(hi[0]);
+                        q_hi[1] = q_hi[1].max(hi[1]);
+                    }
+                    slot @ None => *slot = Some((lo, hi)),
+                }
+            }
+            for (q_lo, q_hi) in quads.into_iter().flatten() {
+                boxes.push((l_idx, q_lo, q_hi));
+            }
+        }
+        Ok(Self {
+            layer_has_track,
+            boxes,
+        })
+    }
+
+    fn estimate(
+        &self,
+        p: Point,
+        layer_idx: usize,
+        minimum_step: u64,
+        via_cost: u64,
+        grid: i64,
+        work: &WorkBudget,
+    ) -> Result<u64, Failure> {
+        work.charge(self.boxes.len().max(1) as u64)?;
+        let can_track_here = self.layer_has_track[layer_idx];
+        let mut best: Option<u64> = None;
+        for &(l_idx, lo, hi) in &self.boxes {
+            let gx = (lo[0] - p[0]).max(p[0] - hi[0]).max(0);
+            let gy = (lo[1] - p[1]).max(p[1] - hi[1]).max(0);
+            let d = (((gx + grid - 1) / grid) as u64 + ((gy + grid - 1) / grid) as u64)
+                .saturating_mul(minimum_step);
+            let steps = if l_idx == layer_idx && can_track_here {
+                d
+            } else {
+                d.saturating_add(via_cost)
+            };
+            best = Some(best.map_or(steps, |old| old.min(steps)));
+        }
+        best.ok_or_else(|| {
+            Failure::new(
+                Status::Unroutable,
+                "component join requires at least one target item",
+            )
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn component_estimate_multilayer(
     p: Point,
@@ -4002,6 +4212,7 @@ fn seed_backward_a_star(
         Option<&mut Vec<(u8, u8, bool)>>,
     ) -> Result<(), Failure>,
     via_cache: &mut FxHashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)>,
+    mut frontier: Option<&mut crate::negotiate::BlockedFrontier>,
     q_bwd: &mut BinaryHeap<Reverse<(u64, TieG, BiKey)>>,
     best_bwd: &mut FxHashMap<BiKey, u64>,
     parent_bwd: &mut FxHashMap<BiKey, BwdStep>,
@@ -4126,6 +4337,7 @@ fn seed_backward_a_star(
                                     let Some(qy) = p[1].checked_add(delta[1]) else {
                                         continue;
                                     };
+                                    engine.clear_last_block_generated();
                                     if let Some(p_attach) = attachment(l_idx, p, [qx, qy], &[])? {
                                         let step_pen = match history {
                                             Some(hist) if !hist.is_empty() => {
@@ -4160,6 +4372,15 @@ fn seed_backward_a_star(
                                         if step_pen == 0 {
                                             break;
                                         }
+                                    } else if engine.strategy().smallest_island_first {
+                                        if let Some(f) = frontier.as_deref_mut() {
+                                            f.push_edge_classified(
+                                                l_idx as u8,
+                                                [qx, qy],
+                                                p,
+                                                engine.last_block_generated(),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -4173,7 +4394,9 @@ fn seed_backward_a_star(
                                 blocked_buf.clear();
                                 let cache_key =
                                     (p, if only_through_vias { 0 } else { l_from as u8 });
-                                if let Some((cached_vias, _)) = via_cache.get(&cache_key) {
+                                if let Some((cached_vias, cached_blocked)) =
+                                    via_cache.get(&cache_key)
+                                {
                                     engine.work.charge(1)?;
                                     if only_through_vias {
                                         if let Some(&(_, pv, v_cost)) = cached_vias.first() {
@@ -4185,6 +4408,9 @@ fn seed_backward_a_star(
                                         }
                                     } else {
                                         via_buf.extend_from_slice(cached_vias);
+                                    }
+                                    if engine.strategy().smallest_island_first {
+                                        blocked_buf.extend_from_slice(cached_blocked);
                                     }
                                 } else {
                                     via_transitions(
@@ -4199,6 +4425,13 @@ fn seed_backward_a_star(
                                     engine.work.search_storage(via_cache.len() + 1)?;
                                     via_cache
                                         .insert(cache_key, (via_buf.clone(), blocked_buf.clone()));
+                                }
+                                if engine.strategy().smallest_island_first {
+                                    if let Some(f) = frontier.as_deref_mut() {
+                                        for &(s_lo, s_hi, via_gen) in &blocked_buf {
+                                            f.push_via_site_classified(s_lo, s_hi, p, via_gen);
+                                        }
+                                    }
                                 }
                                 for &(_, pv, v_cost) in &via_buf {
                                     let via_mask =
@@ -4333,6 +4566,113 @@ fn has_full_track_landing(
                         }
                     }
                 }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn has_unseeded_full_track_landing(
+    engine: &Engine,
+    net: u32,
+    sources: &ReverseSources<'_>,
+    targets: &[TargetBounds<'_>],
+    best_bwd: &FxHashMap<BiKey, u64>,
+    mut frontier: Option<&mut crate::negotiate::BlockedFrontier>,
+    finished: &impl Fn(Point, usize, Option<PathEdge>) -> Result<bool, Failure>,
+) -> Result<bool, Failure> {
+    let grid = sources.grid;
+    let bounds = engine.input.bounds;
+    for target in targets {
+        for (layer, name) in engine.all_layers_slice().iter().enumerate() {
+            engine.work.charge(1)?;
+            if target.mask & (1 << layer) == 0 {
+                continue;
+            }
+            let width = match engine.effective_rules.track_width_for(net, name) {
+                Ok(value) => value,
+                Err(e) if e.status == Status::Unroutable => continue,
+                Err(e) => return Err(e),
+            };
+            let r = (width + 1) / 2;
+            let lo: Point = std::array::from_fn(|k| (target.lo[k] - r).max(bounds.min[k]));
+            let hi: Point = std::array::from_fn(|k| (target.hi[k] + r).min(bounds.max[k]));
+            for phase in sources.phases.keys() {
+                engine.work.charge(1)?;
+                let start: Point =
+                    std::array::from_fn(|k| lo[k] + (phase[k] - lo[k]).rem_euclid(grid));
+                if start[1] > hi[1] {
+                    continue;
+                }
+                for x in (start[0]..=hi[0]).step_by(grid as usize) {
+                    for y in (start[1]..=hi[1]).step_by(grid as usize) {
+                        engine.work.charge(1)?;
+                        let end = [x, y];
+                        let cap = PathEdge::Track {
+                            start: end,
+                            end,
+                            layer: layer as u8,
+                        };
+                        if finished(end, layer, Some(cap))? {
+                            for prev in [[x - grid, y], [x + grid, y], [x, y - grid], [x, y + grid]]
+                            {
+                                engine.clear_last_block_generated();
+                                if engine.legal_edge_on(net, layer, prev, end)? {
+                                    let seeded = [prev, end].into_iter().any(|at| {
+                                        best_bwd.contains_key(&BiKey {
+                                            at,
+                                            layer: layer as u8,
+                                            arrived_by_via: false,
+                                        })
+                                    });
+                                    if !seeded {
+                                        return Ok(true);
+                                    }
+                                } else if let Some(f) = frontier.as_deref_mut() {
+                                    f.push_edge_classified(
+                                        layer as u8,
+                                        prev,
+                                        end,
+                                        engine.last_block_generated(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn can_any_via_only_reach(
+    via_only_pts: &[Point],
+    targets: &[TargetBounds<'_>],
+    route_radius: i64,
+    best_bwd: &FxHashMap<BiKey, u64>,
+    l_count: usize,
+    work: &WorkBudget,
+) -> Result<bool, Failure> {
+    for &at in via_only_pts {
+        work.charge(1)?;
+        if targets.iter().any(|t| {
+            at[0] >= t.lo[0].saturating_sub(route_radius)
+                && at[0] <= t.hi[0].saturating_add(route_radius)
+                && at[1] >= t.lo[1].saturating_sub(route_radius)
+                && at[1] <= t.hi[1].saturating_add(route_radius)
+        }) {
+            return Ok(true);
+        }
+        for l in 0..l_count {
+            if [false, true].into_iter().any(|arrived_by_via| {
+                best_bwd.contains_key(&BiKey {
+                    at,
+                    layer: l as u8,
+                    arrived_by_via,
+                })
+            }) {
+                return Ok(true);
             }
         }
     }
@@ -4603,6 +4943,7 @@ fn walk_multilayer_bidirectional(
     let mut via_cache: FxHashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)> =
         FxHashMap::default();
     let mut via_only_unpopped = 0usize;
+    let mut via_only_pts: Vec<Point> = Vec::new();
     for &(at, layer, via_only) in starts {
         engine
             .work
@@ -4620,6 +4961,9 @@ fn walk_multilayer_bidirectional(
             track_via_blocked: 0,
             run_origin_nm: 0,
         };
+        if best_fwd.contains_key(&initial) {
+            continue;
+        }
         let h = heuristic(at, layer as usize)?;
         q_fwd.push(Reverse((
             h,
@@ -4633,6 +4977,9 @@ fn walk_multilayer_bidirectional(
         best_fwd.insert(initial, 0);
         if via_only {
             via_only_unpopped += 1;
+            if engine.strategy().smallest_island_first && !via_only_pts.contains(&at) {
+                via_only_pts.push(at);
+            }
         } else {
             best_fwd_meet.insert(
                 BiKey {
@@ -4668,6 +5015,16 @@ fn walk_multilayer_bidirectional(
         Ok(vias as u64 == minimum)
     };
     let mut surface_deadline = None;
+    let mut unseeded_landing_checked: Option<bool> = None;
+    let bwd_seed_exp = if engine.strategy().smallest_island_first {
+        if starts.len() > 32 {
+            32
+        } else {
+            96
+        }
+    } else {
+        256
+    };
     let mut via_buf: Vec<(u8, PlacedViaKey, u64)> = Vec::new();
     let mut blocked_via_spans: Vec<(u8, u8, bool)> = Vec::new();
     let mut local_exp = 0u64;
@@ -4774,6 +5131,39 @@ fn walk_multilayer_bidirectional(
                 // grid phase. A via-only start can still join on its first via.
                 // With no reverse seeds, forward probes still collect blockers.
                 break;
+            } else if engine.strategy().smallest_island_first && q_bwd.is_empty() {
+                let route_radius = (max_eff_width + 1) / 2;
+                let via_can_reach = via_only_unpopped > 0
+                    && can_any_via_only_reach(
+                        &via_only_pts,
+                        targets,
+                        route_radius,
+                        &best_bwd,
+                        l_count,
+                        &engine.work,
+                    )?;
+                if !via_can_reach {
+                    let has_unseeded = match unseeded_landing_checked {
+                        Some(v) => v,
+                        None => {
+                            let src = reverse_sources.as_ref().expect("reverse frontier seeded");
+                            let v = has_unseeded_full_track_landing(
+                                engine,
+                                net,
+                                src,
+                                targets,
+                                &best_bwd,
+                                frontier.as_deref_mut(),
+                                &finished,
+                            )?;
+                            unseeded_landing_checked = Some(v);
+                            v
+                        }
+                    };
+                    if !has_unseeded {
+                        break;
+                    }
+                }
             }
         }
 
@@ -4829,7 +5219,7 @@ fn walk_multilayer_bidirectional(
             budget.check_before_expand(engine, *expanded, frontier.as_deref())?;
             *expanded = expanded.checked_add(1).expect("bounded expansion count");
             local_exp += 1;
-            if local_exp == 256 && reverse_sources.is_none() {
+            if local_exp == bwd_seed_exp && reverse_sources.is_none() {
                 // Before constructing a reverse frontier, try complete escapes
                 // on this join from both ends of the surface connection.
                 if only_through_vias
@@ -4979,6 +5369,7 @@ fn walk_multilayer_bidirectional(
                     attachment,
                     &via_transitions,
                     &mut via_cache,
+                    frontier.as_deref_mut(),
                     &mut q_bwd,
                     &mut best_bwd,
                     &mut parent_bwd,
