@@ -34,6 +34,7 @@ pub(super) fn initial(
     }
     if original.layers.len() != 2
         || !faces.values().any(|s| s.len() == 2)
+        || !faces.values().any(|s| s.len() == 1)
         || original
             .routing_options
             .as_ref()
@@ -44,6 +45,10 @@ pub(super) fn initial(
     let source = &original.source_id;
     let project = prepare_drc_pro_bytes(admitted.project_bytes.as_deref())?;
     let mut request = original.clone();
+    // Start from the same bounded draft when the caller grants a larger budget.
+    // Later repairs can spend the full remaining allowance on measured gaps.
+    request.max_expansions = request.max_expansions.min(DEFAULT_MAX_EXPANSIONS);
+    request.limits.max_work = request.limits.max_work.min(Limits::default().max_work);
     let mut tried = BTreeSet::new();
     let baseline = prepare_before_drc_in_dir(
         &stage.join("measured-original"),

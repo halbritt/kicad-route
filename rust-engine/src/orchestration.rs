@@ -2470,20 +2470,33 @@ fn summarize_routing(route_output: &crate::model::Output) -> RoutingSummary {
     }
 }
 
-fn phase_rust_route_with_hook(
+struct NativeRouteStage<'a> {
+    dir: &'a Path,
+    measurement: Option<(
+        &'a AdmittedInputs,
+        &'a Path,
+        usize,
+        Option<&'a std::process::ChildStdin>,
+    )>,
+}
+
+impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for NativeRouteStage<'a> {
+    fn from(dir: &'a P) -> Self {
+        Self {
+            dir: dir.as_ref(),
+            measurement: None,
+        }
+    }
+}
+
+fn phase_rust_route_with_hook<'a>(
     request_bytes: &[u8],
     req_sha: &str,
     source_sha256: &str,
-    staging_dir: &Path,
+    stage: impl Into<NativeRouteStage<'a>>,
     deadline: Instant,
     threads: usize,
     result: &mut OperationResult,
-    measure: Option<(
-        &AdmittedInputs,
-        &Path,
-        usize,
-        Option<&std::process::ChildStdin>,
-    )>,
     after_route_hook: Option<&mut dyn FnMut()>,
 ) -> Result<
     (
@@ -2493,6 +2506,10 @@ fn phase_rust_route_with_hook(
     ),
     (OperationStatus, String),
 > {
+    let NativeRouteStage {
+        dir: staging_dir,
+        measurement: measure,
+    } = stage.into();
     if let Err(err) = check_cancel_or_deadline(deadline) {
         push_failed_phase(result, "rust_route", Duration::ZERO, err.1.clone(), None);
         return Err(err);
@@ -4838,16 +4855,18 @@ fn execute_staged_phases(
             &request_bytes,
             &req_sha,
             &admitted.source_sha256,
-            staging_dir,
+            NativeRouteStage {
+                dir: staging_dir,
+                measurement: Some((
+                    admitted,
+                    &config.python,
+                    config.max_child_output_bytes,
+                    stage_lease,
+                )),
+            },
             deadline,
             config.threads,
             result,
-            Some((
-                admitted,
-                &config.python,
-                config.max_child_output_bytes,
-                stage_lease,
-            )),
             None,
         )?;
         return execute_phase5_and_publish(
@@ -4884,16 +4903,18 @@ fn execute_staged_phases(
         &request_bytes,
         &req_sha,
         &admitted.source_sha256,
-        staging_dir,
+        NativeRouteStage {
+            dir: staging_dir,
+            measurement: Some((
+                admitted,
+                &config.python,
+                config.max_child_output_bytes,
+                stage_lease,
+            )),
+        },
         deadline,
         config.threads,
         result,
-        Some((
-            admitted,
-            &config.python,
-            config.max_child_output_bytes,
-            stage_lease,
-        )),
         None,
     )?;
     execute_phase5_and_publish(
@@ -6896,7 +6917,6 @@ elif cmd == "apply":
                 deadline,
                 1,
                 &mut res,
-                None,
                 Some(&mut hook),
             )
             .unwrap_err();
