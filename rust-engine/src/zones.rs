@@ -665,6 +665,28 @@ pub(crate) fn plan_spoke_corridors(
             }
             eligible.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.k.cmp(&b.k)));
             for cand in eligible.into_iter().take(min_spokes) {
+                if zone.filled && cand.score < 12 && cand.score > 0 {
+                    let (dx, dy) = dir_unit_kicad(
+                        pad.orientation_mdeg + spoke_angle_mdeg + cand.k as i64 * 90000,
+                    );
+                    let (reach, _) = pad_reach_and_exit(pad, cx, cy, dx, dy);
+                    let dist = reach
+                        + gap as f64
+                        + max_error_nm as f64
+                        + zone.min_thickness_nm as f64 / 2.;
+                    let root = [
+                        (cx + dx * dist).round() as i64,
+                        (cy + dy * dist).round() as i64,
+                    ];
+                    out.extend(crate::thermal_access::extension(
+                        zone,
+                        l_name,
+                        l_idx,
+                        root,
+                        [dx, dy],
+                        gap,
+                    ));
+                }
                 out.push(SpokeCorridor {
                     layer_idx: l_idx,
                     net: zone.net,

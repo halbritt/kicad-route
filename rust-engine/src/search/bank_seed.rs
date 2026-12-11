@@ -70,6 +70,7 @@ pub(crate) fn seed_ordered_banks(
             seed_pair(engine, pair, &mut budget, expanded, stop)?;
         }
     }
+
     Ok(())
 }
 
@@ -283,6 +284,10 @@ fn seed_pair(
         end,
         ..
     } = pair;
+
+    let src = engine.input.pads[pair.source].copper_bounds();
+
+    let side = (end[axis] - start[axis]).signum();
     for route in elbows(start, end) {
         if probes.insert(engine, net, segments(face, &route).collect())? {
             return Ok(());
@@ -322,6 +327,44 @@ fn seed_pair(
     }
     let pitch = engine.input.rules.grid_nm;
     let stride = spacing.max(pitch);
+
+    {
+        // Fan from the pad's clear normal on the back layer. The inboard side
+        // can remain accessible when passives block the header-facing side.
+        let extent = (end[axis] - start[axis]).abs();
+        for i in 0..=extent / stride {
+            for sign in [1, -1] {
+                let mut v = start;
+                let edge = if side * sign > 0 {
+                    src.1[axis]
+                } else {
+                    src.0[axis]
+                };
+                v[axis] = edge + side * sign * (gap + stride * i);
+                if !probes.next(engine)? {
+                    return Ok(());
+                }
+                if !engine.legal_edge_on(net, face, start, v)?
+                    || engine
+                        .legal_via(net, v, 0, 1, ViaKind::Through, &[])?
+                        .is_none()
+                {
+                    continue;
+                }
+                let tails = vec![vec![v, end]];
+
+                for tail in tails.into_iter().chain(elbows(v, end)) {
+                    let edges = segments(face, &[start, v])
+                        .chain([PathEdge::Via(via(v))])
+                        .chain(segments(1 - face, &tail))
+                        .collect();
+                    if probes.insert(engine, net, edges)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
     let mut launches = Vec::new();
     for delta in (0..=span).step_by(stride as usize) {
         if !probes.next(engine)? {

@@ -2779,6 +2779,18 @@ fn solve_with_adapter_units(
     batch_limit: u64,
     units: Vec<UnitSpec>,
 ) -> Result<NegotiationStats, Failure> {
+    let phase = tx.engine.measured_repair.unwrap_or("");
+    if units.len() == 1 && matches!(phase, "power-region-search" | "stacked-scanlines") {
+        if let RouteUnitId::SingleNet(net) = units[0].id {
+            let solve = if phase == "power-region-search" {
+                crate::search::sampling::power_scan::solve
+            } else {
+                crate::search::sampling::signal_scan::solve
+            };
+            solve(tx.engine, net, expanded, batch_limit)?;
+            tx.engine.capture_refill_draft()?;
+        }
+    }
     let mut spec_by_id: BTreeMap<RouteUnitId, UnitSpec> = BTreeMap::new();
     let mut net_to_unit: BTreeMap<u32, RouteUnitId> = BTreeMap::new();
     let mut original_order: BTreeMap<RouteUnitId, usize> = BTreeMap::new();
@@ -2848,6 +2860,40 @@ fn solve_with_adapter_units(
                 error
             })?;
         }
+    }
+
+    if let Some(share) = tx
+        .engine
+        .surface_search_share
+        .filter(|_| tx.engine.measure_initial && adapter.as_single_ended().is_some())
+    {
+        let start = *expanded;
+        for unit in &units {
+            let RouteUnitId::SingleNet(net) = unit.id else {
+                continue;
+            };
+            let limit = expanded.saturating_add(share).min(batch_limit);
+            if limit <= *expanded {
+                break;
+            }
+            let mut trial = TrialBudget::fixed(limit);
+            trial.retain_completed_branches = true;
+            match tx
+                .engine
+                .route_net_negotiated_with_budget(net, &mut trial, expanded, &history)
+            {
+                Ok(()) | Err(UnitRouteError::Blocked(_)) => {}
+                Err(UnitRouteError::Fatal(e))
+                    if e.status == Status::BudgetExhausted
+                        && limit < batch_limit
+                        && *expanded >= limit => {}
+                Err(UnitRouteError::Fatal(e)) => return Err(e),
+            }
+        }
+        eprintln!("allocated pass {}..{}", start, *expanded);
+    }
+    if tx.engine.measure_initial && adapter.as_single_ended().is_some() {
+        crate::search::sampling::solve(tx.engine, &units, expanded, batch_limit)?;
     }
     let mut max_ok_unit_exp: u64 = 0;
     let mut no_trial_cap: BTreeSet<RouteUnitId> = BTreeSet::new();

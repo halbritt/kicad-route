@@ -983,6 +983,32 @@ impl CopperStore {
             .collect()
     }
 
+    pub(crate) fn remove_one_track(
+        &mut self,
+        net: u32,
+        layer: &str,
+        a: crate::model::Point,
+        b: crate::model::Point,
+        work: &WorkBudget,
+    ) -> Result<bool, Failure> {
+        let Some(seqs) = self.by_net.get(&net) else {
+            return Ok(false);
+        };
+        work.charge(seqs.len() as u64)?;
+        let seq = seqs
+            .iter()
+            .find(|s| {
+                let t = self.slots[self.by_seq[s] as usize].as_ref().unwrap();
+                t.layer == layer && t.start == a && t.end == b
+            })
+            .copied();
+        let Some(seq) = seq else { return Ok(false) };
+        self.admit_journal(1, work)?;
+        work.charge(1 + self.generated_spatial[self.layer_idx(layer)].mutation_work())?;
+        let t = self.remove_raw(seq);
+        self.journal.push(Undo::RemovedTrack(seq, t));
+        Ok(true)
+    }
     pub(crate) fn remove_net(&mut self, net: u32, work: &WorkBudget) -> Result<(), Failure> {
         let track_count = self.by_net.get(&net).map_or(0, BTreeSet::len);
         let via_count = self.via_by_net.get(&net).map_or(0, BTreeSet::len);

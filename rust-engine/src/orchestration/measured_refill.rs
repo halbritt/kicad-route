@@ -1,0 +1,627 @@
+//! Route two-layer boards whose connectivity depends on refilled copper. Each trial is serialized against the admitted source, refilled in private staging, and measured by KiCad. Carry the original work and expansion budgets across trials and validate the final edit list through the normal publication path.
+
+use super::*;
+
+type OpError = (OperationStatus, String);
+
+fn io_error(e: std::io::Error) -> OpError {
+    (OperationStatus::InternalError, e.to_string())
+}
+
+pub(super) enum Measured {
+    Disconnected(String),
+    Connected(Output),
+}
+
+pub(super) fn initial(
+    bytes: &[u8],
+    stage: &Path,
+    admitted: &AdmittedInputs,
+    python: &Path,
+    deadline: Instant,
+    output_limit: usize,
+    lease: Option<&std::process::ChildStdin>,
+    result: &mut OperationResult,
+) -> Result<Option<Measured>, OpError> {
+    let Ok(original) = serde_json::from_slice::<Input>(bytes) else {
+        return Ok(None);
+    };
+    let mut faces = BTreeMap::<u32, BTreeSet<String>>::new();
+    for zone in original.zones.iter().filter(|z| z.refillable) {
+        for f in zone.layer_fills.iter().filter(|f| !f.polygons.is_empty()) {
+            faces.entry(zone.net).or_default().insert(f.layer.clone());
+        }
+    }
+    if original.layers.len() != 2
+        || !faces.values().any(|s| s.len() == 2)
+        || original
+            .routing_options
+            .as_ref()
+            .is_some_and(|o| !o.net_filters.is_empty())
+    {
+        return Ok(None);
+    }
+    let source = &original.source_id;
+    let project = prepare_drc_pro_bytes(admitted.project_bytes.as_deref())?;
+    let mut request = original.clone();
+    let mut tried = BTreeSet::new();
+    let baseline = prepare_before_drc_in_dir(
+        &stage.join("measured-original"),
+        admitted,
+        project.as_deref(),
+        true,
+        false,
+        deadline,
+        output_limit,
+        lease,
+    )
+    .map_err(|(s, m, _)| (s, m))?;
+    let mut best = None;
+    let mut previous = BTreeMap::<u32, usize>::new();
+    let mut selected = None;
+    let mut best_score = usize::MAX;
+    let mut provisional = false;
+    let mut plane_attempts = BTreeMap::<u32, usize>::new();
+    let mut repair = None;
+    let mut states = 0;
+    let mut work = 0;
+    let mut tracks = Vec::new();
+    let mut vias = Vec::new();
+    let mut summary = String::new();
+    let mut pending: Option<Output> = None;
+    let mut pair_attempted = false;
+    let mut rail_attempted = false;
+    let mut endgame = false;
+    let mut protected = BTreeSet::new();
+    let mut cut_attempted = false;
+    let mut shove_attempted = false;
+    let mut signal_before_planes = false;
+    let mut signal_proposal = false;
+    let mut attempted_signals = BTreeSet::new();
+    for round in 0..17 {
+        check_cancel_or_deadline(deadline)?;
+        let mut output = if let Some(proposal) = pending.take() {
+            proposal
+        } else {
+            let mut engine =
+                crate::Engine::new_with_control(request, Some(route_control(deadline)))
+                    .map_err(|e| (map_routing_status(e.status), e.reason))?;
+            engine.measure_initial = round == 0;
+            engine.measured_repair = repair;
+            let mut output =
+                crate::solve_engine_with_thermal_contacts(&mut engine, source, &Default::default());
+            states += output.expanded_states;
+            work += engine.work_used().max(output.work_used);
+            if states > original.max_expansions || work > original.limits.max_work {
+                return Err((
+                    OperationStatus::InternalError,
+                    "measured routing exceeded original limits".into(),
+                ));
+            }
+            match output.status {
+                Status::Complete => {
+                    tracks.append(&mut output.added_tracks);
+                    vias.append(&mut output.added_vias);
+                }
+                Status::BudgetExhausted | Status::Unroutable => {
+                    if let Some(mut d) = engine.refill_draft.take() {
+                        tracks.append(&mut d.tracks);
+                        vias.append(&mut d.vias);
+                    }
+                }
+                s => return Err((map_routing_status(s), output.reason.unwrap_or_default())),
+            }
+            output
+        };
+        output.source_id = source.clone();
+        output.request_sha256 = crate::request_sha256(bytes);
+        output.added_tracks = tracks.clone();
+        output.added_vias = vias.clone();
+        output.expanded_states = states;
+        output.work_used = work;
+        output.status = Status::BudgetExhausted;
+        result.routing = Some(summarize_routing(&output));
+        let board = apply::serialize_copper_for_measurement(&admitted.source_bytes, &output, bytes)
+            .map_err(format_error_to_op_status)?;
+        let dir = stage.join(format!("measured-fill-{round}"));
+        create_dir_0700(&dir).map_err(io_error)?;
+        let path = dir.join(admitted.source_path.file_name().unwrap());
+        write_file_create_new(&path, &board.bytes, 0o600).map_err(io_error)?;
+        write_drc_sidecars(
+            &path,
+            project.as_deref(),
+            admitted.dru_bytes.as_deref(),
+            None,
+        )?;
+        let start = Instant::now();
+        let (mut report, child) = run_kicad_cli_drc(
+            &path,
+            &dir.join("drc.json"),
+            true,
+            true,
+            deadline,
+            output_limit,
+            lease,
+        )
+        .map_err(|(s, m, _)| (s, m))?;
+        let introduced = apply::diff_violations(&baseline.report, &report);
+        let errors: usize = report
+            .violations
+            .iter()
+            .filter(|v| v["severity"] == "error")
+            .map(apply::native_finding_key)
+            .collect::<BTreeSet<_>>()
+            .iter()
+            .filter_map(|key| introduced.get(key))
+            .sum();
+        let opens = report.unconnected_items.len();
+        let mut counts = BTreeMap::<u32, usize>::new();
+        for n in &original.nets {
+            let marker = format!("[{}]", n.name);
+            let count = report
+                .unconnected_items
+                .iter()
+                .filter(|v| {
+                    v["items"].as_array().is_some_and(|items| {
+                        items.iter().any(|i| {
+                            i["description"]
+                                .as_str()
+                                .is_some_and(|d| d.contains(&marker))
+                        })
+                    })
+                })
+                .count();
+            if count > 0 {
+                counts.insert(n.id, count);
+            }
+        }
+        summary=format!("{opens} open connections, {errors} new DRC errors, {states} expansions, {work} work, repaired {selected:?}, residuals {counts:?}");
+        result.phases.push(PhaseRecord {
+            phase: "measure_refilled_copper".into(),
+            status: "ok".into(),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            detail: Some(summary.clone()),
+            child: Some(child),
+        });
+        if states >= original.max_expansions
+            || work >= original.limits.max_work
+            || round == 16
+            || (opens == 0 && errors != 0)
+            || (round == 0 && errors > 0)
+        {
+            break;
+        }
+        let filled = read_bounded_regular(&path, MAX_CANDIDATE_BYTES, "measured board")
+            .map_err(|e| e.into_status())?;
+        let mut copper = export::extract_refilled_copper(&filled, board.centering_shift)
+            .map_err(format_error_to_op_status)?;
+        request = original.clone();
+        for zone in &mut request.zones {
+            zone.layer_fills = copper.zones.remove(&zone.id).ok_or_else(|| {
+                (
+                    OperationStatus::NativeValidationFailed,
+                    "refill lost zone".into(),
+                )
+            })?;
+        }
+        if !copper.zones.is_empty() {
+            return Err((
+                OperationStatus::NativeValidationFailed,
+                "unexpected zone after refill".into(),
+            ));
+        }
+        request.graphics.extend(copper.teardrops);
+        request.tracks.extend_from_slice(&tracks);
+        request.vias.extend_from_slice(&vias);
+        request.source_id = sha256_hex(&filled);
+        if opens == 0 && errors == 0 {
+            let stubs = report
+                .violations
+                .iter()
+                .filter(|v| {
+                    matches!(v["type"].as_str(), Some("track_dangling" | "via_dangling"))
+                        && introduced.contains_key(&apply::native_finding_key(v))
+                })
+                .filter_map(|v| v["items"].as_array())
+                .flatten()
+                .filter_map(|v| v["uuid"].as_str())
+                .collect::<BTreeSet<_>>();
+            if !stubs.is_empty() {
+                let inspected = (tracks.len() + vias.len() + report.violations.len()) as u64;
+                if inspected > original.limits.max_work - work {
+                    break;
+                }
+                work += inspected;
+                let count = tracks.len() + vias.len();
+                tracks.retain(|t| t.locked || !stubs.contains(t.id.as_str()));
+                vias.retain(|v| v.locked || !stubs.contains(v.id.as_str()));
+                if tracks.len() + vias.len() < count {
+                    pending = Some(output);
+                    continue;
+                }
+            }
+            let proof_input = if result.export_backend.as_deref() == Some("rust") {
+                export::export_snapshot_from_bytes(
+                    &filled,
+                    admitted.project_bytes.as_deref(),
+                    admitted.dru_bytes.as_deref(),
+                    export::ExportOptions {
+                        max_expansions: original.max_expansions,
+                        zones_refilled: true,
+                    },
+                )
+                .map_err(format_error_to_op_status)?
+                .input
+            } else {
+                let out = dir.join("refilled-proof.json");
+                let mut args: Vec<OsString> = vec![
+                    "-B".into(),
+                    admitted.bridge_path.as_os_str().into(),
+                    "export".into(),
+                    path.as_os_str().into(),
+                    out.as_os_str().into(),
+                    "--max-expansions".into(),
+                    original.max_expansions.to_string().into(),
+                    "--original-source".into(),
+                    admitted.source_path.as_os_str().into(),
+                ];
+                if let Some(rules) = admitted.rules_bytes.as_deref() {
+                    let rulefile = dir.join("proof-rules.json");
+                    write_file_create_new(&rulefile, rules, 0o600).map_err(io_error)?;
+                    args.extend(["--rules".into(), rulefile.into_os_string()])
+                }
+                let child = run_bounded_child(python, &args, deadline, output_limit, lease);
+                if child.spawn_error.is_some() || child.record.exit_code != Some(0) {
+                    return Err(parse_child_failure(&child, "refilled proof export"));
+                }
+                let data = read_bounded_regular(&out, MAX_REQUEST_BYTES, "re-exported proof input")
+                    .map_err(|e| e.into_status())?;
+                serde_json::from_slice::<Input>(&data)
+                    .map_err(|e| (OperationStatus::NativeValidationFailed, e.to_string()))?
+            };
+            if proof_input.source_id != sha256_hex(&filled) {
+                return Err((
+                    OperationStatus::NativeValidationFailed,
+                    "re-exported proof input does not match measured board".into(),
+                ));
+            }
+            request = proof_input;
+            request.routing_options = original.routing_options.clone();
+            request.limits = original.limits;
+            request.limits.max_work = original.limits.max_work - work;
+            request.max_expansions = original.max_expansions - states;
+            let proof = crate::run_with_thermal_contacts_and_threads(
+                request,
+                Some(route_control(deadline)),
+                &Default::default(),
+                1,
+            );
+            states += proof.expanded_states;
+            work += proof.work_used;
+            if states > original.max_expansions || work > original.limits.max_work {
+                return Err((
+                    OperationStatus::InternalError,
+                    "connectivity proof exceeded budget".into(),
+                ));
+            }
+            if proof.status != Status::Complete
+                || !proof.added_tracks.is_empty()
+                || !proof.added_vias.is_empty()
+                || !proof.removed_track_ids.is_empty()
+            {
+                summary=format!("refilled board has zero opens but native connectivity proof returned {:?} with {} new copper edits",proof.status,proof.added_tracks.len()+proof.added_vias.len());
+                break;
+            }
+            let mut combined = proof;
+            combined.source_id = original.source_id.clone();
+            combined.request_sha256 = crate::request_sha256(bytes);
+            combined.added_tracks = tracks;
+            combined.added_vias = vias;
+            combined.expanded_states = states;
+            combined.work_used = work;
+            return Ok(Some(Measured::Connected(combined)));
+        }
+        let debt = counts
+            .iter()
+            .filter(|(n, c)| faces.contains_key(n) && **c > previous.get(n).copied().unwrap_or(0))
+            .max_by_key(|(n, c)| **c - previous.get(n).copied().unwrap_or(0))
+            .map(|(n, _)| *n);
+        let mut preferred = None;
+        if errors == 0
+            && (opens < best_score
+                || (signal_proposal
+                    && opens == best_score
+                    && previous.iter().any(|(n, c)| {
+                        attempted_signals.contains(n) && counts.get(n).copied().unwrap_or(0) < *c
+                    })))
+        {
+            tried.clear();
+            if let Some(n) = selected {
+                tried.insert(n);
+            }
+            best_score = opens;
+            best = Some((
+                request.clone(),
+                tracks.clone(),
+                vias.clone(),
+                counts.clone(),
+                report.clone(),
+            ));
+            provisional = false;
+        } else if errors == 0
+            && !provisional
+            && opens <= best_score.saturating_add(1)
+            && selected.is_some_and(|n| {
+                counts.get(&n).copied().unwrap_or(0) < previous.get(&n).copied().unwrap_or(0)
+            })
+            && debt.is_some()
+        {
+            provisional = true;
+            preferred = debt;
+        } else if let Some((saved, t, v, c, saved_report)) = &best {
+            request = saved.clone();
+            tracks = t.clone();
+            vias = v.clone();
+            counts = c.clone();
+            report = saved_report.clone();
+            provisional = false;
+        } else {
+            break;
+        }
+        output.added_tracks = tracks.clone();
+        output.added_vias = vias.clone();
+        signal_proposal = false;
+        if !pair_attempted
+            && errors == 0
+            && opens == best_score
+            && selected.is_some()
+            && counts.values().all(|&v| v == 1)
+        {
+            pair_attempted = true;
+            let mut plan = output.clone();
+            plan.added_tracks = tracks.clone();
+            plan.added_vias = vias.clone();
+            let restore = |p: &Output| {
+                let board =
+                    apply::serialize_copper_for_measurement(&admitted.source_bytes, p, bytes)
+                        .map_err(format_error_to_op_status)?;
+                let dir = stage.join(format!(
+                    "pair-refill-{}",
+                    OP_SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                create_dir_0700(&dir).map_err(io_error)?;
+                let path = dir.join(admitted.source_path.file_name().unwrap());
+                write_file_create_new(&path, &board.bytes, 0o600).map_err(io_error)?;
+                write_drc_sidecars(
+                    &path,
+                    project.as_deref(),
+                    admitted.dru_bytes.as_deref(),
+                    None,
+                )?;
+                run_kicad_cli_drc(
+                    &path,
+                    &dir.join("drc.json"),
+                    true,
+                    true,
+                    deadline,
+                    output_limit,
+                    lease,
+                )
+                .map_err(|(s, m, _)| (s, m))?;
+                let filled =
+                    read_bounded_regular(&path, MAX_CANDIDATE_BYTES, "refilled pair window")
+                        .map_err(|e| e.into_status())?;
+                export::extract_refilled_copper(&filled, board.centering_shift)
+                    .map_err(format_error_to_op_status)
+            };
+            if let Some(new_tracks) = super::neck::change(
+                &request,
+                &original,
+                &plan,
+                &counts,
+                &mut states,
+                &mut work,
+                restore,
+            )? {
+                tracks = new_tracks;
+                selected = None;
+                previous = counts;
+                pending = Some(plan);
+                continue;
+            }
+            if states >= original.max_expansions || work >= original.limits.max_work {
+                break;
+            }
+        }
+        if pair_attempted
+            && !rail_attempted
+            && selected.is_none()
+            && opens == best_score
+            && errors == 0
+        {
+            rail_attempted = true;
+            if let Some((t, v)) = super::rail::change(
+                &request,
+                &output,
+                &report,
+                &mut states,
+                &mut work,
+                &original,
+                deadline,
+            ) {
+                tracks = t;
+                vias = v;
+                previous = counts;
+                pending = Some(output);
+                continue;
+            }
+            if states >= original.max_expansions || work >= original.limits.max_work {
+                break;
+            }
+        }
+        if rail_attempted
+            && !shove_attempted
+            && selected.is_none()
+            && opens == best_score
+            && errors == 0
+        {
+            shove_attempted = true;
+            let debts = counts
+                .iter()
+                .filter(|(n, c)| previous.get(n).copied().unwrap_or(0) < **c)
+                .map(|(n, _)| *n)
+                .collect::<Vec<_>>();
+            if let Some((t, v)) =
+                super::shove::change(&request, &original, &output, &debts, &mut states, &mut work)
+            {
+                tracks = t;
+                vias = v;
+                previous = counts;
+                pending = Some(output);
+                continue;
+            }
+        }
+        if rail_attempted
+            && !cut_attempted
+            && selected.is_none()
+            && opens == best_score
+            && errors == 0
+        {
+            cut_attempted = true;
+            if let Some((t, v)) = super::zone_cut::change(
+                &request,
+                &original,
+                &output,
+                &counts,
+                &previous,
+                &mut states,
+                &mut work,
+                deadline,
+            ) {
+                tracks = t;
+                vias = v;
+                previous = counts;
+                pending = Some(output);
+                continue;
+            }
+            if states >= original.max_expansions || work >= original.limits.max_work {
+                break;
+            }
+        }
+        if cut_attempted
+            && !endgame
+            && !counts.keys().any(|k| faces.contains_key(k))
+            && selected.is_none()
+            && opens == best_score
+            && errors == 0
+        {
+            if let Some((t, v, _nets)) = super::paired_exit::change(
+                &request,
+                &original,
+                &output,
+                &counts,
+                &mut attempted_signals,
+                &mut states,
+                &mut work,
+            ) {
+                tracks = t;
+                vias = v;
+                signal_proposal = true;
+                endgame = true;
+                protected.extend(attempted_signals.iter().copied());
+                previous = counts;
+                pending = Some(output);
+                continue;
+            }
+            if states >= original.max_expansions || work >= original.limits.max_work {
+                break;
+            }
+        }
+        if endgame && errors == 0 && opens == 1 && opens == best_score {
+            if let Some((t, v, n)) = super::residual::change(
+                &request,
+                &original,
+                &output,
+                &report,
+                &protected,
+                &mut states,
+                &mut work,
+                deadline,
+            ) {
+                tracks = t;
+                vias = v;
+                selected = None;
+                previous = counts;
+                pending = Some(output);
+                protected.insert(n);
+                attempted_signals.insert(n);
+                signal_proposal = true;
+                continue;
+            }
+        }
+        if !signal_before_planes && round == 0 && errors == 0 {
+            signal_before_planes = true;
+            if let Some((t, v, _)) = super::paired_exit::change(
+                &request,
+                &original,
+                &output,
+                &counts,
+                &mut attempted_signals,
+                &mut states,
+                &mut work,
+            ) {
+                tracks = t;
+                vias = v;
+                signal_proposal = true;
+                previous = counts;
+                pending = Some(output);
+                continue;
+            }
+        }
+        let mut choices = original
+            .nets
+            .iter()
+            .filter(|n| {
+                faces.contains_key(&n.id)
+                    && counts.contains_key(&n.id)
+                    && (preferred == Some(n.id) || !tried.contains(&n.id))
+            })
+            .collect::<Vec<_>>();
+        choices.sort_by_key(|n| {
+            (
+                preferred != Some(n.id),
+                std::cmp::Reverse(counts[&n.id]),
+                std::cmp::Reverse(faces[&n.id].len()),
+                &n.name,
+            )
+        });
+        let Some(chosen) = choices.first() else { break };
+        let net = chosen.id;
+        let layers = faces[&net].len();
+        let name = chosen.name.clone();
+        selected = Some(net);
+        previous = counts;
+        let attempt = plane_attempts.entry(net).or_default();
+        *attempt += 1;
+        request.limits.max_work = original.limits.max_work - work;
+        request.max_expansions =
+            (original.max_expansions - states).min(if layers == 2 { 1600 } else { 3850 });
+        request
+            .routing_options
+            .get_or_insert_with(Default::default)
+            .net_filters = vec![name];
+        repair = Some(if layers == 2 && *attempt >= 3 {
+            "dense-plane"
+        } else if layers == 2 {
+            "plane-landings"
+        } else {
+            "power-region-search"
+        });
+        tried.insert(net);
+    }
+    if let Some(r) = result.routing.as_mut() {
+        r.expanded_states = states;
+        r.work_used = work;
+    }
+    Ok(Some(Measured::Disconnected(summary)))
+}

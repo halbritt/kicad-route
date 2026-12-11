@@ -19,6 +19,7 @@ pub mod rules;
 pub mod search;
 mod spatial;
 pub mod state;
+mod thermal_access;
 mod zones;
 use components::{span_mask, Copper};
 use model::*;
@@ -195,7 +196,15 @@ pub struct BoardModel {
     setup_work: u64,
 }
 
+struct RefillDraft {
+    tracks: Vec<Track>,
+    vias: Vec<Via>,
+}
+
 pub struct Engine {
+    measure_initial: bool,
+    refill_draft: std::cell::RefCell<Option<RefillDraft>>,
+    measured_repair: Option<&'static str>,
     model: Arc<BoardModel>,
     copper: CopperStore,
     work: budget::WorkBudget,
@@ -424,7 +433,7 @@ fn compute_static_mask_occupancy(
         }
     }
     for z in &input.zones {
-        if z.refillable || !z.filled {
+        if !z.filled {
             continue;
         }
         for lf in &z.layer_fills {
@@ -1234,6 +1243,9 @@ pub(crate) struct ReadEngineSeed {
 impl ReadEngineSeed {
     pub(crate) fn build_engine(&self) -> Engine {
         Engine {
+            measure_initial: false,
+            measured_repair: None,
+            refill_draft: Default::default(),
             model: Arc::clone(&self.model),
             copper: CopperStore::from_read_snapshot(&self.copper_snapshot),
             work: budget::WorkBudget::with_control(self.limits, self.control),
@@ -1251,6 +1263,17 @@ impl ReadEngineSeed {
 }
 
 impl Engine {
+    fn capture_refill_draft(&self) -> Result<(), Failure> {
+        let count = self.copper.generated().count() + self.copper.generated_vias().count();
+        self.work.search_storage(count)?;
+        self.charge_work(count as u64)?;
+        self.refill_draft.replace(Some(RefillDraft {
+            tracks: self.copper.generated().cloned().collect(),
+            vias: self.copper.generated_vias().cloned().collect(),
+        }));
+        Ok(())
+    }
+
     pub fn new(input: Input) -> Result<Self, Failure> {
         Self::new_with_control(input, None)
     }
@@ -1287,6 +1310,9 @@ impl Engine {
             last_block_generated: std::cell::Cell::new(false),
             prefer_higher_g: false,
             surface_search_share: None,
+            measure_initial: false,
+            refill_draft: Default::default(),
+            measured_repair: None,
             delay_profile_layers: std::collections::BTreeMap::new(),
             remaining_max_expansions,
             strategy,

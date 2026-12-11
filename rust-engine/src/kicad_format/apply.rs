@@ -556,6 +556,21 @@ pub fn apply_edits_to_pcb_bytes(
             "only a complete version3 Rust result can be written",
         ));
     }
+    serialize_copper_for_measurement(source_bytes, plan, expected_request_bytes)
+}
+
+pub(crate) fn serialize_copper_for_measurement(
+    source_bytes: &[u8],
+    plan: &Output,
+    expected_request_bytes: &[u8],
+) -> Result<AppliedBoard, FormatError> {
+    if plan.version != RESULT_VERSION
+        || !matches!(plan.status, Status::Complete | Status::BudgetExhausted)
+    {
+        return Err(FormatError::invalid(
+            "unexpected copper draft version or status",
+        ));
+    }
     let req_digest = sha256_hex(expected_request_bytes);
     if plan.request_sha256.as_deref() != Some(req_digest.as_str()) {
         return Err(FormatError::invalid(

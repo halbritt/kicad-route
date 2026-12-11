@@ -1,4 +1,7 @@
 mod bank_seed;
+pub(crate) mod sampling;
+mod zone_dense;
+mod zone_landing;
 pub(crate) use bank_seed::seed_ordered_banks;
 mod axial_intervals;
 mod budgeted_terminal;
@@ -461,6 +464,23 @@ pub(crate) fn join_open_components(
     history: Option<&crate::negotiate::CongestionHistory>,
     frontier: Option<&mut crate::negotiate::BlockedFrontier>,
 ) -> Result<Vec<PathEdge>, Failure> {
+    let phase = engine.measured_repair.unwrap_or("");
+    if matches!(phase, "plane-landings" | "dense-plane") {
+        engine.capture_refill_draft()?;
+        if engine.layer_count() > 1
+            && !engine.input.zones.is_empty()
+            && history.is_none_or(|h| h.is_empty())
+        {
+            let join = if phase == "plane-landings" {
+                zone_landing::join
+            } else {
+                zone_dense::join
+            };
+            if let Some(v) = join(engine, net, groups, budget, expanded, frontier.as_deref())? {
+                return Ok(v);
+            }
+        }
+    }
     let batch = frontier.is_some() && engine.prefer_higher_g();
     let history = history.filter(|h| !h.is_empty());
     if batch

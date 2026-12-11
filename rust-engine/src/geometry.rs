@@ -1576,6 +1576,43 @@ fn polygon_slab_intervals_2x_rational(
     intervals
 }
 
+/// Preserve the exact horizontal crossings and coincident boundaries inside the band.
+/// Any skipped chain lies wholly above or wholly below it. The chord between
+/// that chain's retained endpoints therefore adds no crossing inside the band.
+pub(crate) fn horizontal_band(
+    poly: &crate::model::OutlinePolygon,
+    lo: i64,
+    hi: i64,
+) -> crate::model::OutlinePolygon {
+    fn retain(ring: &[Point], lo: i64, hi: i64) -> Vec<Point> {
+        let mut result = Vec::new();
+        let Some(&last) = ring.last() else {
+            return result;
+        };
+        let mut previous = last[1];
+        for (index, &point) in ring.iter().enumerate() {
+            let next = ring[(index + 1) % ring.len()][1];
+            let y = point[1];
+            if previous.min(y).min(next) <= hi && previous.max(y).max(next) >= lo {
+                result.push(point);
+            }
+            previous = y;
+        }
+        result
+    }
+    let outer = retain(&poly.outer, lo, hi);
+    let holes = if outer.is_empty() {
+        Vec::new()
+    } else {
+        poly.holes
+            .iter()
+            .map(|ring| retain(ring, lo, hi))
+            .filter(|ring| !ring.is_empty())
+            .collect()
+    };
+    crate::model::OutlinePolygon { outer, holes }
+}
+
 /// Inclusive integer-nm landing ranges along one orthogonal centerline.
 pub(crate) fn fill_landing_ranges(
     poly: &crate::model::OutlinePolygon,

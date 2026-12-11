@@ -1,7 +1,17 @@
 mod companions;
+mod exit_search;
 #[cfg(target_os = "linux")]
 mod lifetime;
+mod measured_refill;
+mod neck;
+mod neck_search;
+mod paired_exit;
+mod rail;
+mod rail_search;
 mod refill;
+mod residual;
+mod shove;
+mod zone_cut;
 
 #[doc(hidden)]
 #[cfg(target_os = "linux")]
@@ -2468,6 +2478,12 @@ fn phase_rust_route_with_hook(
     deadline: Instant,
     threads: usize,
     result: &mut OperationResult,
+    measure: Option<(
+        &AdmittedInputs,
+        &Path,
+        usize,
+        Option<&std::process::ChildStdin>,
+    )>,
     after_route_hook: Option<&mut dyn FnMut()>,
 ) -> Result<
     (
@@ -2482,19 +2498,52 @@ fn phase_rust_route_with_hook(
         return Err(err);
     }
     let t_route = Instant::now();
-    let outcome = match catch_unwind(AssertUnwindSafe(|| {
-        crate::run_json_with_threads_and_control_outcome(
-            request_bytes,
-            Some(route_control(deadline)),
-            threads,
-        )
-    })) {
-        Ok(out) => out,
-        Err(_) => {
-            let msg = "routing executor panicked; edits discarded".to_owned();
-            push_failed_phase(result, "rust_route", t_route.elapsed(), msg.clone(), None);
-            return Err((OperationStatus::InternalError, msg));
+    let measured = match measure {
+        Some((admitted, python, limit, lease)) if admitted.footprint_table.is_none() => {
+            measured_refill::initial(
+                request_bytes,
+                staging_dir,
+                admitted,
+                python,
+                deadline,
+                limit,
+                lease,
+                result,
+            )?
         }
+        _ => None,
+    };
+    let outcome = match measured {
+        Some(measured_refill::Measured::Disconnected(detail)) => {
+            push_failed_phase(
+                result,
+                "rust_route",
+                t_route.elapsed(),
+                detail.clone(),
+                None,
+            );
+            return Err((OperationStatus::BudgetExhausted, detail));
+        }
+        Some(measured_refill::Measured::Connected(output)) => crate::PortfolioOutcome {
+            output,
+            threads_used: 1,
+            winning_arm: None,
+            alternates: vec![],
+        },
+        None => match catch_unwind(AssertUnwindSafe(|| {
+            crate::run_json_with_threads_and_control_outcome(
+                request_bytes,
+                Some(route_control(deadline)),
+                threads,
+            )
+        })) {
+            Ok(out) => out,
+            Err(_) => {
+                let msg = "routing executor panicked; edits discarded".to_owned();
+                push_failed_phase(result, "rust_route", t_route.elapsed(), msg.clone(), None);
+                return Err((OperationStatus::InternalError, msg));
+            }
+        },
     };
     result.threads_used = outcome.threads_used;
     result.winning_arm = outcome.winning_arm;
@@ -4772,6 +4821,12 @@ fn execute_staged_phases(
             deadline,
             config.threads,
             result,
+            Some((
+                admitted,
+                &config.python,
+                config.max_child_output_bytes,
+                stage_lease,
+            )),
             None,
         )?;
         return execute_phase5_and_publish(
@@ -4812,6 +4867,12 @@ fn execute_staged_phases(
         deadline,
         config.threads,
         result,
+        Some((
+            admitted,
+            &config.python,
+            config.max_child_output_bytes,
+            stage_lease,
+        )),
         None,
     )?;
     execute_phase5_and_publish(
@@ -6814,6 +6875,7 @@ elif cmd == "apply":
                 deadline,
                 1,
                 &mut res,
+                None,
                 Some(&mut hook),
             )
             .unwrap_err();
