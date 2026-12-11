@@ -366,7 +366,28 @@ impl<'a> Copper<'a> {
         match self {
             Self::Pad(p) => grid_box_around(p.copper_center(), Some(p.at)),
             Self::Via(v) => grid_box_around(v.at, None),
-            Self::Track(t) => vec![t.start, t.end],
+            Self::Track(t) => {
+                let mut points = vec![t.start, t.end];
+                if let Some(axis) = (0..2).find(|&k| t.start[1 - k] == t.end[1 - k]) {
+                    let delta = t.end[axis] - t.start[axis];
+                    let steps = delta.abs() / grid_nm;
+                    if steps >= 4 {
+                        // Stay on the start's search lattice and on the copper centerline.
+                        let at_step = |step| {
+                            let mut point = t.start;
+                            point[axis] += delta.signum() * step * grid_nm;
+                            point
+                        };
+                        points.push(at_step(steps / 2));
+                        if steps >= 8 {
+                            let quarter = steps / 4;
+                            points.push(at_step(quarter));
+                            points.push(at_step(steps - quarter));
+                        }
+                    }
+                }
+                points
+            }
             Self::Graphic(g) => match &g.shape {
                 GraphicShape::Segment { start, end, .. } => vec![*start, *end],
                 GraphicShape::Arc {

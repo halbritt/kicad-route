@@ -166,6 +166,8 @@ enum StaticMaskOccupancy {
 }
 
 pub struct BoardModel {
+    measured_draft: bool,
+    has_multilayer_refill: bool,
     input: Input,
     jumper_groups: std::collections::BTreeMap<String, usize>,
     layer_names: Vec<String>,
@@ -202,6 +204,8 @@ struct RefillDraft {
 }
 
 pub struct Engine {
+    recovery_budget: Option<(u64, u64)>,
+    recovery_due: std::cell::Cell<bool>,
     measure_initial: bool,
     refill_draft: std::cell::RefCell<Option<RefillDraft>>,
     measured_repair: Option<&'static str>,
@@ -549,9 +553,17 @@ fn group_mask_components(
 
 impl BoardModel {
     pub(crate) fn new_with_control(
+        input: Input,
+        control: Option<budget::RouteControl>,
+        parallel: bool,
+    ) -> Result<Self, Failure> {
+        Self::build(input, control, parallel, false)
+    }
+    fn build(
         mut input: Input,
         control: Option<budget::RouteControl>,
         parallel: bool,
+        measured_draft: bool,
     ) -> Result<Self, Failure> {
         input.limits.validate()?;
         if input.version != INPUT_VERSION {
@@ -582,7 +594,6 @@ impl BoardModel {
         let layer_policy = layer_policy::ResolvedLayerPolicy::resolve(&input, &layer_names, &work)?;
         // All lower bounds and shortcuts use the same fixed-point via cost.
         layer_policy.via_step(effective_rules.via_cost.max(1), 0)?;
-        let setup_work = work.used();
         let layer_count = layer_names.len();
         let base_items = input.item_count();
         let reserved = input
@@ -980,7 +991,13 @@ impl BoardModel {
                 .collect()
         };
 
-        let spoke_corridors = zones::plan_spoke_corridors(&input, &layer_names, &effective_rules);
+        let spoke_corridors = zones::plan_spoke_corridors(
+            &input,
+            &layer_names,
+            &effective_rules,
+            &work,
+            measured_draft,
+        )?;
         let mut per_layer_corridors: Vec<Vec<(u32, u32, CopperAabb, SpokeCorridorGeom)>> =
             vec![Vec::new(); layer_count];
         for (c_idx, sc) in spoke_corridors.iter().enumerate() {
@@ -1195,7 +1212,29 @@ impl BoardModel {
             ));
             (mask_spatial, static_copper)
         };
+        let mut first_fill = std::collections::BTreeMap::new();
+        let mut has_multilayer_refill = false;
+        for zone in input.zones.iter().filter(|zone| zone.refillable) {
+            work.charge(1 + zone.layer_fills.len() as u64)?;
+            for fill in zone
+                .layer_fills
+                .iter()
+                .filter(|fill| !fill.polygons.is_empty())
+            {
+                let layer = first_fill.entry(zone.net).or_insert(fill.layer.as_str());
+                if *layer != fill.layer {
+                    has_multilayer_refill = true;
+                    break;
+                }
+            }
+            if has_multilayer_refill {
+                break;
+            }
+        }
+        let setup_work = work.used();
         Ok(Self {
+            measured_draft,
+            has_multilayer_refill,
             input,
             jumper_groups,
             layer_names,
@@ -1243,6 +1282,8 @@ pub(crate) struct ReadEngineSeed {
 impl ReadEngineSeed {
     pub(crate) fn build_engine(&self) -> Engine {
         Engine {
+            recovery_budget: None,
+            recovery_due: Default::default(),
             measure_initial: false,
             measured_repair: None,
             refill_draft: Default::default(),
@@ -1282,7 +1323,15 @@ impl Engine {
         input: Input,
         control: Option<budget::RouteControl>,
     ) -> Result<Self, Failure> {
-        let model = Arc::new(BoardModel::new_with_control(input, control, false)?);
+        Self::with_geometry(input, control, false)
+    }
+
+    fn with_geometry(
+        input: Input,
+        control: Option<budget::RouteControl>,
+        measured_draft: bool,
+    ) -> Result<Self, Failure> {
+        let model = Arc::new(BoardModel::build(input, control, false, measured_draft)?);
         Ok(Self::from_model(
             model,
             control,
@@ -1302,6 +1351,8 @@ impl Engine {
             budget::WorkBudget::with_setup_work(model.input.limits, control, model.setup_work);
         let remaining_max_expansions = model.input.max_expansions;
         Self {
+            recovery_budget: None,
+            recovery_due: Default::default(),
             model,
             copper,
             work,

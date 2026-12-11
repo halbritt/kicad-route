@@ -504,17 +504,97 @@ fn corridor_conflicts_with_existing_copper(
     false
 }
 
+// A thermal that enters a narrow neck needs a continuous connection to the
+// surrounding pour. Protect its original thin copper on the receiving side.
+fn thermal_feed_corridors(
+    tip: Point,
+    center: Point,
+    width: i64,
+    gap: i64,
+    fills: &[OutlinePolygon],
+    work: &crate::budget::WorkBudget,
+) -> Result<Vec<[Point; 4]>, crate::Failure> {
+    let step = (width / 2).max(1);
+    let radius = (gap * 3 + width * 2).min(16 * step);
+    let count = radius / step;
+    // Adjacent samples share scanlines. Clip each landing range to the
+    // local window before storing it, including the transverse width probes.
+    let probe = gap + width;
+    let vertices: usize = fills
+        .iter()
+        .map(|p| p.outer.len() + p.holes.iter().map(Vec::len).sum::<usize>())
+        .sum();
+    let mut rows = std::collections::BTreeMap::new();
+    let mut entries = 0;
+    let mut inside = |p: Point| -> Result<bool, crate::Failure> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = rows.entry(p[1]) {
+            work.charge(vertices as u64 * (1 + vertices.max(1).ilog2() as u64))?;
+            let intervals: Vec<_> = fills
+                .iter()
+                .flat_map(|poly| geometry::fill_landing_ranges(poly, 0, p[1]))
+                .filter(|&(lo, hi)| hi >= tip[0] - radius - probe && lo <= tip[0] + radius + probe)
+                .collect();
+            entries += 1 + intervals.len();
+            work.search_storage(entries)?;
+            slot.insert(intervals);
+        }
+        let intervals = &rows[&p[1]];
+        work.charge(1 + intervals.len() as u64)?;
+        Ok(intervals.iter().any(|&(lo, hi)| lo <= p[0] && p[0] <= hi))
+    };
+    let mut out = Vec::new();
+    for y in -count..=count {
+        let mut first = None;
+        for x in -count..=count + 1 {
+            let dx = x * step;
+            let dy = y * step;
+            let p = [tip[0] + dx, tip[1] + dy];
+            let within = x * x + y * y <= count * count
+                && (i128::from(dx) * i128::from(tip[0] - center[0])
+                    + i128::from(dy) * i128::from(tip[1] - center[1])
+                    >= -i128::from(width)
+                        * i128::from((tip[0] - center[0]).abs() + (tip[1] - center[1]).abs()));
+            let mut thin = false;
+            if within && inside(p)? {
+                for (u, v) in [(1, 0), (0, 1), (1, 1), (-1, 1)] {
+                    let distance = if u != 0 && v != 0 {
+                        (gap + width) / 2
+                    } else {
+                        gap + width / 2
+                    };
+                    if !inside([p[0] + distance * u, p[1] + distance * v])?
+                        && !inside([p[0] - distance * u, p[1] - distance * v])?
+                    {
+                        thin = true;
+                        break;
+                    }
+                }
+            }
+            if thin {
+                first.get_or_insert(p[0] - step / 2);
+            } else if let Some(left) = first.take() {
+                let right = p[0] - step / 2;
+                let lo = p[1] - step / 2;
+                let hi = lo + step;
+                out.push([[left, lo], [right, lo], [right, hi], [left, hi]]);
+            }
+        }
+    }
+    Ok(out)
+}
 pub(crate) fn plan_spoke_corridors(
     input: &Input,
     layers: &[String],
     rules: &EffectiveRules,
-) -> Vec<SpokeCorridor> {
+    work: &crate::budget::WorkBudget,
+    measured_draft: bool,
+) -> Result<Vec<SpokeCorridor>, crate::Failure> {
     if input.zones.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let min_spokes = rules.minimums.min_resolved_spokes.unwrap_or(2) as usize;
     if min_spokes == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let max_error_nm = rules.minimums.max_error_nm.unwrap_or(5_000);
 
@@ -577,6 +657,7 @@ pub(crate) fn plan_spoke_corridors(
             struct Candidate {
                 k: usize,
                 score: usize,
+                tip: Point,
                 verts: [Point; 4],
             }
             let mut eligible: Vec<Candidate> = Vec::new();
@@ -661,31 +742,52 @@ pub(crate) fn plan_spoke_corridors(
                         }
                     }
                 }
-                eligible.push(Candidate { k, score, verts });
+                eligible.push(Candidate {
+                    k,
+                    score,
+                    tip: test_pt,
+                    verts,
+                });
             }
             eligible.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.k.cmp(&b.k)));
+            let essential = eligible.len() <= min_spokes;
             for cand in eligible.into_iter().take(min_spokes) {
-                if zone.filled && cand.score < 12 && cand.score > 0 {
+                // The normal support probe uses 24 samples. A turn beyond
+                // the gap can leave most of them outside an essential spoke.
+                if measured_draft && zone.filled && cand.score < 12 && cand.score > 0 {
                     let (dx, dy) = dir_unit_kicad(
                         pad.orientation_mdeg + spoke_angle_mdeg + cand.k as i64 * 90000,
                     );
-                    let (reach, _) = pad_reach_and_exit(pad, cx, cy, dx, dy);
-                    let dist = reach
-                        + gap as f64
-                        + max_error_nm as f64
-                        + zone.min_thickness_nm as f64 / 2.;
-                    let root = [
-                        (cx + dx * dist).round() as i64,
-                        (cy + dy * dist).round() as i64,
-                    ];
                     out.extend(crate::thermal_access::extension(
                         zone,
                         l_name,
                         l_idx,
-                        root,
+                        cand.tip,
                         [dx, dy],
                         gap,
                     ));
+                } else if !measured_draft
+                    && essential
+                    && cand.score < 12
+                    && zone.filled
+                    && pad.drill.is_none()
+                    && pad.layers.len() == 1
+                {
+                    for verts in thermal_feed_corridors(
+                        cand.tip,
+                        pad_center,
+                        zone.min_thickness_nm,
+                        gap,
+                        fill_polys,
+                        work,
+                    )? {
+                        out.push(SpokeCorridor {
+                            layer_idx: l_idx,
+                            net: zone.net,
+                            local_clearance_nm: zone.local_clearance_nm,
+                            verts,
+                        });
+                    }
                 }
                 out.push(SpokeCorridor {
                     layer_idx: l_idx,
@@ -696,5 +798,5 @@ pub(crate) fn plan_spoke_corridors(
             }
         }
     }
-    out
+    Ok(out)
 }

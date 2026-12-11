@@ -89,7 +89,7 @@ pub(super) fn initial(
             proposal
         } else {
             let mut engine =
-                crate::Engine::new_with_control(request, Some(route_control(deadline)))
+                crate::Engine::with_geometry(request, Some(route_control(deadline)), true)
                     .map_err(|e| (map_routing_status(e.status), e.reason))?;
             engine.measure_initial = round == 0;
             engine.measured_repair = repair;

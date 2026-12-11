@@ -1,7 +1,9 @@
 mod bank_seed;
+pub(crate) mod sampled_connections;
 pub(crate) mod sampling;
 mod zone_dense;
 mod zone_landing;
+mod zone_overlap;
 pub(crate) use bank_seed::seed_ordered_banks;
 mod axial_intervals;
 mod budgeted_terminal;
@@ -464,6 +466,18 @@ pub(crate) fn join_open_components(
     history: Option<&crate::negotiate::CongestionHistory>,
     frontier: Option<&mut crate::negotiate::BlockedFrontier>,
 ) -> Result<Vec<PathEdge>, Failure> {
+    if !engine.measure_initial
+        && engine.measured_repair.is_none()
+        && engine.layer_count() > 1
+        && !engine.input.zones.is_empty()
+        && history.is_none_or(|h| h.is_empty())
+    {
+        if let Some(v) =
+            zone_overlap::join(engine, net, groups, budget, expanded, frontier.as_deref())?
+        {
+            return Ok(vec![v]);
+        }
+    }
     let phase = engine.measured_repair.unwrap_or("");
     if matches!(phase, "plane-landings" | "dense-plane") {
         engine.capture_refill_draft()?;
@@ -1176,7 +1190,10 @@ fn component_starts(
                 continue;
             }
             let c_mask = c.layer_mask(stackup);
-            let mut anchors = c.anchors(engine.input.bounds.min, engine.input.rules.grid_nm);
+            let mut anchors = match c {
+                Copper::Track(t) if engine.measured_draft => vec![t.start, t.end],
+                _ => c.anchors(engine.input.bounds.min, engine.input.rules.grid_nm),
+            };
             if let Copper::Track(t) = c {
                 trace_taps(
                     t,

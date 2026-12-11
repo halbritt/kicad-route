@@ -1,0 +1,553 @@
+//! Connect copper islands from both ends on deterministic low-discrepancy samples.
+//! Search nodes retain their layer, parent and full continuous copper edge.
+mod displaced;
+mod elastic;
+mod launch;
+mod predicted_fill;
+use super::{Copper, Engine, Failure, PathEdge, PlacedViaKey, Point, ViaKind};
+use crate::model::Status;
+use crate::negotiate::{RouteUnitId, UnitSpec};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug)]
+struct Node {
+    p: Point,
+    layer: u8,
+    parent: Option<usize>,
+}
+struct Tree {
+    nodes: Vec<Node>,
+    keys: BTreeSet<(Point, u8)>,
+}
+impl Tree {
+    fn new(keys: BTreeSet<(Point, u8)>) -> Self {
+        Self {
+            nodes: keys
+                .iter()
+                .map(|&(p, layer)| Node {
+                    p,
+                    layer,
+                    parent: None,
+                })
+                .collect(),
+            keys,
+        }
+    }
+    fn push(
+        &mut self,
+        engine: &Engine,
+        p: Point,
+        layer: u8,
+        parent: usize,
+    ) -> Result<Option<usize>, Failure> {
+        engine
+            .work
+            .charge(1 + self.keys.len().max(1).ilog2() as u64)?;
+        if !self.keys.insert((p, layer)) {
+            return Ok(None);
+        }
+        let i = self.nodes.len();
+        self.nodes.push(Node {
+            p,
+            layer,
+            parent: Some(parent),
+        });
+        Ok(Some(i))
+    }
+    fn nearest(&self, engine: &Engine, p: Point, l: Option<u8>) -> Result<Option<usize>, Failure> {
+        engine.work.charge(self.nodes.len() as u64)?;
+        Ok(self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| l.is_none_or(|l| l == n.layer))
+            .min_by_key(|(_, n)| distance(n.p, p))
+            .map(|(i, _)| i))
+    }
+    // A nearer vertex behind a pin row must not hide a visible vertex
+    // approaching the same terminal from the other side.
+    fn neighbors(&self, engine: &Engine, p: Point, layer: u8) -> Result<Vec<usize>, Failure> {
+        engine.work.charge(self.nodes.len() as u64)?;
+        let mut sectors = [None; 8];
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.layer != layer {
+                continue;
+            }
+            let dx = node.p[0] - p[0];
+            let dy = node.p[1] - p[1];
+            let sector = (usize::from(dx < 0) << 2)
+                + (usize::from(dy < 0) << 1)
+                + usize::from(dx.abs() < dy.abs());
+            let key = (distance(node.p, p), i);
+            if sectors[sector].is_none_or(|k| key < k) {
+                sectors[sector] = Some(key)
+            }
+        }
+        let mut choices: Vec<_> = sectors.into_iter().flatten().collect();
+        engine
+            .work
+            .charge(choices.len() as u64 * (1 + choices.len().max(1).ilog2() as u64))?;
+        choices.sort_unstable();
+        Ok(choices.into_iter().map(|(_, i)| i).collect())
+    }
+    fn path(&self, engine: &Engine, mut i: usize, last: u8) -> Result<Vec<PathEdge>, Failure> {
+        let mut edges = Vec::new();
+        while let Some(j) = self.nodes[i].parent {
+            engine.work.charge(1)?;
+            let a = self.nodes[j];
+            let b = self.nodes[i];
+            edges.push(if a.layer == b.layer {
+                track(a.p, b.p, a.layer)
+            } else {
+                PathEdge::Via(PlacedViaKey {
+                    at: b.p,
+                    start_layer: 0,
+                    end_layer: last,
+                    kind: 0,
+                })
+            });
+            i = j;
+        }
+        engine.work.charge(edges.len() as u64)?;
+        edges.reverse();
+        Ok(edges)
+    }
+}
+fn track(start: Point, end: Point, layer: u8) -> PathEdge {
+    PathEdge::Track { start, end, layer }
+}
+fn distance(a: Point, b: Point) -> u64 {
+    let dx = a[0].abs_diff(b[0]);
+    let dy = a[1].abs_diff(b[1]);
+    dx.max(dy) + dx.min(dy) / 2
+}
+/// One coordinate of a deterministic Halton sequence.
+fn radical_inverse(mut k: u64, base: u64) -> f64 {
+    let mut x = 0.;
+    let mut scale = 1.;
+    while k > 0 {
+        scale /= base as f64;
+        x += scale * (k % base) as f64;
+        k /= base;
+    }
+    x
+}
+fn allowed_launch_space(engine: &Engine) -> usize {
+    // Two pads on either side, nine directions per pad and one node per layer.
+    4 * 9 * (1 + engine.layer_count())
+}
+fn terminal_groups(engine: &Engine, net: u32) -> Result<Vec<BTreeSet<(Point, u8)>>, Failure> {
+    let enabled = super::allowed_track_layers(engine, net)?;
+    let mut all = Vec::new();
+    let pitch = engine.input.rules.grid_nm;
+    let mut retained = 0usize;
+    for group in engine.components(net)? {
+        let mut e = BTreeSet::new();
+        for c in group {
+            let mask = c.layer_mask(engine.all_layers_slice());
+            engine.work.charge(1)?;
+            let mut pts = match c {
+                Copper::Pad(p) => {
+                    let center = p.copper_center();
+                    if !crate::geometry::point_in_pad(center, p) {
+                        continue;
+                    }
+                    vec![center]
+                }
+                Copper::Via(v) => vec![v.at],
+                // Stable, long straight traces can accept a branch at interior
+                // grid points even when their ends are obstructed.
+                Copper::Track(t) if !engine.has_multilayer_refill => {
+                    let mut landings = c.anchors(engine.input.bounds.min, pitch);
+                    let dx = t.end[0] - t.start[0];
+                    let dy = t.end[1] - t.start[1];
+                    if dx != 0 && dy != 0 {
+                        // Only exact integer-nanometre points on the segment are
+                        // terminal roots; off-centre rounded points can miss copper.
+                        let (mut n, mut rem) = (dx.abs(), dy.abs());
+                        while rem != 0 {
+                            let r = n % rem;
+                            n = rem;
+                            rem = r;
+                        }
+                        let span = dx.abs().max(dy.abs());
+                        let stride = (pitch / (span / n)).max(1);
+                        let steps = n / stride;
+                        if steps >= 4 {
+                            for k in [steps / 4, steps / 2, steps - (steps / 4)] {
+                                let h = k * stride;
+                                landings.push([t.start[0] + dx / n * h, t.start[1] + dy / n * h]);
+                            }
+                        }
+                    }
+                    landings
+                }
+                Copper::Track(t) => vec![
+                    t.start,
+                    t.end,
+                    [(t.start[0] + t.end[0]) / 2, (t.start[1] + t.end[1]) / 2],
+                ],
+                Copper::ZoneFill { poly, .. } => poly
+                    .outer
+                    .iter()
+                    .step_by((poly.outer.len() / 12).max(1))
+                    .copied()
+                    .collect(),
+                c => c.anchors(engine.input.bounds.min, pitch),
+            };
+            pts.dedup();
+            for (l, &ok) in enabled.iter().enumerate() {
+                if ok && mask & (1 << l) != 0 {
+                    for &p in &pts {
+                        engine.work.charge(1 + e.len().max(1).ilog2() as u64)?;
+                        if retained >= engine.input.limits.max_search_entries / 10 {
+                            return Ok(Vec::new());
+                        }
+                        if e.insert((p, l as u8)) {
+                            retained += 1;
+                        }
+                    }
+                }
+            }
+        }
+        all.push(e);
+    }
+    Ok(all)
+}
+fn connect(
+    engine: &Engine,
+    net: u32,
+    groups: &[BTreeSet<(Point, u8)>],
+    expanded: &mut u64,
+    limit: u64,
+    sequence_offset: u64,
+    round: u64,
+) -> Result<Option<Vec<PathEdge>>, Failure> {
+    let last = (engine.layer_count() - 1) as u8;
+    // A large, already wired power net can expose thousands of terminals.
+    // Skip the all-pairs census if it cannot fit in the remaining work share.
+    let mut earlier = 0u64;
+    let mut comparisons = 0u64;
+    for group in groups {
+        let count = group.len() as u64;
+        comparisons = comparisons.saturating_add(earlier.saturating_mul(count));
+        earlier = earlier.saturating_add(count);
+    }
+    if comparisons > engine.work.remaining() / 2 {
+        return Ok(None);
+    }
+    let mut minima = vec![None; groups.len()];
+    for (i, x) in groups.iter().enumerate() {
+        for (j, y) in groups.iter().enumerate().skip(i + 1) {
+            for &(p, l) in x {
+                engine.work.charge(y.len() as u64)?;
+                for &(q, m) in y {
+                    let cost = distance(p, q) + (l != m) as u64 * engine.input.rules.grid_nm as u64;
+                    let k = (cost, p, q, i);
+                    if minima[i].is_none_or(|v| k < v) {
+                        minima[i] = Some(k)
+                    }
+                    let k = (cost, q, p, j);
+                    if minima[j].is_none_or(|v| k < v) {
+                        minima[j] = Some(k)
+                    }
+                }
+            }
+        }
+    }
+    engine
+        .work
+        .charge(groups.len() as u64 * (1 + groups.len().max(1).ilog2() as u64))?;
+    let mut pairs: Vec<_> = minima.into_iter().flatten().collect();
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    pairs.sort_unstable();
+    let (_, a, b, i) = pairs[round as usize % pairs.len()];
+    // Roots, visited keys, predecessors, the two pending path buffers and
+    // candidate endpoints all count against the operation's storage limit.
+    let root_count = groups.iter().map(BTreeSet::len).sum::<usize>();
+    let max_nodes = engine
+        .input
+        .limits
+        .max_search_entries
+        .saturating_sub(groups.len())
+        / 10;
+    if root_count.saturating_add(allowed_launch_space(engine)) >= max_nodes {
+        return Ok(None);
+    }
+    // Copy the start set, order the opposing component roots into a new
+    // set, and materialize one tree node per distinct root.
+    let opposing = root_count - groups[i].len();
+    engine.work.charge(
+        root_count as u64
+            + groups[i].len() as u64
+            + opposing as u64 * (1 + opposing.max(1).ilog2() as u64),
+    )?;
+    let mut start = Tree::new(groups[i].clone());
+    let mut goal = Tree::new(
+        groups
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .flat_map(|(_, g)| g.iter().copied())
+            .collect(),
+    );
+    let launch_limit = expanded.saturating_add((limit - *expanded) / 3);
+    launch::launches(engine, net, &mut start, b, expanded, launch_limit)?;
+    launch::launches(engine, net, &mut goal, a, expanded, launch_limit)?;
+    let allowed = super::allowed_track_layers(engine, net)?;
+    let pitch = engine.input.rules.grid_nm;
+    let span = distance(a, b) as i64;
+    let width = engine
+        .effective_rules
+        .track_width_for(net, engine.layer_name(start.nodes[0].layer as usize))?;
+    let advance = (width + engine.effective_rules.net(net).clearance_nm).max(pitch);
+    // Alternate trees. Periodically aim at the opposite tree and sample a
+    // wider box so both direct connections and long detours are represented.
+    let mut k = 0;
+    while *expanded < limit {
+        engine.work.charge(1)?;
+        *expanded += 1;
+        k += 1;
+        let n = sequence_offset + k;
+        let (tree, opposite) = if k % 2 == 0 {
+            (&mut start, &goal)
+        } else {
+            (&mut goal, &start)
+        };
+        let margin = (span / 2).max(4 * advance) * if k % 5 == 0 { 3 } else { 1 };
+        let sample: Point = std::array::from_fn(|t| {
+            let lo = (a[t].min(b[t]) - margin).max(engine.input.bounds.min[t]);
+            let hi = (a[t].max(b[t]) + margin).min(engine.input.bounds.max[t]);
+            lo + ((hi - lo) as f64 * radical_inverse(n, [2, 3][t])) as i64
+        });
+        let face = (radical_inverse(n, 5) * allowed.len() as f64) as u8;
+        let from = match tree.nearest(engine, sample, Some(face))? {
+            Some(i) => i,
+            None => match tree.nearest(engine, sample, None)? {
+                Some(root) => root,
+                None => return Ok(None),
+            },
+        };
+        let base = tree.nodes[from];
+        let mut active = vec![from];
+        let mut q = sample;
+        if k % 3 == 0 {
+            if let Some(j) = opposite.nearest(engine, base.p, Some(base.layer))? {
+                q = opposite.nodes[j].p;
+            }
+        }
+        if q != base.p {
+            let target = if engine.legal_edge_on(net, base.layer as usize, base.p, q)? {
+                Some(q)
+            } else {
+                let length = distance(base.p, q);
+                let steps = (length / (advance as u64 / 2).max(1)).max(1);
+                let at = |j: u64| {
+                    std::array::from_fn(|t| {
+                        base.p[t]
+                            + ((i128::from(q[t] - base.p[t]) * i128::from(j)) / i128::from(steps))
+                                as i64
+                    })
+                };
+                let (mut lo, mut hi) = (0, steps);
+                while hi > lo + 1 {
+                    let mid = (hi + lo) / 2;
+                    if engine.legal_edge_on(net, base.layer as usize, base.p, at(mid))? {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                (lo > 0).then(|| at(if k % 4 == 1 { (lo + 1) / 2 } else { lo }))
+            };
+            if let Some(p) = target {
+                if let Some(j) = tree.push(engine, p, base.layer, from)? {
+                    active.insert(0, j);
+                }
+            }
+        }
+        let site = active[0];
+        let top = tree.nodes[site];
+        if last > 0
+            && !engine
+                .effective_rules
+                .disallow_via_on(net, engine.all_layers_slice())
+            && engine
+                .legal_via(net, top.p, 0, last as usize, ViaKind::Through, &[])?
+                .is_some()
+        {
+            for l in 0..=last {
+                if allowed[l as usize] && l != top.layer {
+                    if let Some(j) = tree.push(engine, top.p, l, site)? {
+                        active.push(j);
+                    }
+                }
+            }
+        }
+        for j in active {
+            let src = tree.nodes[j];
+            let mut visible = None;
+            for t in opposite.neighbors(engine, src.p, src.layer)? {
+                let dst = opposite.nodes[t];
+                if src.p == dst.p || engine.legal_edge_on(net, src.layer as usize, src.p, dst.p)? {
+                    visible = Some(t);
+                    break;
+                }
+            }
+            let Some(t) = visible else {
+                continue;
+            };
+            let dst = opposite.nodes[t];
+
+            let mut path = tree.path(engine, j, last)?;
+            if src.p != dst.p {
+                path.push(track(src.p, dst.p, src.layer));
+            }
+            path.extend(
+                opposite
+                    .path(engine, t, last)?
+                    .into_iter()
+                    .rev()
+                    .map(|edge| match edge {
+                        PathEdge::Track { start, end, layer } => track(end, start, layer),
+                        v => v,
+                    }),
+            );
+
+            if !path.is_empty() {
+                return simplify(engine, net, &path).map(Some);
+            }
+        }
+        if start.nodes.len() + goal.nodes.len() + engine.layer_count() + 1 >= max_nodes {
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+/// Pull each planar part of the tree path taut between its fixed vias.
+fn simplify(engine: &Engine, net: u32, path: &[PathEdge]) -> Result<Vec<PathEdge>, Failure> {
+    engine.work.charge(path.len() as u64)?;
+    let mut simple = Vec::new();
+    let mut pos = 0;
+    while pos < path.len() {
+        match path[pos] {
+            PathEdge::Via(_) => {
+                simple.push(path[pos]);
+                pos += 1;
+            }
+            PathEdge::Track { start, end, layer } => {
+                let mut j = pos + 1;
+                while j < path.len() && matches!(path[j],PathEdge::Track {layer:l,..} if layer==l) {
+                    j += 1;
+                }
+                let mut far = end;
+                let mut next = pos + 1;
+                for k in (pos + 1..j).rev() {
+                    let PathEdge::Track { end, .. } = path[k] else {
+                        unreachable!()
+                    };
+                    if end != start && engine.legal_edge_on(net, layer as usize, start, end)? {
+                        far = end;
+                        next = k + 1;
+                        break;
+                    }
+                }
+                simple.push(track(start, far, layer));
+                pos = next;
+            }
+        }
+    }
+    if engine.has_multilayer_refill {
+        elastic::shorten(engine, net, &mut simple)?;
+    }
+    Ok(simple)
+}
+
+pub(crate) fn solve(
+    engine: &mut Engine,
+    units: &[UnitSpec],
+    expanded: &mut u64,
+    limit: u64,
+) -> Result<(), Failure> {
+    let share = engine.surface_search_share.unwrap_or(0);
+    if share == 0 {
+        return Ok(());
+    }
+
+    // The first three passes grow the allowance from one third to one full
+    // per-join share. Later passes vary the source island and sample phase.
+    // A refill can split a single plane into several islands after a track
+    // moves. The exchange's component count certifies a gain only when all
+    // of the geometry used for that count stays fixed during the exchange.
+    let fixed_fills = !engine.input.zones.iter().any(|zone| zone.refillable);
+    for round in 0..12 {
+        let mut joins = 0;
+        if !fixed_fills && round == 6 && *expanded < limit {
+            let nets = units
+                .iter()
+                .filter_map(|unit| match unit.id {
+                    RouteUnitId::SingleNet(net) if unit.rippable_by_single => Some(net),
+                    _ => None,
+                })
+                .collect();
+            predicted_fill::stitch(engine, expanded, limit, &nets)?;
+        }
+        let round_start = *expanded;
+        // Include displaced traces in a joint repair after the inexpensive
+        // direct joins have had a turn. Keep the remaining search allowance
+        // available for nets outside the repair.
+        if fixed_fills && matches!(round, 3 | 6 | 9) && *expanded < limit {
+            let stop = *expanded + (limit - *expanded) / 3;
+            displaced::repair(engine, units, expanded, stop, round)?;
+        }
+
+        for u in units {
+            let RouteUnitId::SingleNet(net) = u.id else {
+                continue;
+            };
+            if !u.rippable_by_single {
+                continue;
+            }
+            let end = (*expanded + share * (1 + round.min(3)) / 3).min(limit);
+            loop {
+                if *expanded >= end {
+                    break;
+                }
+                let groups = terminal_groups(engine, net)?;
+                if groups.len() < 2 {
+                    break;
+                }
+                let n = groups.len();
+                let sequence_offset = net as u64 * 31 + round * 293 + joins * 7;
+                let Some(edges) =
+                    connect(engine, net, &groups, expanded, end, sequence_offset, round)?
+                else {
+                    break;
+                };
+                let result = engine
+                    .transaction(|tx| -> Result<(), Failure> {
+                        tx.engine.insert_edges(net, edges)?;
+                        if tx.engine.components(net)?.len() >= n {
+                            return Err(Failure::new(
+                                Status::Unroutable,
+                                "sample did not join two copper islands",
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .map_err(Failure::from);
+                match result {
+                    Ok(()) => joins += 1,
+                    Err(e) if e.status == Status::Unroutable => break,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if *expanded >= limit || round_start == *expanded {
+            break;
+        }
+    }
+    Ok(())
+}

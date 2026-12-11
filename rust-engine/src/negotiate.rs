@@ -710,6 +710,15 @@ impl<'a> TrialBudget<'a> {
         expanded: u64,
         frontier: Option<&BlockedFrontier>,
     ) -> Result<(), Failure> {
+        if let Some((state_limit, work_limit)) = engine.recovery_budget {
+            if expanded >= state_limit || engine.work.used() >= work_limit {
+                engine.recovery_due.set(true);
+                return Err(Failure::new(
+                    Status::WorkExhausted,
+                    "initial net search share exhausted",
+                ));
+            }
+        }
         if expanded < self.current_limit {
             return Ok(());
         }
@@ -2765,7 +2774,50 @@ pub fn solve_with_adapter(
     }
     let prev_prefer_higher_g = tx.engine.set_prefer_higher_g(units.len() > 1);
     let previous_share = tx.engine.surface_search_share.take();
-    let res = solve_with_adapter_units(tx, adapter, expanded, batch_limit, units);
+    // Preserve the normal route while it makes affordable progress. If a
+    // difficult unit consumes half the batch, distribute the remaining search
+    // across the open nets while retaining already committed branches.
+    let distribute = !tx.engine.measured_draft
+        && !tx.engine.measure_initial
+        && tx.engine.measured_repair.is_none()
+        && units.len() > 1
+        && adapter.as_single_ended().is_some()
+        && tx.engine.layer_count() > 1
+        && batch_limit.saturating_sub(*expanded) / 2 >= TRIAL_EXPANSION_CAP
+        && tx.engine.input.rules.same_net_hole_clearance_nm == 0
+        && !tx.engine.effective_rules.allow_blind_buried_vias
+        && !tx.engine.effective_rules.allow_microvias
+        && tx
+            .engine
+            .input
+            .routing_options
+            .as_ref()
+            .is_none_or(|o| o.bus.is_none())
+        && tx
+            .engine
+            .input
+            .pads
+            .iter()
+            .any(|p| p.net != 0 && p.drill.is_none());
+    let res = if distribute {
+        tx.engine.recovery_budget = Some((
+            *expanded + (batch_limit - *expanded) / 2,
+            tx.engine.work.used() + tx.engine.work.remaining() / 2,
+        ));
+        let first = solve_with_adapter_units(tx, adapter, expanded, batch_limit, &units, false);
+        tx.engine.recovery_budget = None;
+        if tx.engine.recovery_due.replace(false)
+            && first
+                .as_ref()
+                .is_err_and(|e| e.status == Status::WorkExhausted)
+        {
+            solve_with_adapter_units(tx, adapter, expanded, batch_limit, &units, true)
+        } else {
+            first
+        }
+    } else {
+        solve_with_adapter_units(tx, adapter, expanded, batch_limit, &units, false)
+    };
     tx.engine.surface_search_share = previous_share;
     tx.engine.set_prefer_higher_g(prev_prefer_higher_g);
     tx.engine.bus_plan.finish();
@@ -2777,7 +2829,8 @@ fn solve_with_adapter_units(
     adapter: &mut dyn RouteUnitAdapter,
     expanded: &mut u64,
     batch_limit: u64,
-    units: Vec<UnitSpec>,
+    units: &[UnitSpec],
+    recover: bool,
 ) -> Result<NegotiationStats, Failure> {
     let phase = tx.engine.measured_repair.unwrap_or("");
     if units.len() == 1 && matches!(phase, "power-region-search" | "stacked-scanlines") {
@@ -2865,10 +2918,9 @@ fn solve_with_adapter_units(
     if let Some(share) = tx
         .engine
         .surface_search_share
-        .filter(|_| tx.engine.measure_initial && adapter.as_single_ended().is_some())
+        .filter(|_| (recover || tx.engine.measure_initial) && adapter.as_single_ended().is_some())
     {
-        let start = *expanded;
-        for unit in &units {
+        for unit in units {
             let RouteUnitId::SingleNet(net) = unit.id else {
                 continue;
             };
@@ -2890,10 +2942,11 @@ fn solve_with_adapter_units(
                 Err(UnitRouteError::Fatal(e)) => return Err(e),
             }
         }
-        eprintln!("allocated pass {}..{}", start, *expanded);
     }
-    if tx.engine.measure_initial && adapter.as_single_ended().is_some() {
-        crate::search::sampling::solve(tx.engine, &units, expanded, batch_limit)?;
+    if recover {
+        crate::search::sampled_connections::solve(tx.engine, units, expanded, batch_limit)?;
+    } else if tx.engine.measure_initial && adapter.as_single_ended().is_some() {
+        crate::search::sampling::solve(tx.engine, units, expanded, batch_limit)?;
     }
     let mut max_ok_unit_exp: u64 = 0;
     let mut no_trial_cap: BTreeSet<RouteUnitId> = BTreeSet::new();
@@ -3211,7 +3264,7 @@ fn solve_with_adapter_units(
             e
         })?;
         if failed_units.is_empty() {
-            for u in &units {
+            for u in units {
                 let complete = adapter.is_unit_complete(tx.engine, u.id).map_err(|mut e| {
                     e.expanded_states = *expanded;
                     stats.history_cells_peak = history.peak_len();
@@ -3244,7 +3297,7 @@ fn solve_with_adapter_units(
         MAX_GLOBAL_PASSES.saturating_sub(backlog_passes_used.min(MAX_GLOBAL_PASSES - 1));
     for pass in 0..remaining_global {
         stats.global_passes = stats.global_passes.saturating_add(1);
-        let mut reordered = units.clone();
+        let mut reordered = units.to_vec();
         reordered.sort_by_key(|u| {
             (
                 u.priority_tier,
