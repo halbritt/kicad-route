@@ -141,7 +141,23 @@ fn terminal_groups(engine: &Engine, net: u32) -> Result<Vec<BTreeSet<(Point, u8)
     let mut all = Vec::new();
     let pitch = engine.input.rules.grid_nm;
     let mut retained = 0usize;
-    for group in engine.components(net)? {
+    let groups = engine.components(net)?;
+    let mut terminals = Vec::new();
+    if !engine.has_multilayer_refill {
+        for (g, items) in groups.iter().enumerate() {
+            for &item in items {
+                engine.work.charge(1)?;
+                let point = match item {
+                    Copper::Pad(p) => p.copper_center(),
+                    Copper::Via(v) => v.at,
+                    _ => continue,
+                };
+                terminals.push((g, item.layer_mask(engine.all_layers_slice()), point));
+            }
+        }
+        engine.work.search_storage(terminals.len())?;
+    }
+    for (group_id, group) in groups.into_iter().enumerate() {
         let mut e = BTreeSet::new();
         for c in group {
             let mask = c.layer_mask(engine.all_layers_slice());
@@ -161,15 +177,15 @@ fn terminal_groups(engine: &Engine, net: u32) -> Result<Vec<BTreeSet<(Point, u8)
                     let mut landings = c.anchors(engine.input.bounds.min, pitch);
                     let dx = t.end[0] - t.start[0];
                     let dy = t.end[1] - t.start[1];
+                    let (mut n, mut rem) = (dx.abs(), dy.abs());
+                    while rem != 0 {
+                        let r = n % rem;
+                        n = rem;
+                        rem = r;
+                    }
                     if dx != 0 && dy != 0 {
                         // Only exact integer-nanometre points on the segment are
                         // terminal roots; off-centre rounded points can miss copper.
-                        let (mut n, mut rem) = (dx.abs(), dy.abs());
-                        while rem != 0 {
-                            let r = n % rem;
-                            n = rem;
-                            rem = r;
-                        }
                         let span = dx.abs().max(dy.abs());
                         let stride = (pitch / (span / n)).max(1);
                         let steps = n / stride;
@@ -179,6 +195,35 @@ fn terminal_groups(engine: &Engine, net: u32) -> Result<Vec<BTreeSet<(Point, u8)
                                 landings.push([t.start[0] + dx / n * h, t.start[1] + dy / n * h]);
                             }
                         }
+                    }
+                    if n > 1 && dx.abs().max(dy.abs()) >= 4 * pitch {
+                        // An interior point nearest a terminal in a different
+                        // component provides a short T junction on existing copper.
+                        let vx = dx / n;
+                        let vy = dy / n;
+                        let denom =
+                            i128::from(vx) * i128::from(vx) + i128::from(vy) * i128::from(vy);
+                        let mut nearest = std::collections::BTreeMap::new();
+                        for &(g, layers, p) in &terminals {
+                            engine.work.charge(1)?;
+                            if g == group_id || layers & mask == 0 {
+                                continue;
+                            }
+                            let dot = i128::from(p[0] - t.start[0]) * i128::from(vx)
+                                + i128::from(p[1] - t.start[1]) * i128::from(vy);
+                            let k = (dot + denom / 2).div_euclid(denom);
+                            if k <= 0 || k >= i128::from(n) {
+                                continue;
+                            }
+                            let q = [t.start[0] + vx * k as i64, t.start[1] + vy * k as i64];
+                            let key = (distance(p, q), q);
+                            engine
+                                .work
+                                .charge(1 + nearest.len().max(1).ilog2() as u64)?;
+                            let best = nearest.entry(g).or_insert(key);
+                            *best = (*best).min(key);
+                        }
+                        landings.extend(nearest.into_values().map(|(_, q)| q));
                     }
                     landings
                 }
@@ -459,9 +504,9 @@ fn simplify(engine: &Engine, net: u32, path: &[PathEdge]) -> Result<Vec<PathEdge
             }
         }
     }
-    if engine.has_multilayer_refill {
-        elastic::shorten(engine, net, &mut simple)?;
-    }
+    // Release channel space before committing a sampled route. Each bend
+    // and any shared through-via must clear both adjacent track segments.
+    elastic::shorten(engine, net, &mut simple)?;
     Ok(simple)
 }
 

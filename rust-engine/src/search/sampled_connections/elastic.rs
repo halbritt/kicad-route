@@ -79,57 +79,77 @@ fn shorten_bend(
     Ok(last_legal)
 }
 pub(super) fn shorten(engine: &Engine, net: u32, path: &mut [PathEdge]) -> Result<(), Failure> {
-    for first in 0..path.len().saturating_sub(1) {
-        let PathEdge::Track {
-            start,
-            end: bend,
-            layer: first_layer,
-        } = path[first]
-        else {
-            continue;
-        };
-        let (second, via) = match path[first + 1] {
-            PathEdge::Track { .. } => (first + 1, None),
-            PathEdge::Via(v) if v.kind == 0 && v.at == bend && first + 2 < path.len() => {
-                (first + 2, Some(v))
-            }
-            _ => continue,
-        };
-        let PathEdge::Track {
-            start: next_start,
-            end,
-            layer: second_layer,
-        } = path[second]
-        else {
-            continue;
-        };
-        if next_start != bend || (via.is_none() && first_layer != second_layer) {
-            continue;
-        }
-        let landing = shorten_bend(
-            engine,
-            net,
-            start,
-            bend,
-            end,
-            first_layer,
-            second_layer,
-            via,
-        )?;
-        if landing != bend {
-            path[first] = PathEdge::Track {
-                start: start,
-                end: landing,
+    // Moving one bend changes the chord of its neighbor. Revisit adjacent
+    // bends from the opposite end while the fixed obstacles remain valid.
+    let passes = if engine.has_multilayer_refill {
+        1
+    } else {
+        path.len()
+    };
+    for pass in 0..passes {
+        let mut changed = false;
+        for index in 0..path.len().saturating_sub(1) {
+            engine.work.charge(1)?;
+            let first = if pass % 2 == 0 {
+                index
+            } else {
+                path.len() - 2 - index
+            };
+            let PathEdge::Track {
+                start,
+                end: bend,
                 layer: first_layer,
+            } = path[first]
+            else {
+                continue;
             };
-            path[second] = PathEdge::Track {
-                start: landing,
-                end: end,
+            let (second, via) = match path[first + 1] {
+                PathEdge::Track { .. } => (first + 1, None),
+                PathEdge::Via(v) if v.kind == 0 && v.at == bend && first + 2 < path.len() => {
+                    (first + 2, Some(v))
+                }
+                _ => continue,
+            };
+            let PathEdge::Track {
+                start: next_start,
+                end,
                 layer: second_layer,
+            } = path[second]
+            else {
+                continue;
             };
-            if let Some(v) = via {
-                path[first + 1] = PathEdge::Via(PlacedViaKey { at: landing, ..v });
+            if next_start != bend || (via.is_none() && first_layer != second_layer) {
+                continue;
             }
+            let landing = shorten_bend(
+                engine,
+                net,
+                start,
+                bend,
+                end,
+                first_layer,
+                second_layer,
+                via,
+            )?;
+            if landing != bend {
+                changed = true;
+                path[first] = PathEdge::Track {
+                    start: start,
+                    end: landing,
+                    layer: first_layer,
+                };
+                path[second] = PathEdge::Track {
+                    start: landing,
+                    end: end,
+                    layer: second_layer,
+                };
+                if let Some(v) = via {
+                    path[first + 1] = PathEdge::Via(PlacedViaKey { at: landing, ..v });
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
     Ok(())

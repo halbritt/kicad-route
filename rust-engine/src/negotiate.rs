@@ -2821,7 +2821,10 @@ pub fn solve_with_adapter(
     tx.engine.surface_search_share = previous_share;
     tx.engine.set_prefer_higher_g(prev_prefer_higher_g);
     tx.engine.bus_plan.finish();
-    res
+    res.map_err(|mut error| {
+        error.expanded_states = error.expanded_states.max(*expanded);
+        error
+    })
 }
 
 fn solve_with_adapter_units(
@@ -2944,7 +2947,23 @@ fn solve_with_adapter_units(
         }
     }
     if recover {
-        crate::search::sampled_connections::solve(tx.engine, units, expanded, batch_limit)?;
+        if tx.engine.input.zones.iter().any(|zone| zone.refillable) {
+            crate::search::sampled_connections::solve(tx.engine, units, expanded, batch_limit)?;
+        } else {
+            // Leave one per-unit work share for ordinary negotiation and its
+            // connectivity checks after attempting exchanges in fixed copper.
+            let full_work = tx.engine.work.limits.max_work;
+            let reserve = tx.engine.work.remaining() / (1 + units.len() as u64);
+            tx.engine.work.limits.max_work = full_work - reserve;
+            let sampled =
+                crate::search::sampled_connections::solve(tx.engine, units, expanded, batch_limit);
+            tx.engine.work.limits.max_work = full_work;
+            if let Err(e) = sampled {
+                if e.status != Status::WorkExhausted || reserve == 0 {
+                    return Err(e);
+                }
+            }
+        }
     } else if tx.engine.measure_initial && adapter.as_single_ended().is_some() {
         crate::search::sampling::solve(tx.engine, units, expanded, batch_limit)?;
     }
