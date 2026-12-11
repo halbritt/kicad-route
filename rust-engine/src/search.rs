@@ -466,7 +466,8 @@ pub(crate) fn join_open_components(
     history: Option<&crate::negotiate::CongestionHistory>,
     frontier: Option<&mut crate::negotiate::BlockedFrontier>,
 ) -> Result<Vec<PathEdge>, Failure> {
-    if !engine.measure_initial
+    if !engine.single_face_refill
+        && !engine.measure_initial
         && engine.measured_repair.is_none()
         && engine.layer_count() > 1
         && !engine.input.zones.is_empty()
@@ -1191,7 +1192,9 @@ fn component_starts(
             }
             let c_mask = c.layer_mask(stackup);
             let mut anchors = match c {
-                Copper::Track(t) if engine.measured_draft => vec![t.start, t.end],
+                Copper::Track(t) if engine.measured_draft || engine.single_face_refill => {
+                    vec![t.start, t.end]
+                }
                 _ => c.anchors(engine.input.bounds.min, engine.input.rules.grid_nm),
             };
             if let Copper::Track(t) = c {

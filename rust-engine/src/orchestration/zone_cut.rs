@@ -577,11 +577,5 @@ pub(super) fn change(
     })();
     *states += m.exp;
     *work += m.work;
-    eprintln!(
-        "zone-cut search used {} states {} work; candidate {}",
-        m.exp,
-        m.work,
-        result.as_ref().is_ok_and(|v| v.is_some())
-    );
     result.ok().flatten()
 }

@@ -167,6 +167,7 @@ enum StaticMaskOccupancy {
 
 pub struct BoardModel {
     measured_draft: bool,
+    single_face_refill: bool,
     has_multilayer_refill: bool,
     input: Input,
     jumper_groups: std::collections::BTreeMap<String, usize>,
@@ -590,6 +591,32 @@ impl BoardModel {
         {
             input.rules.grid_nm = grid;
         }
+        let mut first_fill = std::collections::BTreeMap::new();
+        let mut has_multilayer_refill = false;
+        let mut any_refilled_face = false;
+        for zone in input.zones.iter().filter(|zone| zone.refillable) {
+            work.charge(1 + zone.layer_fills.len() as u64)?;
+            for fill in zone
+                .layer_fills
+                .iter()
+                .filter(|fill| !fill.polygons.is_empty())
+            {
+                any_refilled_face = true;
+                let layer = first_fill.entry(zone.net).or_insert(fill.layer.as_str());
+                if *layer != fill.layer {
+                    has_multilayer_refill = true;
+                    break;
+                }
+            }
+            if has_multilayer_refill {
+                break;
+            }
+        }
+        // The native refill portfolio already controls one-sided pours.
+        // Static multi-net repair and interlayer stitching target fixed copper
+        // or a plane with occupied regions on more than one copper face.
+        let single_face_refill = any_refilled_face && !has_multilayer_refill;
+        let compact_fill_geometry = measured_draft || single_face_refill;
         let layer_names = input.active_layers();
         let layer_policy = layer_policy::ResolvedLayerPolicy::resolve(&input, &layer_names, &work)?;
         // All lower bounds and shortcuts use the same fixed-point via cost.
@@ -996,7 +1023,7 @@ impl BoardModel {
             &layer_names,
             &effective_rules,
             &work,
-            measured_draft,
+            compact_fill_geometry,
         )?;
         let mut per_layer_corridors: Vec<Vec<(u32, u32, CopperAabb, SpokeCorridorGeom)>> =
             vec![Vec::new(); layer_count];
@@ -1212,28 +1239,10 @@ impl BoardModel {
             ));
             (mask_spatial, static_copper)
         };
-        let mut first_fill = std::collections::BTreeMap::new();
-        let mut has_multilayer_refill = false;
-        for zone in input.zones.iter().filter(|zone| zone.refillable) {
-            work.charge(1 + zone.layer_fills.len() as u64)?;
-            for fill in zone
-                .layer_fills
-                .iter()
-                .filter(|fill| !fill.polygons.is_empty())
-            {
-                let layer = first_fill.entry(zone.net).or_insert(fill.layer.as_str());
-                if *layer != fill.layer {
-                    has_multilayer_refill = true;
-                    break;
-                }
-            }
-            if has_multilayer_refill {
-                break;
-            }
-        }
         let setup_work = work.used();
         Ok(Self {
             measured_draft,
+            single_face_refill,
             has_multilayer_refill,
             input,
             jumper_groups,

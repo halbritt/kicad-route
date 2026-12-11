@@ -2777,7 +2777,8 @@ pub fn solve_with_adapter(
     // Preserve the normal route while it makes affordable progress. If a
     // difficult unit consumes half the batch, distribute the remaining search
     // across the open nets while retaining already committed branches.
-    let distribute = !tx.engine.measured_draft
+    let distribute = !tx.engine.single_face_refill
+        && !tx.engine.measured_draft
         && !tx.engine.measure_initial
         && tx.engine.measured_repair.is_none()
         && units.len() > 1
