@@ -32,8 +32,11 @@ OBSERVER = '''        {
 def build(tree, out, cache, bench, timeout):
     with tempfile.TemporaryDirectory(prefix="observer-", dir=cache) as tmp:
         diagnostic = Path(tmp)
-        tracked = subprocess.check_output(["git", "-C", tree, "ls-files", "-z", "--", "rust-engine"],
-                                           timeout=30).decode().split("\0")
+        # route-native embeds the candidate revision's stock KiCad bridge at build time.
+        tracked = subprocess.check_output(
+            ["git", "-C", tree, "ls-files", "-z", "--", "rust-engine", "tools/rust_engine_kicad.py"],
+            timeout=30,
+        ).decode().split("\0")
         for name in filter(None, tracked):
             target = diagnostic / name
             target.parent.mkdir(parents=True, exist_ok=True)
