@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 if __package__:
     from . import rsi, rsi_eval as ev, rsi_frontier
@@ -150,7 +151,7 @@ class BoardRun:
                     return self.saved(cleaned, clean_metrics)
         return self.saved(checked, m) if improves(best["metrics"], m) else best
 
-    def trial(self, best, directory, action, multiplier=1):
+    def trial(self, best, directory, action, multiplier=1, *, remaining=None):
         directory.mkdir()
         native = directory / "native"
         native.mkdir()
@@ -175,6 +176,13 @@ class BoardRun:
         limits = options["--limits"]
         settings = rsi.read(limits)
         settings["max_work"] = self.budgets["work_limits"]["max_work"] * multiplier
+        if remaining is not None:
+            work, expansions, deadline = remaining
+            timeout_ms = min(timeout_ms, int((deadline - time.monotonic()) * 1000))
+            if timeout_ms < 1 or work < 1 or expansions < 1:
+                raise TimeoutError("continuation allowance exhausted during staging")
+            settings["max_work"] = min(settings["max_work"], work)
+            args[arg] = str(min(int(args[arg]), expansions))
         rsi.write(limits, settings)
         frozen[src], frozen[limits] = ev._sha(src), ev._sha(limits)
         routed = native / "routed" / src.name
@@ -190,6 +198,7 @@ class BoardRun:
             raise RuntimeError("native trial changed staged board or rules")
         m = ev._native_result(op, process, src, req, routed, self.build["engine_sha256"], options)
         board = routed if m["complete"] else None
+        replay_start = time.monotonic()
         observer = self.artifacts / "frontier-build/observer"
         if board is None and m["status"] in ("work_exhausted", "budget_exhausted") and observer.is_file():
             board, why = rsi_frontier.replay(tree, observer, directory, m, timeout_ms / 1000 + 30, self.bench)
@@ -197,8 +206,10 @@ class BoardRun:
                 raise RuntimeError(why)
         m["replay_work"] = m["work"] if board is not None and not m["complete"] else 0
         m["replay_expansions"] = m["expansions"] if m["replay_work"] else 0
+        grade_start = time.monotonic()
         result = self.consider(best, board, directory / "decision") if board else best
-        note = {**m, "net": requested, "removed": removed, "budget_work": settings["max_work"],
+        note = {**m, "replay_s": grade_start - replay_start, "grade_s": time.monotonic() - grade_start,
+                "net": requested, "removed": removed, "budget_work": settings["max_work"],
                 "budget_expansions": int(args[arg]), "timeout_ms": timeout_ms,
                 "changed": result is not best, "best": metric_summary(result["metrics"])}
         rsi.write(directory / "trial.json", note)
@@ -206,7 +217,7 @@ class BoardRun:
 
 
 def cost(native):
-    return {key: native.get(key) for key in ("status", "work", "expansions", "elapsed_ms", "replay_work", "replay_expansions")}
+    return {key: native.get(key) for key in ("status", "work", "expansions", "elapsed_ms", "replay_work", "replay_expansions", "replay_s", "grade_s")}
 
 
 def paired(run, metric, original, initial, directory):
