@@ -14,6 +14,8 @@ use std::{
 };
 
 mod covered_terminal;
+#[cfg(any(test, feature = "blocker-experiment"))]
+mod local_query;
 mod restored_branches;
 
 const BASE_CONTEST_INC: u64 = 4;
@@ -1489,6 +1491,10 @@ fn analyze_blockers_with_lookup(
         return Ok(Vec::new());
     }
 
+    // Filtering is downstream of the metered oracle. Preserve all exact
+    // checks (including via masks and mask groups) and candidate order.
+    #[cfg(feature = "blocker-experiment")]
+    let grid = local_query::Grid::build(grid_nm, &layer_tracks, &gen_vias);
     let mut scores: BTreeMap<RouteUnitId, BlockerScore> = BTreeMap::new();
     let mut mask_group_nets_cache: BTreeMap<(usize, usize), Vec<u32>> = BTreeMap::new();
     let mut hit_groups_buf: Vec<usize> = Vec::new();
@@ -1585,7 +1591,10 @@ fn analyze_blockers_with_lookup(
                 if let Some(p_track_box) =
                     SweptAabb::swept(a, b, width_nm, rules.max_pair_clearance_nm).clamp_i64()
                 {
-                    for &(t_box, other_net, t) in &layer_tracks[l_idx] {
+                    let tracks = &layer_tracks[l_idx];
+                    #[cfg(feature = "blocker-experiment")]
+                    let tracks = local_query::candidates(grid.as_ref(), l_idx, p_track_box, tracks);
+                    for &(t_box, other_net, t) in tracks {
                         if !t_box.overlaps(p_track_box) {
                             continue;
                         }
@@ -1615,7 +1624,11 @@ fn analyze_blockers_with_lookup(
                 {
                     let layer_bit = 1u32 << l_idx;
                     let layer_slice = std::slice::from_ref(layer_name);
-                    for (v_box, via, v_mask) in &gen_vias {
+                    let vias = &gen_vias;
+                    #[cfg(feature = "blocker-experiment")]
+                    let vias =
+                        local_query::candidates(grid.as_ref(), local_query::VIAS, p_via_box, vias);
+                    for (v_box, via, v_mask) in vias {
                         if (*v_mask & layer_bit) == 0 || !v_box.overlaps(p_via_box) {
                             continue;
                         }
@@ -1689,7 +1702,10 @@ fn analyze_blockers_with_lookup(
                 for l_idx in s_lo..=s_hi {
                     let layer_name = &stackup[l_idx];
                     let layer_slice = std::slice::from_ref(layer_name);
-                    for &(t_box, other_net, t) in &layer_tracks[l_idx] {
+                    let tracks = &layer_tracks[l_idx];
+                    #[cfg(feature = "blocker-experiment")]
+                    let tracks = local_query::candidates(grid.as_ref(), l_idx, p_via_box, tracks);
+                    for &(t_box, other_net, t) in tracks {
                         if !t_box.overlaps(p_via_box) {
                             continue;
                         }
@@ -1728,7 +1744,11 @@ fn analyze_blockers_with_lookup(
                     }
                 }
                 let span_mask_q = crate::components::span_mask(s_lo, s_hi);
-                for (v_box, via, v_mask) in &gen_vias {
+                let vias = &gen_vias;
+                #[cfg(feature = "blocker-experiment")]
+                let vias =
+                    local_query::candidates(grid.as_ref(), local_query::VIAS, p_via_box, vias);
+                for (v_box, via, v_mask) in vias {
                     if (span_mask_q & *v_mask) == 0 || !v_box.overlaps(p_via_box) {
                         continue;
                     }
