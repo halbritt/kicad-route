@@ -1,10 +1,11 @@
 # Congestion recovery experiment
 
-**Decision.** Keep the current policy. Discounting a victim's own recent
-footprint or withholding raw probe penalties improved some intermediate
-checkpoints. Combining the changes also increased opens on other boards.
-None of the six baseline-arm controls that failed native refill became a
-clean board.
+**Decision.** Keep the default and test victim suspension on a wider panel.
+Discounting a victim's own recent footprint or withholding raw probe
+penalties improved some intermediate checkpoints.
+Combining the changes also increased opens on other boards.
+None of the six failing single-arm controls became a clean board. The native
+portfolio shortened two independently passing layouts using suspension.
 
 ## Protocol
 
@@ -87,3 +88,86 @@ expansions. Only retention leaves a priced conflict cell after rollback.
 A separate fixed-pad and movable-track fixture checks that a legal escape
 remains available. Saturation and overlapping owners are covered by an exact
 price test.
+
+## Eight-arm native portfolio
+
+**Victim suspension merits a wider controlled comparison.** Case D and a
+second independent passing layout H both used less track with suspension.
+D also used one fewer via. This is a physical change in published boards,
+separate from the intermediate grades above. The other pricing changes saved
+more vias on D but added two vias on H. The default remains unchanged.
+
+The first 39 native operations covered A–G and H. Each used the same
+diagnostic release, eight portfolio threads, the original rules,
+`--protect existing`, 100,000 expansions and 100,000,000 work. The eight
+trace-off and trace-on controls matched in request hash, status, winning arm,
+counters, published PCB hash when available and independent grade. All 248
+arm traces reconciled their exclusive stage charges to their own totals and
+stayed within the trace limits. On both exhaustion modes the selected arm's
+totals matched the native ledger. A repaired winner can have additional
+charges after the arm returns.
+
+Each published cell below shows vias / track length in mm. KiCad 10.0.8
+independently refilled each output with zero opens, zero introduced errors
+and matching footprint geometry.
+
+| Case | Control | Movable | Suspend | Both | Retain |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C | 14 / 547.84 | 14 / 547.84 | 14 / 547.84 | 14 / 547.84 | 14 / 547.84 |
+| D | 70 / 1,723.02 | 63 / 1,699.09 | 69 / 1,704.01 | 62 / 1,699.51 | 70 / 1,723.02 |
+| H | 39 / 512.59 | 41 / 506.89 | 39 / 509.70 | 41 / 505.46 | 39 / 512.59 |
+
+Retention applied at least one increment in a portfolio arm on seven of the
+eight cases. The maximum observed in any one history was 64 updates on six
+cases, 22 on C and zero on H. Retention did not change the final native
+status, counters or available board hashes on this panel.
+
+For the H control, the selected alternate consumed 19,369,805 work and
+27,171 expansions. Publication after repair recorded 22,032,252 work and
+27,179 expansions. Native validation intervals totaled 2,344 ms and recorded
+refill repair took 261 ms. Independent refill grading took another 1,004 ms.
+The corresponding D control recorded 3,589 ms for native validation, 3,641
+ms for repair and 1,255 ms for independent grading. Native intervals may
+overlap.
+
+## Suspension repeats
+
+A second suspension run on each of D and H reproduced the published PCB
+hash, request hash, all eight arm traces, winner, counters and independent
+refill grade. Both the control and suspension selected `via_bias_half` on
+each layout. D saved 19.01 mm and one via. H saved 2.89 mm with no via
+change. The native charges fell in both cases.
+
+| Request SHA-256 prefix | Control work / expansions | Suspension work / expansions |
+| --- | ---: | ---: |
+| D · `53effee53e11` | 61,581,689 / 74,025 | 59,331,994 / 70,555 |
+| H · `81bce51ef330` | 22,032,252 / 27,179 | 21,123,659 / 25,924 |
+
+Fourteen additional operations completed a paired comparison of eleven
+visible layouts, including three additional controls. All 112 additional
+traces reconciled to the per-arm budgets. The repeats on C and G also
+matched their first suspension runs exactly. Each policy passed the same
+three layouts with zero new errors or opens. C published an identical
+board. Of the remaining eight, two stayed unroutable, five exhausted the
+expansion budget in both runs and G moved from work to expansion exhaustion.
+No failed control became a pass. These are development results only.
+
+## Reproduction
+
+Build one release with `--features congestion-experiment`, which includes
+tracing. Use a fresh output directory and the same staged board, project
+and rule files per run. From that directory, pass the following command
+to the lab isolation wrapper. Use absolute paths and remove the
+`KICAD_ROUTE_CONGESTION` assignment for the control. The wrapper clears
+inherited variables.
+
+```sh
+/usr/bin/env KICAD_ROUTE_TRACE=1 KICAD_ROUTE_CONGESTION=suspend \
+  "$engine" route-native "$source" "$routed" \
+  --operation-result "$operation" --save-request "$request" \
+  --native-bridge "$tree/tools/rust_engine_kicad.py" --python /usr/bin/python3 \
+  --timeout-ms 900000 --threads 8 --protect existing
+```
+
+Verify request identity before comparing outputs. Grade the published
+board independently with original sidecars and `kicad-cli pcb drc --refill-zones`.
