@@ -13,6 +13,20 @@ pub(super) enum Measured {
     Connected(Output),
 }
 
+// A face is present only when the source actually has copper there.
+// The experiment broadens the trigger, never the existing repair allowance.
+fn eligible(
+    layers: usize,
+    filtered: bool,
+    faces: &BTreeMap<u32, BTreeSet<String>>,
+    include_dual_only: bool,
+) -> bool {
+    layers == 2
+        && !filtered
+        && faces.values().any(|s| s.len() == 2)
+        && (include_dual_only || faces.values().any(|s| s.len() == 1))
+}
+
 pub(super) fn initial(
     bytes: &[u8],
     stage: &Path,
@@ -32,14 +46,15 @@ pub(super) fn initial(
             faces.entry(zone.net).or_default().insert(f.layer.clone());
         }
     }
-    if original.layers.len() != 2
-        || !faces.values().any(|s| s.len() == 2)
-        || !faces.values().any(|s| s.len() == 1)
-        || original
+    if !eligible(
+        original.layers.len(),
+        original
             .routing_options
             .as_ref()
-            .is_some_and(|o| !o.net_filters.is_empty())
-    {
+            .is_some_and(|o| !o.net_filters.is_empty()),
+        &faces,
+        cfg!(feature = "refill-experiment"),
+    ) {
         return Ok(None);
     }
     let source = &original.source_id;
@@ -629,4 +644,28 @@ pub(super) fn initial(
         r.work_used = work;
     }
     Ok(Some(Measured::Disconnected(summary)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_trigger_adds_only_unfiltered_dual_face_planes() {
+        let front = BTreeSet::from(["F.Cu".to_owned()]);
+        let both = BTreeSet::from(["F.Cu".to_owned(), "B.Cu".to_owned()]);
+        let single = BTreeMap::from([(1, front.clone())]);
+        let double = BTreeMap::from([(1, both.clone())]);
+        let mixed = BTreeMap::from([(1, front), (2, both)]);
+        for enabled in [false, true] {
+            assert!(!eligible(2, false, &BTreeMap::new(), enabled));
+            assert!(!eligible(2, false, &single, enabled));
+            assert_eq!(eligible(2, false, &double, enabled), enabled);
+            assert!(eligible(2, false, &mixed, enabled));
+            for planes in [&single, &double, &mixed] {
+                assert!(!eligible(2, true, planes, enabled));
+                assert!(!eligible(4, false, planes, enabled));
+            }
+        }
+    }
 }

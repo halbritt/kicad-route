@@ -8,8 +8,67 @@ pub(super) struct RefilledCopper {
     pub(super) zones: BTreeMap<String, Vec<ZoneLayerFill>>,
     pub(super) teardrops: Vec<CopperGraphic>,
     pub(super) introduced_violations: usize,
+    #[serde(skip)]
+    pub(super) native_detail: Option<String>,
     #[serde(default)]
     pub(super) thermal_contacts: std::collections::BTreeSet<(String, String)>,
+}
+
+/// Keep repeated KiCad markers distinct even when a zone's UUID and position
+/// are identical. Bound both class and item samples, never the validation diff.
+pub(super) fn diagnostic(introduced: &BTreeMap<String, usize>, opens: usize) -> String {
+    const LIMIT: usize = 8;
+    let mut classes = BTreeMap::<(String, String), usize>::new();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut other = 0;
+    for (key, count) in introduced {
+        let finding: serde_json::Value = serde_json::from_str(key).unwrap_or_default();
+        let label = |field: &str| {
+            finding[field]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+                .unwrap_or("unknown")
+                .to_owned()
+        };
+        let class = (label("type"), label("severity"));
+        if classes.len() < LIMIT || classes.contains_key(&class) {
+            *classes.entry(class).or_default() += count;
+        } else {
+            other += count;
+        }
+        if let Some(items) = finding["items"].as_array() {
+            for item in items {
+                if ids.len() >= LIMIT {
+                    break;
+                }
+                if let Some(id) = item["uuid"]
+                    .as_str()
+                    .filter(|id| crate::model::canonical_uuid(id))
+                {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    let mut parts = classes
+        .into_iter()
+        .map(|((kind, severity), n)| format!("{kind} ({n}) {severity}"))
+        .collect::<Vec<_>>();
+    if other != 0 {
+        parts.push(format!("other ({other})"));
+    }
+    parts.push(format!("{opens} opens"));
+    if !ids.is_empty() {
+        parts.push(format!(
+            "item sample {}",
+            ids.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    parts.join(", ")
 }
 
 /// Rejoin components on the measured fill. Previous edits become fixed copper in
@@ -35,8 +94,12 @@ pub(super) fn repair_with_threads(
         return Err((
             OperationStatus::NativeValidationFailed,
             format!(
-                "native refill reports {} new DRC violations",
-                copper.introduced_violations
+                "native refill reports {} new DRC violations{}",
+                copper.introduced_violations,
+                copper
+                    .native_detail
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default()
             ),
         ));
     }
@@ -119,6 +182,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_refill_keeps_multiplicity_severity_and_bounded_item_evidence() {
+        let mut introduced = BTreeMap::new();
+        for i in 0..20 {
+            let finding = serde_json::json!({
+                "type": format!("isolated_copper_{i:02}"),
+                "severity": "warning",
+                "items": [{"uuid": format!("12345678-1234-4321-8000-{i:012}")}],
+            });
+            introduced.insert(finding.to_string(), 5);
+        }
+        let detail = diagnostic(&introduced, 7);
+        assert!(detail.contains("isolated_copper_00 (5) warning"));
+        assert!(detail.contains("other (60), 7 opens"));
+        assert_eq!(detail.matches("12345678-").count(), 8);
+    }
+
+    #[test]
     fn repair_uses_only_unspent_expansions_and_work() {
         let fixture = include_bytes!("../../tests/fixtures/multiterminal-native-two-nets.json");
         for (expansions, work, expected) in [
@@ -146,6 +226,7 @@ mod tests {
                 zones: BTreeMap::new(),
                 teardrops: vec![],
                 introduced_violations: 0,
+                native_detail: None,
                 thermal_contacts: Default::default(),
             };
             let (status, _) = repair(
