@@ -3638,6 +3638,7 @@ fn build_refilled_copper(
         zones: data.zones,
         teardrops: data.teardrops,
         introduced_violations: nonthermal_count,
+        native_detail: (nonthermal_count > 0).then(|| refill::diagnostic(introduced, opens.len())),
         thermal_contacts,
     }))
 }
@@ -3789,6 +3790,20 @@ fn try_adopt_portfolio_alternate(
                 Err(FormatError::NativeValidation(m))
                     if m.contains("still has ") || m.contains("still reports open connections on selected nets")
             );
+            // A rejected alternate has its own native grade. Preserve the
+            // evidence before cleanup, including attempts that enter repair.
+            if !introduced.is_empty() || conn_res.is_err() {
+                push_failed_phase(
+                    result,
+                    "native_alternate_drc",
+                    t_alt.elapsed(),
+                    format!(
+                        "{alt_name} attempt {sub_attempt}, {}",
+                        refill::diagnostic(&introduced, after_report.unconnected_items.len())
+                    ),
+                    None,
+                );
+            }
             if request_alt_refill
                 && ((is_selected_open && !after_report.unconnected_items.is_empty())
                     || (conn_res.is_ok() && !introduced.is_empty()))
@@ -4468,19 +4483,7 @@ fn run_rust_apply_validate(
                 let (st, msg) = format_error_to_op_status(err);
                 Some((st, msg, Some(after_child.clone())))
             } else if !introduced.is_empty() {
-                let mut by_type: BTreeMap<String, usize> = BTreeMap::new();
-                for (finding, count) in &introduced {
-                    let kind = serde_json::from_str::<serde_json::Value>(finding)
-                        .ok()
-                        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
-                        .unwrap_or_else(|| "unknown".to_owned());
-                    *by_type.entry(kind).or_insert(0) += count;
-                }
-                let summary = by_type
-                    .into_iter()
-                    .map(|(k, c)| format!("{k} ({c})"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let summary = refill::diagnostic(&introduced, after_report.unconnected_items.len());
                 Some((
                     OperationStatus::NativeValidationFailed,
                     format!("candidate introduces native DRC violations: {summary}"),
