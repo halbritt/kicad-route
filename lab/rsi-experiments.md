@@ -46,3 +46,25 @@ Two runs of revision `6052facfc2d38fd2eb495bf018ef05bb58522dfd` reproduced each 
 | TIGARD | Fresh | 17 | 149 | 1760.05 |
 
 TIGARD used 11,398,712 work and 32,747 expansions in 15.58 and 12.61 seconds. ESP32 used 52,368,791 work and all 100,000 expansions in 11.87 and 10.56 seconds. First-run grading took 3.73 and 2.25 seconds respectively. Only ESP32 needed diagnostic replay, with 39,277,159 replay work in 1.43 seconds. Retain the partial result as a research finding only. The original-input comparisons do not support a promotion.
+
+
+## Retrospective comparison coverage
+
+Across the 40 measured candidates from iterations 64 through 295, one lacked an expected partial grade. Twelve checkpoint comparisons differed between actual parent and incumbent. The retained research reference differed from the actual parent on 21 starts. Nineteen candidates had complete cached, policy-matched repair comparisons against both parent and retained reference. Six of these produced different repair vetoes. The remaining 21 lack the paired evidence for that comparison. No missing arm is inferred from the other arm.
+
+With the visible six cases in the measured snapshot, 100 simulated slots, a quota failure on every fifth attempt, reversed ordering and ledger reload on every step, both parents saw all six targets. The 80 served calls divided into 60 research and 20 incumbent starts. This checks schedule coverage only. The selector, observer, scheduling and correction policies each require a separate matched physical comparison before adoption.
+
+## Local conflict probes
+
+Run `python3 -B -m lab.rsi_conflicts PARENT_JSON CANDIDATE_JSON BENCH_DIR NEW_OUTPUT DEVELOPMENT_NAME --size 4` under host admission, using trusted local archives. Repeat with size 16 and a different output directory. The parent checkpoint selects a net with the most remaining gaps, then neighboring nets by pad distance to its unconnected endpoints. Filters must be literal and unambiguous. The same scope runs on both binaries, against the original, unmodified project. The study is separate from the evaluator so it cannot grant credit or veto a candidate.
+
+From the 40 historical comparisons select the most recent occurrence per family and available outcome class. These were 287 (ESP32 tie and TIGARD regression), 277 (TIGARD tie) and 274 (both gained). Outcomes here are whole-request **checkpoint** opens and errors, with native refill and geometry. These were exhausted requests, so the data do not establish sensitivity to a successful completion.
+
+| Scope | Ties | Ungraded pairs | Scope mismatch | Missed gains among graded pairs | Missed losses among graded pairs |
+|---|---:|---:|---:|---:|---:|
+| Existing 4 | 5 | 0 | 0 | 2 | 1 |
+| Local 4 | 5 | 0 | 0 | 2 | 1 |
+| Existing 16 | 3 | 2 | 0 | 1 | 1 |
+| Local 16 | 2 | 3 | 0 | 0 | 1 |
+
+The two ungraded legacy scopes include one gain. The three ungraded local scopes include both gains. Across 20 calls per method, archived native wall time was 46.30 s and the new run took 63.60 s (89.06 s including staging and grading). These times are from different runs under different load. Keep local probes diagnostic only.
