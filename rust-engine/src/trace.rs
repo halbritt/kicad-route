@@ -53,6 +53,9 @@ struct Event {
     stage: &'static str,
     unit: Option<RouteUnitId>,
     groups: usize,
+    #[cfg(feature = "congestion-experiment")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<crate::negotiate::congestion_experiment::Snapshot>,
     starting_work: u64,
     starting_expansions: u64,
     inclusive: Charges,
@@ -70,6 +73,8 @@ struct Frame {
     stage: &'static str,
     unit: Option<RouteUnitId>,
     groups: usize,
+    #[cfg(feature = "congestion-experiment")]
+    history: Option<crate::negotiate::congestion_experiment::Snapshot>,
     start: Charges,
     children: Charges,
 }
@@ -115,6 +120,21 @@ impl WorkBudget {
     pub(crate) fn observe(&self, cost: Cost) -> Scope<'_> {
         Scope(self, cost, self.used())
     }
+    #[cfg(feature = "congestion-experiment")]
+    pub(crate) fn history_snapshot(
+        &self,
+        history: crate::negotiate::congestion_experiment::Snapshot,
+    ) {
+        if let Some(frame) = self
+            .trace
+            .0
+            .borrow_mut()
+            .as_mut()
+            .and_then(|l| l.stack.last_mut())
+        {
+            frame.history = Some(history);
+        }
+    }
     pub(crate) fn start_trace(&self) {
         if std::env::var_os("KICAD_ROUTE_TRACE").as_deref() == Some("1".as_ref()) {
             self.trace.0.replace(Some(Box::default()));
@@ -139,6 +159,8 @@ impl WorkBudget {
                 stage,
                 unit,
                 groups,
+                #[cfg(feature = "congestion-experiment")]
+                history: None,
                 start: Charges {
                     work: self.used(),
                     expansions: expanded,
@@ -187,6 +209,8 @@ impl WorkBudget {
                 stage: frame.stage,
                 unit: frame.unit,
                 groups: frame.groups,
+                #[cfg(feature = "congestion-experiment")]
+                history: frame.history,
                 starting_work: frame.start.work,
                 starting_expansions: frame.start.expansions,
                 inclusive,

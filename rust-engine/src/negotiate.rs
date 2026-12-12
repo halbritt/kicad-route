@@ -13,6 +13,8 @@ use std::{
     ops::ControlFlow,
 };
 
+#[cfg(feature = "congestion-experiment")]
+pub(crate) mod congestion_experiment;
 mod covered_terminal;
 #[cfg(any(test, feature = "blocker-experiment"))]
 mod local_query;
@@ -202,6 +204,8 @@ struct HistoryCheckpoint {
 
 #[derive(Clone, Debug)]
 pub struct CongestionHistory {
+    #[cfg(feature = "congestion-experiment")]
+    experiment: congestion_experiment::Experiment,
     cells: BTreeMap<(u8, i64, i64), u64>,
     eviction_index: BTreeSet<(u64, u8, i64, i64)>,
     peak_cells: usize,
@@ -222,6 +226,8 @@ impl CongestionHistory {
 
     pub fn with_weight_mul(weight_mul: u64) -> Self {
         Self {
+            #[cfg(feature = "congestion-experiment")]
+            experiment: congestion_experiment::Experiment::configured(),
             cells: BTreeMap::new(),
             eviction_index: BTreeSet::new(),
             peak_cells: 0,
@@ -279,12 +285,20 @@ impl CongestionHistory {
         self.evictions = ckpt.evictions;
     }
 
+    #[inline]
+    fn effective_weight(&self, key: (u8, i64, i64)) -> u64 {
+        let weight = self.cells.get(&key).copied().unwrap_or(0);
+        #[cfg(feature = "congestion-experiment")]
+        let weight = self.experiment.effective(key, weight);
+        weight
+    }
+
     pub fn step_penalty(&self, layer: u8, pt: Point, bounds_min: Point, grid_nm: i64) -> u64 {
         if self.cells.is_empty() {
             return 0;
         }
         let (cx, cy) = cell_coord(pt, bounds_min, grid_nm);
-        self.cells.get(&(layer, cx, cy)).copied().unwrap_or(0)
+        self.effective_weight((layer, cx, cy))
     }
 
     /// An axial or 45-degree track can only charge cells containing an
@@ -309,6 +323,8 @@ impl CongestionHistory {
             .range((layer, ax.min(bx), *ys.start())..=(layer, ax.max(bx), *ys.end()))
         {
             engine.charge_work(1)?;
+            #[cfg(feature = "congestion-experiment")]
+            let weight = self.experiment.effective((layer, x, y), weight);
             if weight == 0 || !ys.contains(&y) {
                 continue;
             }
@@ -355,7 +371,7 @@ impl CongestionHistory {
             let (x, y) = cell_coord(point, origin, grid);
             [x, y]
         };
-        let weight = |p: Point| self.cells.get(&(layer, p[0], p[1])).copied().unwrap_or(0);
+        let weight = |p: Point| self.effective_weight((layer, p[0], p[1]));
         let mut previous = from;
         let mut at = cell(from);
         let mut distance = 0;
@@ -403,7 +419,7 @@ impl CongestionHistory {
         let hi = start_layer.max(end_layer);
         let mut total = 0u64;
         for layer in lo..=hi {
-            total = total.saturating_add(self.cells.get(&(layer, cx, cy)).copied().unwrap_or(0));
+            total = total.saturating_add(self.effective_weight((layer, cx, cy)));
         }
         total
     }
@@ -436,6 +452,8 @@ impl CongestionHistory {
                         c.undo.push((key, Some(old_w)));
                     }
                 }
+                #[cfg(feature = "congestion-experiment")]
+                self.experiment.increment(key, new_w - old_w);
                 self.cells.insert(key, new_w);
                 let removed = self.eviction_index.remove(&(old_w, key.0, key.1, key.2));
                 debug_assert!(removed);
@@ -452,6 +470,8 @@ impl CongestionHistory {
                         c.undo.push((evict_key, Some(evict_w)));
                     }
                 }
+                #[cfg(feature = "congestion-experiment")]
+                self.experiment.evict(evict_key);
                 let removed = self.cells.remove(&evict_key);
                 debug_assert_eq!(removed, Some(evict_w));
                 self.evictions = self.evictions.saturating_add(1);
@@ -463,6 +483,8 @@ impl CongestionHistory {
                 c.undo.push((key, None));
             }
         }
+        #[cfg(feature = "congestion-experiment")]
+        self.experiment.increment(key, init_w);
         self.cells.insert(key, init_w);
         self.eviction_index.insert((init_w, key.0, key.1, key.2));
         self.peak_cells = self.peak_cells.max(self.cells.len());
@@ -471,6 +493,21 @@ impl CongestionHistory {
 }
 
 impl CongestionHistory {
+    fn stamp_probe_logged(
+        &mut self,
+        key: (u8, i64, i64),
+        engine: &Engine,
+        ckpt: Option<&mut HistoryCheckpoint>,
+    ) -> Result<(), Failure> {
+        // Still pay for every raw probe considered in the movable-only arm.
+        // Exact contested cells and confirmed victim footprints are distinct.
+        #[cfg(feature = "congestion-experiment")]
+        if self.experiment.withhold_raw_probe() {
+            return engine.charge_work(1);
+        }
+        self.add_weight_logged(key, FRONTIER_INC, engine, ckpt)
+    }
+
     fn stamp_frontier_logged(
         &mut self,
         frontier: &BlockedFrontier,
@@ -490,17 +527,15 @@ impl CongestionHistory {
                     let c_a = cell_coord(a, bounds_min, grid_nm);
                     let c_b = cell_coord(b, bounds_min, grid_nm);
                     if stamped.insert((layer, c_b.0, c_b.1)) {
-                        self.add_weight_logged(
+                        self.stamp_probe_logged(
                             (layer, c_b.0, c_b.1),
-                            FRONTIER_INC,
                             engine,
                             ckpt.as_deref_mut(),
                         )?;
                     }
                     if c_a != c_b && stamped.insert((layer, c_a.0, c_a.1)) {
-                        self.add_weight_logged(
+                        self.stamp_probe_logged(
                             (layer, c_a.0, c_a.1),
-                            FRONTIER_INC,
                             engine,
                             ckpt.as_deref_mut(),
                         )?;
@@ -514,12 +549,7 @@ impl CongestionHistory {
                     let (cx, cy) = cell_coord(at, bounds_min, grid_nm);
                     for layer in start_layer.min(end_layer)..=start_layer.max(end_layer) {
                         if stamped.insert((layer, cx, cy)) {
-                            self.add_weight_logged(
-                                (layer, cx, cy),
-                                FRONTIER_INC,
-                                engine,
-                                ckpt.as_deref_mut(),
-                            )?;
+                            self.stamp_probe_logged((layer, cx, cy), engine, ckpt.as_deref_mut())?;
                         }
                     }
                 }
@@ -585,7 +615,12 @@ impl CongestionHistory {
                 }
             }
         }
-        self.stamp_cells_logged(&cells, RIP_FOOTPRINT_INC, engine, ckpt)
+        #[cfg(feature = "congestion-experiment")]
+        self.experiment.stamping(Some(unit.id));
+        let result = self.stamp_cells_logged(&cells, RIP_FOOTPRINT_INC, engine, ckpt);
+        #[cfg(feature = "congestion-experiment")]
+        self.experiment.stamping(None);
+        result
     }
 }
 
@@ -2194,6 +2229,11 @@ fn try_local_ripup_round(
 ) -> Result<(bool, Option<BlockerScore>), Failure> {
     #[cfg(feature = "route-trace")]
     tx.engine.work.enter("ripup", Some(unit.id), 0, *expanded);
+    #[cfg(feature = "congestion-experiment")]
+    let before = {
+        history.experiment.reset_round(true);
+        history.len()
+    };
     let result = try_local_ripup_round_inner(
         tx,
         adapter,
@@ -2218,6 +2258,11 @@ fn try_local_ripup_round(
     );
     #[cfg(feature = "route-trace")]
     {
+        #[cfg(feature = "congestion-experiment")]
+        {
+            tx.engine.work.history_snapshot(history.snapshot(before));
+            history.experiment.reset_round(false);
+        }
         let (status, outcome) = match &result {
             Ok((true, _)) => (Status::Complete, "commit"),
             Ok((false, None)) => (Status::Unroutable, "no_victim"),
@@ -2586,7 +2631,9 @@ fn try_local_ripup_round_inner(
                     .then_some(inner_trial_cap)
                     .flatten()
                 };
-                match try_unit_with_cap(
+                #[cfg(feature = "congestion-experiment")]
+                history.experiment.focus(Some(victim_id));
+                let victim_attempt = try_unit_with_cap(
                     round_tx.engine,
                     adapter,
                     net_to_unit,
@@ -2602,7 +2649,10 @@ fn try_local_ripup_round_inner(
                         local_rip_deltas: &local_rip_deltas,
                     }),
                     None,
-                ) {
+                );
+                #[cfg(feature = "congestion-experiment")]
+                history.experiment.focus(None);
+                match victim_attempt {
                     Ok(()) => {
                         local_max_exp = local_max_exp.max(expanded.saturating_sub(v_exp_before));
                         if !adapter
@@ -2699,7 +2749,9 @@ fn try_local_ripup_round_inner(
                                 .rip_unit(round_tx.engine, victim_id)
                                 .map_err(RoundOutcome::Fatal)?;
                             let retry_before = *expanded;
-                            match try_unit_with_cap(
+                            #[cfg(feature = "congestion-experiment")]
+                            history.experiment.focus(Some(victim_id));
+                            let victim_attempt = try_unit_with_cap(
                                 round_tx.engine,
                                 adapter,
                                 net_to_unit,
@@ -2712,7 +2764,10 @@ fn try_local_ripup_round_inner(
                                 rip_counts,
                                 None,
                                 None,
-                            ) {
+                            );
+                            #[cfg(feature = "congestion-experiment")]
+                            history.experiment.focus(None);
+                            match victim_attempt {
                                 Ok(()) => {
                                     local_no_trial_cap.push(victim_id);
                                     local_max_exp =
@@ -2759,6 +2814,8 @@ fn try_local_ripup_round_inner(
         Err(TransactionError::Operation(RoundOutcome::Unroutable)) => {
             if let Some(ckpt) = hist_ckpt {
                 history.rollback(ckpt);
+                #[cfg(feature = "congestion-experiment")]
+                history.retain_conflicts(&top_blocker.contested_cells, tx.engine)?;
             }
             stats.rounds_rolled_back = stats.rounds_rolled_back.saturating_add(1);
             Ok((false, Some(top_blocker)))
