@@ -304,3 +304,28 @@ def test_ledger_keeps_old_attempts_visible_within_the_evidence_budget():
     assert len(long.encode()) <= worker._MAX_EVIDENCE + 2048
     assert "older attempts omitted]" in long and '"iteration": 2000,' in long and '"iteration": 1,' not in long
     assert worker._ledger([], current) == "No earlier attempt is on record.\n"
+
+def test_execution_ranking_follows_observed_join_not_schema(monkeypatch):
+    search = "rust-engine/src/search.rs"
+    negotiate = "rust-engine/src/negotiate.rs"
+    filler = "rust-engine/src/rules.rs"
+    source = {search: "fn join_from_first() {}\n", negotiate: "fn solve_with_adapter_units() {}\n",
+              filler: "fn default_track_width_nm() {}\n" * 2}
+    monkeypatch.setattr(worker, "_MAX_SOURCE", len(source[search]) + len(source[negotiate]))
+    failed = dict(passes=False, status="budget_exhausted", expansions=1,
+                  failure_diagnostics={"default_track_width_nm": 10})
+    assert "default_track_width_nm" not in worker._evidence_terms(failed, schema_keys=False)[1]
+    audit = {}
+    prompt = worker._prompt(source, {"a": failed}, [], 1, plan={"source_policy": "execution"}, audit=audit)
+    assert audit["whole"] == [search, negotiate] and audit["omitted"] == [filler]
+    assert audit["used"] == audit["allowance"]
+    assert source[search] in prompt and source[negotiate] in prompt and source[filler] not in prompt
+
+
+def test_explicit_quality_target_is_independent_of_retrieval_policy():
+    dev = {"broken": {"status": "unroutable", "passes": False}, "ok": {"passes": True, "expansions": 11}}
+    for policy in ("classic", "execution"):
+        prompt = worker._prompt(_engine(), dev, [], 7, plan={"target": "ok", "source_policy": policy})
+        assert "Quality target: ok" in prompt and "scope until every" not in prompt
+    with pytest.raises(worker.ProposalError):
+        worker._prompt(_engine(), dev, [], 7, plan={"target": "not_visible"})

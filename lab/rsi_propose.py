@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from difflib import unified_diff
 from io import BytesIO
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -247,14 +248,15 @@ def _failing(development: dict) -> list[tuple[str, str]]:
             for name in names]
 
 
-def _evidence_terms(metrics: dict) -> tuple[list[str], list[str]]:
+def _evidence_terms(metrics: dict, *, schema_keys=True) -> tuple[list[str], list[str]]:
     """Message phrases and identifiers that the engine source may contain for one failure."""
     texts, identifiers = [], set()
 
     def collect(value):
         if isinstance(value, dict):
             for key, item in value.items():
-                collect(key)
+                if schema_keys:
+                    collect(key)
                 collect(item)
         elif isinstance(value, list):
             for item in value:
@@ -270,9 +272,9 @@ def _evidence_terms(metrics: dict) -> tuple[list[str], list[str]]:
     return [phrase for text in texts for phrase in _phrases(text)], sorted(identifiers)
 
 
-def _locate(source: dict[str, str], metrics: dict) -> tuple[dict[str, float], list[tuple[str, int]]]:
+def _locate(source: dict[str, str], metrics: dict, *, schema_keys=True) -> tuple[dict[str, float], list[tuple[str, int]]]:
     """Rank production files by the failure evidence they contain and the calls they exchange."""
-    phrases, identifiers = _evidence_terms(metrics)
+    phrases, identifiers = _evidence_terms(metrics, schema_keys=schema_keys)
     # Blank comment lines, keeping line numbers: prose there is not behavior.
     files = {path: re.sub(r"(?m)^[ \t]*//.*$", "", code) for path, code in source.items()}
     common = max(1, len(files) // 3)
@@ -340,7 +342,27 @@ def _locate(source: dict[str, str], metrics: dict) -> tuple[dict[str, float], li
     return score, list(dict.fromkeys((path, line) for _, path, line in sorted(sites)))[:_MAX_SITES]
 
 
-def _source_context(source: dict[str, str], iteration: int, relevance: dict | None = None) -> str:
+def _executed_modules(source, metrics):
+    """Follow observed routing stages to their implementations, independent of board names."""
+    flags = metrics.get("failure_diagnostics") or {}
+    symbols = []
+    if metrics.get("search_profile") or metrics.get("expansions"):
+        symbols += ["join_from_first", "solve_with_adapter_units", "CopperStore"]
+    elif (flags.get("preflight_block") or {}).get("kind") == "enclosed_surface_pad":
+        symbols += ["covered_terminal", "solve_with_adapter_units"]
+    if metrics.get("work"):
+        symbols.append("WorkBudget")
+    result = []
+    for name in symbols:
+        pattern = re.compile(r"\b(?:fn|struct|mod|enum)\s+" + name + r"\b")
+        for path in _production(source):
+            if path.endswith("/" + name + ".rs") or pattern.search(source[path]):
+                if path not in result:
+                    result.append(path)
+    return result
+
+
+def _source_context(source: dict[str, str], iteration: int, relevance: dict | None = None, *, primary=(), audit=None) -> str:
     files = _production(source)
     located = sum(relevance.values()) if relevance else 0
     if located > 0:
@@ -362,28 +384,39 @@ def _source_context(source: dict[str, str], iteration: int, relevance: dict | No
         # Preserve the main focused modules whole where possible, with nearby
         # submodules ahead of files from unrelated routing phases.
         modules = {path: path.removeprefix("rust-engine/src/").split("/", 1)[0].removesuffix(".rs") for path in files}
-        primary = [f"rust-engine/src/{name}.rs" for name in focus if f"rust-engine/src/{name}.rs" in files]
-        focused = primary + [path for path in files if modules[path] in focus and path not in primary]
+        rotating = [f"rust-engine/src/{name}.rs" for name in focus if f"rust-engine/src/{name}.rs" in files]
+        focused = rotating + [path for path in files if modules[path] in focus and path not in rotating]
         heading = f"Focus for this iteration: {', '.join(focus)}"
+    if primary:
+        rest = sorted(files, key=lambda path: (-((relevance or {}).get(path, 0)), path))
+        focused = list(dict.fromkeys([*primary, *[p for p in rest if (relevance or {}).get(p)]]))
+        heading = "Execution evidence prioritizes " + ", ".join(primary)
     remaining = _MAX_SOURCE
+    whole, partial = [], []
     excerpts = []
     for path in focused:
         code = source[path]
         if len(code) <= remaining:
             excerpts.append(f"\n--- {path} (complete) ---\n{code}")
             remaining -= len(code)
+            whole.append(path)
     # Fallback context is small enough to leave room for the focused code.
     # Files whose snippets do not fit remain visible in the inventory.
     for path in files:
-        if path in focused:
+        if path in whole:
             continue
         if remaining < 256:
             break
         code = source[path]
         limit = min(remaining, 2400)
-        snippet = code if len(code) <= limit else code[:limit].rsplit("\n", 1)[0] + "\n[omitted source]"
+        snippet = code if len(code) <= limit else code[:limit - 20].rsplit("\n", 1)[0] + "\n[omitted source]"
+        partial.append(path)
         excerpts.append(f"\n--- {path} ---\n{snippet}")
         remaining -= len(snippet)
+    if audit is not None:
+        audit.update(whole=whole, excerpts=partial, omitted=sorted(set(files) - set(whole) - set(partial)),
+                     unplaced=[path for path in primary if path not in whole],
+                     used=_MAX_SOURCE - remaining, allowance=_MAX_SOURCE)
     return (
         heading + "\n"
         + "Tracked production Rust files:\n"
@@ -413,11 +446,12 @@ def _board_lines(development: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _failure_analysis(source: dict[str, str], development: dict, failing: list, iteration: int):
+def _failure_analysis(source: dict[str, str], development: dict, failing: list, iteration: int, *, target=None, execution=False):
     """Name one failing board for this proposal and show where the engine gives up on it."""
-    target, failure = failing[(iteration - 1) % len(failing)]
+    target, failure = (failing[(iteration - 1) % len(failing)] if target is None
+                       else (target, dict(failing)[target]))
     metrics = development[target]
-    relevance, sites = _locate({path: source[path] for path in _production(source)}, metrics)
+    relevance, sites = _locate({path: source[path] for path in _production(source)}, metrics, schema_keys=not execution)
     lines = [f"Target for this proposal: {target} ({failure})."]
     peers = [name for name, other in failing if other == failure and name != target]
     if peers:
@@ -494,7 +528,7 @@ def _ledger(history: list, development: dict) -> str:
             + "\n".join(reversed(lines)) + "\n")
 
 
-def _prompt(source: dict, development: dict, history: list, iteration: int, timed_cases=()) -> str:
+def _prompt(source: dict, development: dict, history: list, iteration: int, timed_cases=(), *, plan=None, audit=None) -> str:
     # Never add source tree paths, config, local assets or other evaluation
     # inputs to the context. Development results and attempts arrive already
     # limited to development boards.
@@ -502,7 +536,24 @@ def _prompt(source: dict, development: dict, history: list, iteration: int, time
     if len(metrics.encode("utf-8")) > _MAX_EVIDENCE:
         raise ProposalError("The development summary exceeds the proposal context budget")
     failing = _failing(development)
-    analysis, relevance = _failure_analysis(source, development, failing, iteration) if failing else ("", None)
+    plan = plan or {}
+    execution = plan.get("source_policy", "classic") == "execution"
+    target = plan.get("target")
+    if target is not None and target not in development:
+        raise ProposalError("target must be a development case")
+    quality = target is not None and development[target].get("passes") is True
+    analysis, relevance, primary = "", None, []
+    if quality:
+        analysis = f"Quality target: {target}. Reduce vias or track length while keeping all passes.\\n"
+    elif failing:
+        if target is None:
+            target = failing[(iteration - 1) % len(failing)][0]
+        analysis, relevance = _failure_analysis(source, development, failing, iteration,
+                                                target=target, execution=execution)
+    if target is not None and execution:
+        primary = _executed_modules(source, development[target])
+    if audit is not None:
+        audit.update(target=target, policy="execution" if execution else "classic", quality=quality)
     objective = (
         "A proposal must improve a physical board result: complete a failed route with a passing "
         "board, reduce native opens or new DRC errors, or shorten copper or remove vias on a passing board. "
@@ -522,7 +573,7 @@ def _prompt(source: dict, development: dict, history: list, iteration: int, time
             "An independent CPU improvement also qualifies on these passing development cases: "
             + ", ".join(sorted(timed_cases)) + ". Each matched sample must save at least 5% and 0.05 seconds. "
         )
-    if failing:
+    if failing and not quality:
         objective += (
             f"{len(failing)} of {len(development)} development boards do not pass, and this proposal is for "
             "one of them. Shorter copper, fewer vias or less time on a board that already passes is out of "
@@ -570,7 +621,7 @@ def _prompt(source: dict, development: dict, history: list, iteration: int, time
         + (f"Failure analysis:\n{analysis}" if analysis else "")
         + f"Attempt ledger, oldest first:\n{_ledger(history, development)}"
         f"Development results: {metrics}\n"
-        + _source_context(source, iteration, relevance)
+        + _source_context(source, iteration, relevance, primary=primary, audit=audit)
     )
 
 
@@ -627,12 +678,12 @@ def propose(tree: Path, config: dict, development: dict, history: list, out: Pat
         raise ProposalError("Current proposal iteration must be a positive integer")
     try:
         out.mkdir(parents=True, exist_ok=True)
-        return _propose(tree, development, history, out, account_id, account_home, timeout, iteration, config.get("timed_development", ()))
+        return _propose(tree, development, history, out, account_id, account_home, timeout, iteration, config.get("timed_development", ()), config)
     except OSError as exc:
         raise ProposalError(f"Cannot use the proposal scratch directory or read the Codex profile: {exc.strerror}") from exc
 
 
-def _propose(tree, development, history, out, account_id, account_home, timeout, iteration, timed_cases):
+def _propose(tree, development, history, out, account_id, account_home, timeout, iteration, timed_cases, plan=None):
     with tempfile.TemporaryDirectory(prefix=".proposal-", dir=out) as scratch:
         work = Path(scratch).resolve()
         command, env = _codex_command(account_home, work)
@@ -640,7 +691,11 @@ def _propose(tree, development, history, out, account_id, account_home, timeout,
         if code or "Logged in using ChatGPT" not in (stdout + stderr).splitlines():
             raise ProposalError(f"Sign in with ChatGPT for {account_id} using CODEX_HOME={account_home} codex login")
         source = _rust_source(tree)
-        prompt = _prompt(source, development, history, iteration, timed_cases)
+        audit = {"model": "gpt-6.2-sol", "selector_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+        prompt = _prompt(source, development, history, iteration, timed_cases, plan=plan, audit=audit)
+        audit["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
+        if plan and plan.get("record_selection"):
+            (out / "selection.json").write_text(json.dumps(audit, sort_keys=True) + "\\n")
         schema = work / "response.schema.json"
         schema.write_text(json.dumps(_SCHEMA), encoding="utf-8")
         response = work / "response.json"
