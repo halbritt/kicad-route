@@ -72,3 +72,42 @@ def test_fill_isolated_by_foreign_track(native_board, tmp_path, guarded_cli):
     assert not op['publication']['published'] and not output.exists()
     assert native_board.read_bytes() == original
     assert 'isolated_copper' in op['reason'] and zone.m_Uuid.AsString() in op['reason']
+
+
+def test_shadow_predictor_against_true_cut_and_clear_corridor(native_board, tmp_path, guarded_cli):
+    """Compare the same conductor on the cut face and the opposite face."""
+    import shutil
+    from lab.pour_prediction import compare
+
+    run, _ = guarded_cli
+    board = pcbnew.LoadBoard(str(native_board))
+    anchor, = board.GetTracks()
+    anchor.SetStart(pcbnew.VECTOR2I(10_000_000, 12_000_000))
+    zone = pcbnew.ZONE(board)
+    zone.SetLayer(pcbnew.F_Cu)
+    zone.SetNet(anchor.GetNet())
+    zone.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_NEVER)
+    _add_rect_outline(zone.Outline(), 8_000_000, 4_000_000, 12_000_000, 17_000_000)
+    board.Add(zone)
+
+    def refill(source, stem):
+        filled = tmp_path / (stem + '.kicad_pcb')
+        shutil.copyfile(source, filled)
+        run(['kicad-cli', 'pcb', 'drc', '--refill-zones', '--save-board', '--format', 'json',
+             '--output', str(tmp_path / (stem + '.json')), str(filled)])
+        return filled
+
+    assert pcbnew.SaveBoard(str(native_board), board)
+    original = refill(native_board, 'original')
+    signal = pcbnew.PCB_TRACK(board)
+    signal.SetNet(board.FindNet('SIGNAL'))
+    signal.SetStart(pcbnew.VECTOR2I(3_000_000, 10_000_000))
+    signal.SetEnd(pcbnew.VECTOR2I(17_000_000, 10_000_000))
+    signal.SetWidth(200_000)
+    board.Add(signal)
+    for layer, expected in ((pcbnew.F_Cu, 'true_positive'), (pcbnew.B_Cu, 'true_negative')):
+        signal.SetLayer(layer)
+        draft = tmp_path / ('draft-' + expected + '.kicad_pcb')
+        assert pcbnew.SaveBoard(str(draft), board)
+        measured = refill(draft, expected)
+        assert compare(original, draft, measured)['counts'] == {expected: 1}
