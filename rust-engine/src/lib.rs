@@ -20,6 +20,8 @@ pub mod search;
 mod spatial;
 pub mod state;
 mod thermal_access;
+#[cfg(feature = "route-trace")]
+mod trace;
 mod zones;
 use components::{span_mask, Copper};
 use model::*;
@@ -2491,6 +2493,8 @@ impl Engine {
         kind: ViaKind,
         prior_vias: &[search::PlacedViaKey],
     ) -> Result<Option<(i64, i64)>, Failure> {
+        #[cfg(feature = "route-trace")]
+        let _via = self.work.observe(crate::trace::Cost::ViaLegality);
         self.last_block_generated.set(false);
         let _scope = self.work.scope();
         self.work.charge(1)?;
@@ -3455,7 +3459,14 @@ impl Engine {
                 }
             }
             let mut frontier = negotiate::BlockedFrontier::new();
-            match search::join_open_components(
+            #[cfg(feature = "route-trace")]
+            self.work.enter(
+                "join",
+                Some(negotiate::RouteUnitId::SingleNet(net)),
+                before,
+                *expanded,
+            );
+            let join = search::join_open_components(
                 self,
                 net,
                 &mut groups,
@@ -3463,7 +3474,15 @@ impl Engine {
                 expanded,
                 Some(history),
                 Some(&mut frontier),
-            ) {
+            );
+            #[cfg(feature = "route-trace")]
+            self.work.leave(
+                *expanded,
+                join.as_ref().err().map_or(Status::Complete, |e| e.status),
+                if join.is_ok() { "path" } else { "failed" },
+                Some(&frontier),
+            );
+            match join {
                 Ok(edges) => match self.insert_edges(net, edges) {
                     Ok(()) => {
                         joins_done += 1;
@@ -4054,6 +4073,8 @@ fn solve_engine_with_thermal_contacts(
     source: &str,
     contacts: &std::collections::BTreeSet<(String, String)>,
 ) -> Output {
+    #[cfg(feature = "route-trace")]
+    engine.work.start_trace();
     let routed = if contacts.is_empty() {
         engine.route_all_with_pairs()
     } else {
@@ -4070,7 +4091,7 @@ fn solve_engine_with_thermal_contacts(
                 e
             })
     };
-    match routed {
+    let output = match routed {
         Ok((expanded, diff_pairs)) => Output {
             diff_pairs,
             bus_groups: engine.bus_groups(),
@@ -4086,7 +4107,10 @@ fn solve_engine_with_thermal_contacts(
             reason: None,
         },
         Err(e) => Output::failure(source.to_owned(), e),
-    }
+    };
+    #[cfg(feature = "route-trace")]
+    engine.work.finish_trace(engine.strategy(), &output);
+    output
 }
 
 pub fn generated_track_length_nm(output: &Output) -> u128 {

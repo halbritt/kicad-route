@@ -74,14 +74,88 @@ def read_small(path):
     return json.loads(path.read_bytes())
 
 
-def measure(binary, tree, directory, native, metrics, bench, timeout):
+COSTS = ("work", "expansions", "via_legality", "blocker_analysis", "blocker_enumeration", "sampled_tree")
+STAGES = ("solve", "initial", "recovery", "attempt", "surface_attempt", "sampled_attempt",
+          "join", "sampled_join", "ripup", "exchange", "rescue", "plan")
+
+
+def ledger_summary(path, metrics):
+    """Validate a bounded replay against the independently observed native charges.
+
+    The trace is candidate output. Only known keys, bounded integers and selected
+    enum values go to the proposal. Keep the legacy directional profile alongside
+    these whole-join readings for baseline comparability.
+    """
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+        raise ValueError("missing or oversized solve trace")
+
+    def count(n):
+        if type(n) is not int or not 0 <= n < 2**64:
+            raise ValueError("invalid solve trace counter")
+        return n
+
+    def charges(value):
+        return {k: count(value[k]) for k in COSTS}
+
+    try:
+        report = json.loads(path.read_bytes())
+        if (report["schema"] != "kicad-route/solve-trace/1" or report["arm"] != "baseline"
+                or report["status"] != metrics["status"]):
+            raise ValueError("solve trace arm or status differs from replay")
+        ledger = report["ledger"]
+        total = charges(ledger["totals"])
+        stages = {k: charges(v) for k, v in ledger["stages"].items() if k in STAGES}
+        if (any(total[k] != metrics[k] for k in ("work", "expansions"))
+                or any(sum(stage[k] for stage in stages.values()) != total[k] for k in COSTS)):
+            raise ValueError("solve trace charges do not reconcile")
+        events, seen = ledger["events"], count(ledger["events_seen"])
+        if not isinstance(events, list) or not seen or len(events) != min(4096, seen):
+            raise ValueError("incomplete solve trace")
+        joins = []
+        for i, event in enumerate(events, 1):
+            parent = event["parent"]
+            valid_parent = (parent is None) if i == 1 else (0 < count(parent) < i)
+            if count(event["id"]) != i or event["stage"] not in STAGES or not valid_parent:
+                raise ValueError("invalid solve trace linkage")
+            if event["stage"] in ("join", "sampled_join"):
+                joins.append({"id": i, "parent": parent, "stage": event["stage"],
+                              "net_id": count(event["unit"]["SingleNet"]),
+                              "fixed_probes": count(event["fixed_probes"]),
+                              "generated_probes": count(event["generated_probes"]),
+                              **charges(event["inclusive"])})
+        return {"arm": "baseline", "exclusive_by_stage": stages, "totals": total,
+                "events_seen": seen, "omitted": seen - len(events),
+                "top_recorded_joins_by_work": sorted(joins, key=lambda j: -j["work"])[:3]}
+    except (KeyError, AttributeError, TypeError, RecursionError) as error:
+        raise ValueError("invalid solve trace") from error
+
+
+def native_phase_times(operation, request_sha256):
+    """Milliseconds from the native operation only. Phase intervals can overlap."""
+    if operation["request"]["request_sha256"] != request_sha256:
+        raise ValueError("native phase times belong to a different request")
+    phases = {}
+    for record in operation["phases"]:
+        phase = record["phase"]
+        if phase not in ("measure_refilled_copper", "rust_refill_repair", "native_alternate_drc",
+                         "native_apply_validate", "native_export", "rust_route"):
+            continue
+        duration = record["elapsed_ms"]
+        if type(duration) is not int or not 0 <= duration < 2**64:
+            raise ValueError("invalid native phase duration")
+        phases[phase] = phases.get(phase, 0) + duration
+    return phases
+
+
+def measure(binary, tree, directory, native, metrics, bench, timeout, *, trace=False):
     directory.mkdir()
     request = directory / "request.json"
     shutil.copyfile(native / "request.json", request)
     if hashlib.sha256(request.read_bytes()).hexdigest() != metrics["request_sha256"]:
         raise ValueError("search profile request differs from measured board")
     result = directory / "result.json"
-    cmd = candidate_env([binary, request, result], tree=tree, workdir=directory, executable=binary)
+    prefix = ["/usr/bin/env", "KICAD_ROUTE_TRACE=1"] if trace else []
+    cmd = candidate_env([*prefix, binary, request, result], tree=tree, workdir=directory, executable=binary)
     proc = bench.run(cmd, directory / "replay.log", cwd=directory, timeout=timeout)
     if proc["timed_out"] or proc["exit_code"] != rsi_eval.NATIVE_EXIT[metrics["status"]]:
         return {"unavailable": "profile replay returned a different exit or exceeded its deadline"}
@@ -95,6 +169,10 @@ def measure(binary, tree, directory, native, metrics, bench, timeout):
         data.update(read_small(directory / "joins.json"))
     if (directory / "exhausted-join.json").exists():
         data["exhausted_join"] = read_small(directory / "exhausted-join.json")
+    if trace:
+        data["solve_trace"] = ledger_summary(directory / "route-trace-0.json", metrics)
+        operation = rsi_eval._json(native / "operation.json")
+        data["native_phases_ms"] = native_phase_times(operation, metrics["request_sha256"])
     nets = {n["id"]: n["name"] for n in json.loads((native / "request.json").read_bytes())["nets"]}
     for join in [*data.get("most_expensive_joins", []), data.get("exhausted_join")]:
         if join:
@@ -131,6 +209,14 @@ def collect(tree, config, measurement, metrics, names):
         a, b = search.read_text(), loop.read_text()
         if a.count(JOIN) != 1 or b.count(rsi_frontier.BOUNDARY) != 1:
             return {n: {"unavailable": "component-join observation point differs in this revision"} for n in targets}
+        # Preserve the frozen frontier builder and support revisions predating
+        # the feature. Only the disposable profiler enables this observer.
+        manifest = source / "rust-engine/Cargo.toml"
+        cargo = manifest.read_text()
+        trace = "\nroute-trace = []\n" in cargo and (source / "rust-engine/src/trace.rs").is_file()
+        if trace:
+            manifest.write_text(cargo.replace("\nroute-trace = []\n",
+                                              '\nroute-trace = []\ndefault = ["route-trace"]\n'))
         search.write_text(a.replace(JOIN, MEASURE_JOIN))
         loop.write_text(b.replace(rsi_frontier.BOUNDARY, rsi_frontier.BOUNDARY + UNIT))
         binary = rsi_frontier.build(source, work, cache, bench, config.get("build_timeout_s", 600))
@@ -144,7 +230,7 @@ def collect(tree, config, measurement, metrics, names):
             native = measurement.with_suffix("") / name / "native"
             try:
                 output[name] = measure(binary, source, work / name, native, metrics[name], bench,
-                                       config.get("route_timeout_ms", 120000) / 1000 + 30)
+                                       config.get("route_timeout_ms", 120000) / 1000 + 30, trace=trace)
             except (ValueError, OSError) as error:
                 output[name] = {"unavailable": str(error)[:240]}
     if all("unavailable" not in record for record in output.values()):

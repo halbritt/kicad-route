@@ -31,6 +31,7 @@ const MAX_GLOBAL_PASSES: usize = 6;
 const TRIAL_EXPANSION_CAP: u64 = 40_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "route-trace", derive(serde::Serialize))]
 pub enum RouteUnitId {
     DiffPair(usize),
     SingleNet(u32),
@@ -1364,6 +1365,8 @@ fn analyze_blockers_with_lookup(
     if frontier.probes().is_empty() {
         return Ok(Vec::new());
     }
+    #[cfg(feature = "route-trace")]
+    let _analysis = engine.work.observe(crate::trace::Cost::BlockerAnalysis);
     let primary_net = blocked_unit.nets.first().copied().unwrap_or(0);
     let net_filter = (blocked_unit.nets.len() == 1).then_some(primary_net);
     let bounds_min = engine.input().bounds.min;
@@ -1435,6 +1438,8 @@ fn analyze_blockers_with_lookup(
         unit_is_rippable_by(victim_spec, blocked_unit)
     };
 
+    #[cfg(feature = "route-trace")]
+    let enumeration = engine.work.observe(crate::trace::Cost::BlockerEnumeration);
     let mut layer_tracks: Vec<Vec<(CopperAabb, u32, TrackGeom)>> = vec![Vec::new(); l_count];
     for (l_idx, union_opt) in layer_unions.into_iter().enumerate() {
         let Some(u_swept) = union_opt else {
@@ -1475,6 +1480,8 @@ fn analyze_blockers_with_lookup(
         )?;
     }
 
+    #[cfg(feature = "route-trace")]
+    drop(enumeration);
     let mask_sharing_active = !engine.input().mask_apertures.is_empty()
         && engine.input().rules.solder_mask_to_copper_clearance_nm <= 0;
 
@@ -1901,6 +1908,52 @@ fn try_unit_with_cap(
     rip_filter: Option<TrialRipFilter<'_>>,
     initial_repair: Option<InitialRepair<'_>>,
 ) -> Result<(), TryUnitErr> {
+    #[cfg(feature = "route-trace")]
+    engine.work.enter("attempt", Some(unit.id), 0, *expanded);
+    let result = try_unit_with_cap_inner(
+        engine,
+        adapter,
+        net_to_unit,
+        spec_by_id,
+        unit,
+        history,
+        batch_limit,
+        expanded,
+        trial_cap,
+        rip_counts,
+        rip_filter,
+        initial_repair,
+    );
+    #[cfg(feature = "route-trace")]
+    match &result {
+        Ok(()) => engine
+            .work
+            .leave(*expanded, Status::Complete, "routed", None),
+        Err(TryUnitErr::Fatal(e)) => engine.work.leave(*expanded, e.status, "failed", None),
+        Err(TryUnitErr::Blocked { frontier, .. }) => {
+            engine
+                .work
+                .leave(*expanded, Status::Unroutable, "blocked", Some(frontier))
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_unit_with_cap_inner(
+    engine: &mut Engine,
+    adapter: &mut dyn RouteUnitAdapter,
+    net_to_unit: &BTreeMap<u32, RouteUnitId>,
+    spec_by_id: &BTreeMap<RouteUnitId, UnitSpec>,
+    unit: &UnitSpec,
+    history: &CongestionHistory,
+    batch_limit: u64,
+    expanded: &mut u64,
+    trial_cap: Option<u64>,
+    rip_counts: &BTreeMap<RouteUnitId, u32>,
+    rip_filter: Option<TrialRipFilter<'_>>,
+    initial_repair: Option<InitialRepair<'_>>,
+) -> Result<(), TryUnitErr> {
     let retain = matches!(initial_repair, Some(InitialRepair::RetainBranches));
     let remaining = batch_limit.saturating_sub(*expanded);
     // An already connected unit can finish after the last expansion. Search
@@ -2098,6 +2151,68 @@ fn unwrap_round_tx_err(err: TransactionError<RoundOutcome>) -> Failure {
 
 #[allow(clippy::too_many_arguments)]
 fn try_local_ripup_round(
+    tx: &mut Transaction<'_>,
+    adapter: &mut dyn RouteUnitAdapter,
+    net_to_unit: &BTreeMap<u32, RouteUnitId>,
+    spec_by_id: &BTreeMap<RouteUnitId, UnitSpec>,
+    unit: &UnitSpec,
+    initial_frontier: &BlockedFrontier,
+    precomputed_blockers: Option<Vec<BlockerScore>>,
+    history: &mut CongestionHistory,
+    rip_counts: &mut BTreeMap<RouteUnitId, u32>,
+    stats: &mut NegotiationStats,
+    batch_limit: u64,
+    expanded: &mut u64,
+    trial_cap: Option<u64>,
+    is_trial_attempt: bool,
+    first_exchange_allowance: Option<u64>,
+    initial_order: Option<&BTreeMap<RouteUnitId, usize>>,
+    pad_counts: &BTreeMap<u32, usize>,
+    no_trial_cap: &mut BTreeSet<RouteUnitId>,
+    max_ok_unit_exp: &mut u64,
+    backlog_pass: Option<usize>,
+) -> Result<(bool, Option<BlockerScore>), Failure> {
+    #[cfg(feature = "route-trace")]
+    tx.engine.work.enter("ripup", Some(unit.id), 0, *expanded);
+    let result = try_local_ripup_round_inner(
+        tx,
+        adapter,
+        net_to_unit,
+        spec_by_id,
+        unit,
+        initial_frontier,
+        precomputed_blockers,
+        history,
+        rip_counts,
+        stats,
+        batch_limit,
+        expanded,
+        trial_cap,
+        is_trial_attempt,
+        first_exchange_allowance,
+        initial_order,
+        pad_counts,
+        no_trial_cap,
+        max_ok_unit_exp,
+        backlog_pass,
+    );
+    #[cfg(feature = "route-trace")]
+    {
+        let (status, outcome) = match &result {
+            Ok((true, _)) => (Status::Complete, "commit"),
+            Ok((false, None)) => (Status::Unroutable, "no_victim"),
+            Ok((false, Some(_))) => (Status::Unroutable, "rollback"),
+            Err(e) => (e.status, "failed"),
+        };
+        tx.engine
+            .work
+            .leave(*expanded, status, outcome, Some(initial_frontier));
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_local_ripup_round_inner(
     tx: &mut Transaction<'_>,
     adapter: &mut dyn RouteUnitAdapter,
     net_to_unit: &BTreeMap<u32, RouteUnitId>,
@@ -2836,6 +2951,32 @@ fn solve_with_adapter_units(
     units: &[UnitSpec],
     recover: bool,
 ) -> Result<NegotiationStats, Failure> {
+    #[cfg(feature = "route-trace")]
+    tx.engine.work.enter(
+        if recover { "recovery" } else { "initial" },
+        None,
+        0,
+        *expanded,
+    );
+    let result = solve_with_adapter_units_inner(tx, adapter, expanded, batch_limit, units, recover);
+    #[cfg(feature = "route-trace")]
+    tx.engine.work.leave(
+        *expanded,
+        result.as_ref().err().map_or(Status::Complete, |e| e.status),
+        if result.is_ok() { "routed" } else { "failed" },
+        None,
+    );
+    result
+}
+
+fn solve_with_adapter_units_inner(
+    tx: &mut Transaction<'_>,
+    adapter: &mut dyn RouteUnitAdapter,
+    expanded: &mut u64,
+    batch_limit: u64,
+    units: &[UnitSpec],
+    recover: bool,
+) -> Result<NegotiationStats, Failure> {
     let phase = tx.engine.measured_repair.unwrap_or("");
     if units.len() == 1 && matches!(phase, "power-region-search" | "stacked-scanlines") {
         if let RouteUnitId::SingleNet(net) = units[0].id {
@@ -2934,10 +3075,28 @@ fn solve_with_adapter_units(
             }
             let mut trial = TrialBudget::fixed(limit);
             trial.retain_completed_branches = true;
-            match tx
+            #[cfg(feature = "route-trace")]
+            tx.engine
+                .work
+                .enter("surface_attempt", Some(unit.id), 0, *expanded);
+            let result = tx
                 .engine
-                .route_net_negotiated_with_budget(net, &mut trial, expanded, &history)
+                .route_net_negotiated_with_budget(net, &mut trial, expanded, &history);
+            #[cfg(feature = "route-trace")]
             {
+                let status = match &result {
+                    Ok(()) => Status::Complete,
+                    Err(UnitRouteError::Blocked(_)) => Status::Unroutable,
+                    Err(UnitRouteError::Fatal(e)) => e.status,
+                };
+                tx.engine.work.leave(
+                    *expanded,
+                    status,
+                    if result.is_ok() { "routed" } else { "failed" },
+                    None,
+                );
+            }
+            match result {
                 Ok(()) | Err(UnitRouteError::Blocked(_)) => {}
                 Err(UnitRouteError::Fatal(e))
                     if e.status == Status::BudgetExhausted
