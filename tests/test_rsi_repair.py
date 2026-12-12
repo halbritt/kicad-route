@@ -125,3 +125,18 @@ def test_implicit_native_protection_cannot_change_between_comparison_arms(tmp_pa
     config = {"state_dir": str(tmp_path), "bench_dir": str(tmp_path), "cases": [{"name": "board"}]}
     [(name, runner, path, result)] = repair.measured_cases(config, measurement)
     assert name == "board" and runner is None and path is None and "skipped" in result
+
+
+def test_identical_skips_are_missing_evidence_and_findings_are_multisets():
+    cases = [{"name": "a", "role": "development"}]
+    skipped = {"a": {"skipped": "unsupported flags"}}
+    assert "comparable" in repair.compare_pairs(skipped, skipped, cases)[1]
+    finding = ["clearance", ["pad"]]
+    before = {"a": {"inputs": "i", "paired": {"total_allowance": 1, "fresh": grade(4, [finding]),
+                                                "continued": grade(4)}}}
+    after = deepcopy(before)
+    after["a"]["paired"]["fresh"] = grade(4, [finding, finding])
+    audit = {}
+    assert repair.compare_pairs(before, after, cases, audit=audit)[1]
+    assert len(audit["a"]["fresh"]["added"]) == 1
+    assert repair.compare_pairs(before, before, cases)[1]

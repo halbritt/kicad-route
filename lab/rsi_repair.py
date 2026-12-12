@@ -333,25 +333,36 @@ def measured_cases(config, measurement, names=None):
         yield name, run, path, {**experiment, "inputs": data["inputs"]}
 
 
-def compare_measurements(config, previous, candidate):
+def compare_measurements(config, previous, candidate, *, audit=None):
     def pairs(measurement):
         return {name: result for name, _, _, result in measured_cases(config, measurement)}
-    return compare_pairs(pairs(previous), pairs(candidate), config["cases"])
+    return compare_pairs(pairs(previous), pairs(candidate), config["cases"], audit=audit)
 
 
-def compare_pairs(previous, candidate, cases):
+def compare_pairs(previous, candidate, cases, *, audit=None):
     gains = []
     for case in cases:
         name = case["name"]
-        old, new = previous[name], candidate[name]
-        if "skipped" in old and old == new:
-            continue
-        if ("paired" not in old or "paired" not in new or old["inputs"] != new["inputs"]
-                or old["paired"]["total_allowance"] != new["paired"]["total_allowance"]):
+        old, new = previous.get(name, {}), candidate.get(name, {})
+        left, right = old.get("paired", {}), new.get("paired", {})
+        if (not old.get("inputs") or old["inputs"] != new.get("inputs")
+                or not left.get("total_allowance") or left["total_allowance"] != right.get("total_allowance")):
             return "", f"{name}: missing comparable repair measurement"
         for arm in ("fresh", "continued"):
-            before, after = old["paired"][arm], new["paired"][arm]
-            if not after["geometry_ok"] or after["opens"] > before["opens"] or after["introduced_findings"]:
+            before, after = left.get(arm, {}), right.get(arm, {})
+            if any(type(m.get("opens")) is not int or m["opens"] < 0
+                   or m.get("geometry_ok") is not True or not isinstance(m.get("introduced_findings"), list)
+                   or m.get("introduced_errors") != len(m["introduced_findings"])
+                   for m in (before, after)):
+                return "", f"{name}: missing comparable {arm} grade"
+            if audit is not None:
+                def findings(m):
+                    return Counter((kind, tuple(items)) for kind, items in m["introduced_findings"])
+                prior, now = findings(before), findings(after)
+                audit.setdefault(name, {})[arm] = {
+                    "opens": [before["opens"], after["opens"]],
+                    "added": sorted((now - prior).elements()), "removed": sorted((prior - now).elements())}
+            if after["opens"] > before["opens"] or after["introduced_findings"]:
                 return "", f"{name}: {arm} routing regressed"
             if before["opens"] == 0 and (after["vias"] > before["vias"] or after["track_length_mm"]
                     > before["track_length_mm"] + max(0.1, before["track_length_mm"] * 0.03)):

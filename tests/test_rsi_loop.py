@@ -34,7 +34,7 @@ class Evaluator:
     def evaluate(self, tree, config, out):
         out.mkdir()
         self.measurements.append((rsi.git(tree, "rev-parse", "HEAD"), out))
-        return {c["name"]: {"work": (tree / SOURCE).read_text(), "case": c["name"]} for c in config["cases"]}
+        return {c["name"]: {"work": (tree / SOURCE).read_text(), "case": c["name"], "request_sha256": "request"} for c in config["cases"]}
 
 
 @pytest.fixture
@@ -228,7 +228,7 @@ def test_small_tradeoffs_cannot_compound_across_accepted_changes(lab, monkeypatc
     # Each revision improves development opens but costs 6% more holdout work.
     measurements = iter([(3, 100), (2, 106), (1, 112), (2, 106)])
     evaluator.evaluate = lambda *args: dict(zip(("example", "private"),
-                                                ({"work": n} for n in next(measurements)), strict=True))
+                                                ({"work": n, "request_sha256": "request"} for n in next(measurements)), strict=True))
     def compare(base, candidate, cases, *, require_gain=True):
         if "private" in candidate and candidate["private"]["work"] > 1.10 * base["private"]["work"]:
             return False, "private work regressed"
@@ -361,3 +361,59 @@ def test_repair_only_gain_retains_research_and_holdout_regression_vetoes(lab, mo
     assert second["status"] == "rejected" and second["parent"] == first["candidate"]
     assert "private" in second["reason"] and "private" not in second["feedback"]
     assert rsi.read(Path(cfg["state_dir"]) / "state.json")["incumbent"] == first["base"]
+
+
+def test_evidence_requires_hashes_and_tracks_replaced_errors(tmp_path):
+    cfg = {"cases": [{"name": "dev", "role": "development"}]}
+    case = {"request_sha256": "same", "complete": True}
+    def report(label, uuid, x):
+        path = tmp_path / label
+        item = {"description": "Pad 1", "uuid": uuid, "pos": {"x": x, "y": 3}}
+        rsi.write(path, {"violations": [{"severity": "error", "type": "clearance", "items": [item]}]})
+        return str(path)
+    original = report("start", "u", 1)
+    case.update(input_drc_report=original, output_drc_report=original)
+    old = {"dev": case}
+    assert not rsi.evidence_guard(old, old, cfg)
+    for value in (None, "", "other"):
+        assert rsi.evidence_guard(old, {"dev": dict(case, request_sha256=value)}, cfg)
+    for replacement in (report("id", "other", 1), report("moved", "u", 2)):
+        assert "identity" in rsi.evidence_guard(old, {"dev": dict(case, output_drc_report=replacement)}, cfg)
+
+
+def test_partial_is_protected_even_on_a_full_gain(lab, monkeypatch):
+    cfg, evaluator, proposer = lab
+    monkeypatch.setattr(rsi, "test_candidate", lambda *args: True)
+    original = evaluator.evaluate
+    def evaluate(tree, config, out):
+        result = original(tree, config, out)
+        if out.name == "baseline":
+            result["example"]["frontier"] = dict(opens=5, geometry_ok=True, vias=2, track_length_mm=1,
+                                                 introduced_errors=0, introduced_findings=[])
+        return result
+    evaluator.evaluate = evaluate
+    proposer.propose.return_value = patch()
+    result = rsi.once(*lab)
+    assert result["status"] == "rejected" and result["decisions"]["full_gain"]
+    assert "checkpoint" in result["veto"]
+    before = {"dev": {"request_sha256": "r", "frontier": {"opens": 4}}}
+    clean = {"dev": dict(request_sha256="r", passes=True, complete=True,
+                         geometry_ok=True, opens=0, introduced_errors=0)}
+    assert rsi.compare_checkpoints(before, clean, ["dev"]) == ("", "")
+    clean["dev"]["request_sha256"] = None
+    assert rsi.compare_checkpoints(before, clean, ["dev"])[1]
+
+
+def test_promotion_checks_repair_against_anchor(lab, monkeypatch):
+    cfg, evaluator, proposer = lab
+    cfg["continue_layouts"] = True
+    monkeypatch.setattr(rsi, "test_candidate", lambda *args: True)
+    monkeypatch.syspath_prepend(str(Path(rsi.__file__).parent))
+    import rsi_repair
+    paired = Mock(side_effect=[("", ""), ("", ""), ("", "private: fresh routing regressed")])
+    monkeypatch.setattr(rsi_repair, "compare_measurements", paired)
+    proposer.propose.side_effect = [patch(), patch(2, 3)]
+    assert rsi.once(*lab)["status"] == "accepted"
+    second = rsi.once(*lab)
+    assert second["status"] == "rejected" and second["decisions"]["veto"] == "anchor"
+    assert "private" not in second["feedback"] and paired.call_count == 3

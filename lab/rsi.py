@@ -249,10 +249,21 @@ def compare_checkpoints(previous, candidate, names):
     """Retain clean additional connections on comparable scoped development runs."""
     gains = []
     for name in sorted(names):
-        old_frontier = previous[name].get("frontier")
+        before, after = previous[name], candidate[name]
+        if "request_sha256" in before or "request_sha256" in after:
+            if not before.get("request_sha256") or before["request_sha256"] != after.get("request_sha256"):
+                return "", f"{name}: full request changed"
+        if (after.get("passes") is True and after.get("complete") is True
+                and after.get("geometry_ok") is True and after.get("opens") == after.get("introduced_errors") == 0):
+            continue
+        old_frontier = before.get("frontier")
         if old_frontier:
             new_frontier = candidate[name].get("frontier")
-            if (not new_frontier or not new_frontier["geometry_ok"] or not old_frontier["geometry_ok"]
+            if (not new_frontier or any(
+                    f.get("geometry_ok") is not True or type(f.get("opens")) is not int or f["opens"] < 0
+                    or not isinstance(f.get("introduced_findings"), list)
+                    or f.get("introduced_errors") != len(f["introduced_findings"])
+                    for f in (old_frontier, new_frontier))
                     or new_frontier["opens"] > old_frontier["opens"]
                     or not previous[name].get("request_sha256")
                     or previous[name]["request_sha256"] != candidate[name].get("request_sha256")):
@@ -273,7 +284,7 @@ def compare_checkpoints(previous, candidate, names):
         if len(earlier) != len(later):
             return "", f"{name}: missing comparable net probe"
         for old, new in zip(earlier, later):
-            if not old["request_sha256"] or (
+            if not old.get("request_sha256") or not new.get("request_sha256") or (
                 old["nets"], old["request_sha256"], old["input_opens"]
             ) != (new["nets"], new["request_sha256"], new["input_opens"]):
                 return "", f"{name}: net probe input changed"
@@ -287,6 +298,105 @@ def compare_checkpoints(previous, candidate, names):
             if new["opens"] < before:
                 gains.append(f'{name}: {before} to {new["opens"]} whole-board opens on the {len(new["nets"])}-net probe')
     return ". ".join(gains), ""
+
+
+def error_locations(path):
+    """Distinguish equally described pads and zones, retaining multiplicity."""
+    errors = Counter()
+    for violation in read(Path(path))["violations"]:
+        if violation["severity"] != "error":
+            continue
+        items = tuple(sorted((item["uuid"], item["pos"]["x"], item["pos"]["y"])
+                             for item in violation["items"]))
+        if not items or any(not uuid for uuid, _, _ in items):
+            raise ValueError("missing error item identity")
+        errors[violation["type"], items] += 1
+    return errors
+
+
+def evidence_guard(previous, candidate, config):
+    for case in config["cases"]:
+        name = case["name"]
+        before, after = previous.get(name, {}), candidate.get(name, {})
+        if not before.get("request_sha256") or before["request_sha256"] != after.get("request_sha256"):
+            return f"{name}: missing or changed native request"
+        errors = []
+        for score in (before, after):
+            if score.get("complete"):
+                try:
+                    errors.append(error_locations(score["output_drc_report"])
+                                  - error_locations(score["input_drc_report"]))
+                except (OSError, KeyError, TypeError, ValueError):
+                    return f"{name}: missing native error locations"
+            else:
+                errors.append(Counter())
+            if case["role"] != "development" or score.get("passes"):
+                continue
+            if (config.get("development_frontiers") and score.get("expansions")
+                    and score.get("status") in ("work_exhausted", "budget_exhausted")
+                    and not score.get("frontier")):
+                return f"{name}: missing expected partial grade"
+            if (config.get("development_probe_nets") and "--nets" not in case.get("args", [])
+                    and not score.get("net_probe")):
+                return f"{name}: missing expected scoped measurements"
+        if errors[1] - errors[0]:
+            return f"{name}: new native error identity or position"
+    return ""
+
+
+def compare_references(root, row, state, research, measurement, config, candidate, better):
+    """Keep protected evidence private. Only the actual parent's development gain is feedback."""
+    incumbent = root / state["baseline"]
+    retained = root / research["measurement"] if research else incumbent
+    references = {"retained": retained, "parent": measurement, "incumbent": incumbent,
+                  "anchor": root / state["anchor"]}
+    row["comparisons"] = {}
+    decisions = row["decisions"] = {"full_gain": better}
+    seen = {}
+    if config.get("continue_layouts"):
+        if __package__:
+            from .rsi_repair import compare_measurements
+        else:
+            from rsi_repair import compare_measurements
+    for label, path in references.items():
+        if path in seen:
+            row["comparisons"][label] = seen[path]
+            continue
+        data = read(path)
+        if data["inputs"] != row["inputs"] or (path == measurement and data["revision"] != row["parent"]):
+            raise Rejected(f"{label}: stale measurement")
+        old = data["metrics"]
+        record = seen[path] = row["comparisons"][label] = {
+            "revision": data["revision"], "repairs": {},
+            "deltas": {name: {k: [old[name].get(k), candidate[name].get(k)]
+                             for k in ("status", "opens", "introduced_errors", "vias", "track_length_mm", "work", "expansions")
+                             if old[name].get(k) != candidate[name].get(k)}
+                       for name in row["development"]}}
+        guard = evidence_guard(old, candidate, config)
+        gain, partial = compare_checkpoints(old, candidate, row["development"]) if not guard else ("", "")
+        repair = veto = ""
+        if not guard and config.get("continue_layouts"):
+            repair, veto = compare_measurements(config, path, run_dir(root, row["iteration"]) / "candidate.json",
+                                                audit=record["repairs"])
+        record.update(checkpoint_gain=gain, checkpoint_veto=partial, repair_gain=repair,
+                      repair_veto=veto, evidence_veto=guard)
+        if label == "retained":
+            decisions["retained_credit"] = bool(not better and (gain or repair) and not (partial or veto or guard))
+        if guard or partial or veto:
+            decisions["veto"] = label
+            row["feedback"] = "Candidate blocked by comparison checks."
+            raise Rejected(guard or partial or veto)
+    if better:
+        return ""
+    def credit(path):
+        return ". ".join(filter(None, (seen[path]["checkpoint_gain"], seen[path]["repair_gain"])))
+    gain = credit(measurement)
+    decisions["parent_credit"] = bool(gain)
+    # Shadow disagreements must never displace a better retained checkpoint.
+    if bool(gain) != bool(credit(retained)):
+        row["feedback"] = "Checkpoint improvement did not agree across development references."
+        raise Rejected(row["feedback"])
+    return gain
 
 
 class SuppliedPatch:
@@ -436,23 +546,10 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         _, row["feedback"] = evaluator.compare(
             {k: baseline[k] for k in development}, {k: candidate[k] for k in development}, development_cases)
         better, reason = evaluator.compare(baseline, candidate, config["cases"])
-        repair_gain = ""
-        if config.get("continue_layouts"):
-            if __package__:
-                from .rsi_repair import compare_measurements
-            else:
-                from rsi_repair import compare_measurements
-            reference_file = root / (research["measurement"] if research else state["baseline"])
-            repair_gain, repair_veto = compare_measurements(config, reference_file, out / "candidate.json")
-            if repair_veto:
-                raise Rejected(repair_veto)
+        row["full_decision"] = reason
+        gain = compare_references(root, row, state, research, measurement, config, candidate, better)
         if not better:
-            reference = read(root / research["measurement"])["metrics"] if research else baseline
-            gain, veto = compare_checkpoints(reference, candidate, development)
-            if veto:
-                row["feedback"] = veto
-                raise Rejected(veto)
-            gain = ". ".join(filter(None, (gain, repair_gain)))
+            reference = proposal_metrics
             if not gain:
                 if parent != base:
                     # The worker started from research copper. Explain its
@@ -487,6 +584,7 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
                    candidate_baseline=str((out / "candidate.json").relative_to(root)))
         write(out / "result.json", row)
     except Rejected as error:
+        row["veto"] = str(error)
         return finish(root, state, row, "rejected", str(error))
     except Exception as error:
         return finish(root, state, row, "errored", f"{type(error).__name__}: {error}")
