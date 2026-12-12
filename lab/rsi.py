@@ -360,6 +360,7 @@ def compare_references(root, row, state, research, measurement, config, candidat
     row["comparisons"] = {}
     decisions = row["decisions"] = {"full_gain": better}
     seen = {}
+    first_veto = ""
     if config.get("continue_layouts"):
         if __package__:
             from .rsi_repair import compare_measurements
@@ -370,7 +371,9 @@ def compare_references(root, row, state, research, measurement, config, candidat
             row["comparisons"][label] = seen[path]
             continue
         data = read(path)
-        if data["inputs"] != row["inputs"] or (path == measurement and data["revision"] != row["parent"]):
+        if (data["inputs"] != row["inputs"] or (path == measurement and data["revision"] != row["parent"])
+                or (path == incumbent and data["revision"] != row["base"])
+                or (path == retained and research and data["revision"] != research["candidate"])):
             raise Rejected(f"{label}: stale measurement")
         old = data["metrics"]
         record = seen[path] = row["comparisons"][label] = {
@@ -382,23 +385,30 @@ def compare_references(root, row, state, research, measurement, config, candidat
         guard = evidence_guard(old, candidate, config)
         gain, partial = compare_checkpoints(old, candidate, row["development"]) if not guard else ("", "")
         repair = veto = ""
-        if not guard and config.get("continue_layouts"):
+        needed = not first_veto or path == measurement
+        record["repair_checked"] = bool(needed and not guard and config.get("continue_layouts"))
+        if record["repair_checked"]:
             repair, veto = compare_measurements(config, path, run_dir(root, row["iteration"]) / "candidate.json",
                                                 audit=record["repairs"])
         record.update(checkpoint_gain=gain, checkpoint_veto=partial, repair_gain=repair,
                       repair_veto=veto, evidence_veto=guard)
-        if label == "retained":
-            decisions["retained_credit"] = bool(not better and (gain or repair) and not (partial or veto or guard))
-        if guard or partial or veto:
+        if not first_veto and (guard or partial or veto):
             decisions["veto"] = label
-            row["feedback"] = "Candidate blocked by comparison checks."
-            raise Rejected(guard or partial or veto)
+            first_veto = guard or partial or veto
+
+    def credit(path):
+        report = seen[path]
+        if better or any(report[k] for k in ("checkpoint_veto", "repair_veto", "evidence_veto")):
+            return ""
+        return ". ".join(filter(None, (report["checkpoint_gain"], report["repair_gain"])))
+
+    gain = credit(measurement)
+    decisions.update(retained_credit=bool(credit(retained)), parent_credit=bool(gain))
+    if first_veto:
+        row["feedback"] = "Candidate blocked by comparison checks."
+        raise Rejected(first_veto)
     if better:
         return ""
-    def credit(path):
-        return ". ".join(filter(None, (seen[path]["checkpoint_gain"], seen[path]["repair_gain"])))
-    gain = credit(measurement)
-    decisions["parent_credit"] = bool(gain)
     # Shadow disagreements must never displace a better retained checkpoint.
     if bool(gain) != bool(credit(retained)):
         row["feedback"] = "Checkpoint improvement did not agree across development references."
@@ -522,6 +532,10 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
             measurement = root / research["measurement"]
             proposal_metrics = read(measurement)["metrics"]
         row["parent"] = parent
+        if research and parent != base:
+            origin = read(measurement)
+            if origin["inputs"] != inputs or origin["revision"] != parent:
+                raise Rejected("stale research parent")
         development = development_summary(proposal_metrics, row["development"])
         history = []
         if not supplied:
@@ -633,6 +647,8 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
                     delta = row["feedback"]
                     row["feedback"] = f"No additional checkpoint gain over the research parent. {delta}"
                     raise Rejected(f"No additional checkpoint gain over the research parent. Full-board decision: {reason}")
+                if row["feedback"] != reason:
+                    row["feedback"] += " No promotable full-board gain."
                 raise Rejected(reason)
             for protected in (baseline, read(root / state["anchor"])["metrics"]):
                 safe, protection = evaluator.compare(protected, candidate, config["cases"], require_gain=False, research=True)

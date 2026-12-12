@@ -455,3 +455,25 @@ def test_single_sanitized_correction_and_policy_reset(lab, monkeypatch, enabled)
     rsi.once(*lab)
     assert proposer.propose.call_args.args[3] == []
     assert first["seconds"].keys() >= {"test", "proposal"}
+
+
+def test_retained_veto_does_not_hide_actual_incumbent_gain(tmp_path):
+    root = tmp_path
+    def sample(revision, opens):
+        grade = dict(opens=opens, geometry_ok=True, introduced_errors=0, introduced_findings=[])
+        data = {"example": {"request_sha256": "same", "frontier": grade}}
+        rsi.write(root / revision, dict(revision=revision, metrics=data, inputs="i"))
+        return data
+    sample("retained", 2)
+    sample("base", 6)
+    candidate = sample("candidate", 3)
+    research = {"candidate": "retained", "measurement": "retained"}
+    state = {"baseline": "base", "anchor": "base"}
+    row = dict(base="base", parent="base", development=["example"], inputs="i", iteration=4)
+    cfg = {"cases": [{"name": "example", "role": "development"}]}
+    with pytest.raises(rsi.Rejected, match="checkpoint"):
+        rsi.compare_references(root, row, state, research, root / "base", cfg, candidate, False)
+    assert row["decisions"] == {"full_gain": False, "parent_credit": True,
+                                "retained_credit": False, "veto": "retained"}
+    assert row["comparisons"]["parent"]["checkpoint_gain"].startswith("example: 6 to 3")
+    assert set(row["comparisons"]) == {"incumbent", "retained", "parent", "anchor"}
