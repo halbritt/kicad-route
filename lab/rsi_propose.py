@@ -544,7 +544,7 @@ def _prompt(source: dict, development: dict, history: list, iteration: int, time
     quality = target is not None and development[target].get("passes") is True
     analysis, relevance, primary = "", None, []
     if quality:
-        analysis = f"Quality target: {target}. Reduce vias or track length while keeping all passes.\\n"
+        analysis = f"Quality target: {target}. Reduce vias or track length while keeping all passes.\n"
     elif failing:
         if target is None:
             target = failing[(iteration - 1) % len(failing)][0]
@@ -559,6 +559,10 @@ def _prompt(source: dict, development: dict, history: list, iteration: int, time
         "board, reduce native opens or new DRC errors, or shorten copper or remove vias on a passing board. "
         "Reducing reported work or expansions alone does not qualify. Preserve the meaning of all counters. "
     )
+    if plan.get("observations"):
+        objective += ("For a no-edit answer on the selected target, you can use exactly one hypothesis "
+                      "[observe:contact], [observe:joins], [observe:blockers] or [observe:work]. "
+                      "These request existing input witnesses, repeated join leaders, observed probes or stage totals. ")
     if any(isinstance(m, dict) and (m.get("frontier") or m.get("net_probe")) for m in development.values()):
         objective += (
             "The frontier is the KiCad grade of copper at the last route-unit boundary in an exact "

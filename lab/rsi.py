@@ -12,7 +12,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
+
+try:
+    import rsi_schedule as schedule
+except ModuleNotFoundError:
+    from lab import rsi_schedule as schedule
 
 
 def read(path):
@@ -410,9 +417,22 @@ class SuppliedPatch:
         return self.patch
 
 
-def for_proposer(root, iteration, names):
+@contextmanager
+def phase(row, name):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        row.setdefault("seconds", {})[name] = time.monotonic() - start
+
+
+def for_proposer(root, iteration, names, *, inputs, parent, policy):
     history = []
     for row in past(root, iteration):
+        if (row.get("inputs") != inputs or row.get("policy") != policy or not row.get("served")
+                or row.get("supplied") or (row.get("parent") != parent and not (
+                    row.get("status") in ("accepted", "research") and row.get("candidate") == parent))):
+            continue
         if not set(row.get("development", [])).issubset(names):
             continue
         if "feedback" not in row:
@@ -477,10 +497,26 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         research = state.get("research", {})
         if research.get("inputs") != inputs or research.get("base") != base:
             research = {}
+        supplied = isinstance(proposer, SuppliedPatch)
+        source_policy = config.get("source_policy", "classic")
+        if source_policy not in ("classic", "execution"):
+            raise ValueError("invalid source policy")
+        balanced = config.get("balanced_targets", False)
+        observe = config.get("observations", False)
+        correct = config.get("correct_once", False)
+        families = config.get("challenge_cases", [])
+        policy = digest([source_policy, balanced, families, observe, correct, config.get("codex_profile"),
+                         config.get("proposal_timeout_seconds"),
+                         *[hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
+                           for f in ("rsi_propose.py", "rsi_schedule.py")]])
+        row.update(supplied=supplied, policy=policy)
+        served = [r for r in past(root, number) if r.get("inputs") == inputs and r.get("policy") == policy
+                  and r.get("served") and not r.get("supplied") and r.get("base") == base]
+        turn = len(served) + 1 if balanced else number
         parent = base
         proposal_metrics = baseline
         measurement = root / state["baseline"]
-        if research and number % 4 and not isinstance(proposer, SuppliedPatch):
+        if research and turn % 4 and not supplied:
             parent = research["candidate"]
             git(tree, "checkout", "--quiet", "--detach", parent)
             measurement = root / research["measurement"]
@@ -488,7 +524,7 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         row["parent"] = parent
         development = development_summary(proposal_metrics, row["development"])
         history = []
-        if not isinstance(proposer, SuppliedPatch):
+        if not supplied:
             development = proposal_evidence(proposal_metrics, row["development"], measurement)
             if config.get("development_frontiers"):
                 if __package__:
@@ -504,14 +540,37 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
                         development[name]["repair_comparison"] = item["paired"]
                         if item.get("last_attempt"):
                             development[name]["repair_attempt"] = item["last_attempt"]
-            history = for_proposer(root, number, set(development))
+            history = for_proposer(root, number, set(development), inputs=inputs, parent=parent, policy=policy)
+            last = next((r for r in served if r["parent"] == parent), {})
+            if observe and last.get("observation"):
+                answer = last["observation"]
+                if answer["target"] in development:
+                    development[answer["target"]]["observation"] = answer["result"]
+            if correct and last.get("correction") and not last.get("retry_of"):
+                row["retry_of"] = last["iteration"]
+                row["correction_target"] = last.get("selection", {}).get("target")
+                history.append({"iteration": last["iteration"], "feedback":
+                                "One correction attempt. " + last["correction"]})
         options = {k: config[k] for k in ("codex_profile", "proposal_timeout_seconds") if k in config}
-        options["iteration"] = number
+        options.update(iteration=turn, source_policy=source_policy, record_selection=True)
+        if not supplied and (balanced or observe):
+            slot = schedule.target_plan(development, served, parent, families)
+            if row.get("correction_target") in development:
+                slot.update(kind="correction", target=row["correction_target"],
+                            mechanism=development[row["correction_target"]].get("status", "unknown"))
+            row["slot"] = slot
+            options.update(target=slot["target"], observations=observe)
         options["timed_development"] = [name for name in sorted(development)
                                         if baseline[name].get("performance_cpu_s")]
         proposal_dir = out / "proposal"
         proposal_dir.mkdir()
-        patch = proposer.propose(tree, options, development, history, proposal_dir)
+        with phase(row, "proposal"):
+            try:
+                patch = proposer.propose(tree, options, development, history, proposal_dir)
+                row["served"] = not supplied
+            finally:
+                if (proposal_dir / "selection.json").is_file():
+                    row["selection"] = read(proposal_dir / "selection.json")
         hypothesis = proposal_dir / "hypothesis.json"
         if hypothesis.is_file():
             row["hypothesis"] = read(hypothesis)["hypothesis"]
@@ -519,6 +578,18 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
             raise RuntimeError("proposal generator changed the proposed base checkout")
         if patch is None or not patch.strip():
             row["feedback"] = "No patch proposed"
+            if not supplied and observe and (kind := schedule.request(row.get("hypothesis", ""))):
+                target = options["target"]
+                visible = development[target].copy()
+                visible.pop("observation", None)
+                key = digest([policy, inputs, parent, target, kind, proposal_metrics[target]["request_sha256"],
+                              visible.get("search_profile"), visible.get("failure_diagnostics")])
+                prior = next((r for r in served if r.get("observation", {}).get("key") == key), None)
+                if prior is None:
+                    row["observation"] = {"key": key, "target": target, "kind": kind,
+                                          "result": schedule.observe(kind, visible)}
+                else:
+                    row["feedback"] = "Measurement already requested. Try another mechanism."
             return finish(root, state, row, "no-change", "proposer supplied no patch")
         (out / "proposal.patch").write_text(patch)
         row["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()
@@ -538,31 +609,35 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         del row["feedback"]
         row["candidate"] = git(tree, "rev-parse", "HEAD")
         write(out / "result.json", row)
-        if not test_candidate(tree, config, out):
+        with phase(row, "test"):
+            passed = test_candidate(tree, config, out)
+        if not passed:
+            if correct and not supplied and not row.get("retry_of"):
+                row["correction"] = schedule.failure_category(out / "cargo-test.log")
             row["feedback"] = "Rust engine tests failed"
             raise Rejected("Rust engine tests failed; see cargo-test.log")
-        candidate = measured(evaluator, tree, config, out, "candidate", row["candidate"], inputs)
+        with phase(row, "measurement"):
+            candidate = measured(evaluator, tree, config, out, "candidate", row["candidate"], inputs)
         development_cases = [c for c in config["cases"] if c["role"] == "development"]
         _, row["feedback"] = evaluator.compare(
-            {k: baseline[k] for k in development}, {k: candidate[k] for k in development}, development_cases)
+            {k: proposal_metrics[k] for k in development}, {k: candidate[k] for k in development}, development_cases)
         better, reason = evaluator.compare(baseline, candidate, config["cases"])
         row["full_decision"] = reason
-        gain = compare_references(root, row, state, research, measurement, config, candidate, better)
+        with phase(row, "protection"):
+            gain = compare_references(root, row, state, research, measurement, config, candidate, better)
         if not better:
-            reference = proposal_metrics
             if not gain:
                 if parent != base:
                     # The worker started from research copper. Explain its
                     # marginal result against the same development boards.
-                    _, delta = evaluator.compare(
-                        {k: reference[k] for k in development},
-                        {k: candidate[k] for k in development}, development_cases)
+                    delta = row["feedback"]
                     row["feedback"] = f"No additional checkpoint gain over the research parent. {delta}"
                     raise Rejected(f"No additional checkpoint gain over the research parent. Full-board decision: {reason}")
                 raise Rejected(reason)
             for protected in (baseline, read(root / state["anchor"])["metrics"]):
                 safe, protection = evaluator.compare(protected, candidate, config["cases"], require_gain=False, research=True)
                 if not safe:
+                    row["feedback"] = "Development gain blocked by full-board protection."
                     raise Rejected(f"research gain blocked by full-board protection: {protection}")
             # Keep the measured source reachable independently of the incumbent.
             git(store, "fetch", "--no-tags", tree, f'+{row["candidate"]}:refs/rsi/research')
@@ -578,6 +653,7 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
             protected, anchor_reason = evaluator.compare(anchor["metrics"], candidate, config["cases"],
                                                          require_gain=False)
             if not protected:
+                row["feedback"] = "Development gain blocked by anchor protection."
                 raise Rejected(f"against initial measurements: {anchor_reason}")
         git(store, "fetch", "--no-tags", tree, f'+{row["candidate"]}:refs/rsi/last-measured-gain')
         row.update(status="promoting", reason=reason,

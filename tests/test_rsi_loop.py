@@ -417,3 +417,41 @@ def test_promotion_checks_repair_against_anchor(lab, monkeypatch):
     second = rsi.once(*lab)
     assert second["status"] == "rejected" and second["decisions"]["veto"] == "anchor"
     assert "private" not in second["feedback"] and paired.call_count == 3
+
+
+def test_quota_preserves_target_and_duplicate_observation_rotates(lab):
+    cfg, _, proposer = lab
+    cfg.update(balanced_targets=True, observations=True)
+    def ask(tree, options, development, history, out):
+        rsi.write(out / "hypothesis.json", {"hypothesis": "[observe:work]"})
+    proposer.propose.side_effect = RuntimeError("quota unavailable")
+    failed = rsi.once(*lab)
+    assert failed["status"] == "errored" and not failed.get("served")
+    proposer.propose.side_effect = ask
+    first = rsi.once(*lab)
+    assert first["slot"] == failed["slot"] and "unavailable" in first["observation"]["result"]
+    second = rsi.once(*lab)
+    assert "observation" not in second and second["slot"]["ordinal"] == 1
+    assert "observation" in proposer.propose.call_args.args[2]["example"]
+    rsi.once(*lab)
+    assert "observation" not in proposer.propose.call_args.args[2]["example"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_single_sanitized_correction_and_policy_reset(lab, monkeypatch, enabled):
+    cfg, _, proposer = lab
+    cfg["correct_once"] = enabled
+    def fail(tree, config, out):
+        (out / "cargo-test.log").write_text("error[E0101]: private /private/file")
+        return False
+    monkeypatch.setattr(rsi, "test_candidate", fail)
+    proposer.propose.side_effect = [patch(), patch(1, 3), None, None]
+    first, second = rsi.once(*lab), rsi.once(*lab)
+    assert ("retry_of" in second) == enabled
+    history = json.dumps(proposer.propose.call_args.args[3])
+    assert ("E0101" in history) == enabled and "private" not in history
+    assert not rsi.once(*lab).get("retry_of")
+    cfg["source_policy"] = "execution"
+    rsi.once(*lab)
+    assert proposer.propose.call_args.args[3] == []
+    assert first["seconds"].keys() >= {"test", "proposal"}
