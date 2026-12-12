@@ -477,3 +477,14 @@ def test_retained_veto_does_not_hide_actual_incumbent_gain(tmp_path):
                                 "retained_credit": False, "veto": "retained"}
     assert row["comparisons"]["parent"]["checkpoint_gain"].startswith("example: 6 to 3")
     assert set(row["comparisons"]) == {"incumbent", "retained", "parent", "anchor"}
+
+
+def test_actual_invalid_response_counts_as_served(lab):
+    cfg, _, proposer = lab
+    cfg["balanced_targets"] = True
+    def invalid(tree, options, dev, history, out):
+        rsi.write(out / "selection.json", {"response_received": True})
+        raise ValueError("overlapping edits")
+    proposer.propose.side_effect = invalid
+    a, b = rsi.once(*lab), rsi.once(*lab)
+    assert a["served"] and a["status"] == "errored" and b["slot"]["ordinal"] == 1

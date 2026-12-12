@@ -50,3 +50,18 @@ def test_error_codes_only(tmp_path):
     assert policy.failure_category(log) == "Rust test assertion failed"
     log.write_text("private")
     assert policy.failure_category(log) is None
+
+
+def test_contact_uses_only_verified_geometry(tmp_path):
+    import hashlib
+    path = tmp_path / "request.json"
+    request = {"pads": [{"id": "a", "net": 1, "at": [10, 10], "layers": ["F.Cu"],
+                         "shape": {"kind": "rect", "half_size_nm": [1, 1]}}],
+               "graphics": [{"id": "g", "net": 0, "layer": "F.Cu", "shape": {"kind": "polygon",
+                   "filled": True, "outer": [[0, 0], [20, 0], [20, 20], [0, 20]], "width_nm": 1}}]}
+    path.write_text(json.dumps(request))
+    metric = {"reason": "isolated surface pad a (U1) is enclosed by foreign copper polygon g on F.Cu",
+              "request_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    assert policy.contact(path, metric) == {"enclosure_proved": True, "cells": 1}
+    path.write_text("{}")
+    assert "unavailable" in policy.contact(path, metric)

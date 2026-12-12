@@ -329,3 +329,16 @@ def test_explicit_quality_target_is_independent_of_retrieval_policy():
         assert "Quality target: ok" in prompt and "scope until every" not in prompt
     with pytest.raises(worker.ProposalError):
         worker._prompt(_engine(), dev, [], 7, plan={"target": "not_visible"})
+
+
+def test_quota_rejection_leaves_readable_unserved_selection(tmp_path, monkeypatch):
+    (tmp_path / "auth.json").write_text("{}")
+    monkeypatch.setattr(worker, "_codex_command", lambda *a: (["codex"], {}))
+    monkeypatch.setattr(worker, "_run_codex", lambda *a: (0, "Logged in using ChatGPT", ""))
+    monkeypatch.setattr(worker, "_rust_source", lambda *a: {})
+    monkeypatch.setattr(worker, "_prompt", lambda *a, **kw: "visible only")
+    monkeypatch.setattr(worker, "_read_quota", lambda: {})
+    with pytest.raises(worker.ProposalError):
+        worker._propose(tmp_path, {}, [], tmp_path, "codex", tmp_path, 10, 1, (), {"record_selection": True})
+    audit = json.loads((tmp_path / "selection.json").read_text())
+    assert "response_received" not in audit and len(audit["prompt_sha256"]) == 64

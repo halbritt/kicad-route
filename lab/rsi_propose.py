@@ -699,7 +699,7 @@ def _propose(tree, development, history, out, account_id, account_home, timeout,
         prompt = _prompt(source, development, history, iteration, timed_cases, plan=plan, audit=audit)
         audit["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
         if plan and plan.get("record_selection"):
-            (out / "selection.json").write_text(json.dumps(audit, sort_keys=True) + "\\n")
+            (out / "selection.json").write_text(json.dumps(audit, sort_keys=True) + "\n")
         schema = work / "response.schema.json"
         schema.write_text(json.dumps(_SCHEMA), encoding="utf-8")
         response = work / "response.json"
@@ -730,6 +730,9 @@ def _propose(tree, development, history, out, account_id, account_home, timeout,
             if "unauthorized" in detail or "401" in detail or "log in" in detail:
                 raise ProposalError(f"Codex subscription authentication failed for {account_id}; renew its ChatGPT login")
             raise ProposalError(f"Codex proposal exited with status {code}; check the installed CLI and {account_id} subscription")
+        if plan and plan.get("record_selection"):
+            audit["response_received"] = True
+            (out / "selection.json").write_text(json.dumps(audit, sort_keys=True) + "\n")
         if not response.is_file() or response.stat().st_size > _MAX_RESPONSE:
             raise ProposalError("Codex did not produce a bounded structured proposal")
         try:

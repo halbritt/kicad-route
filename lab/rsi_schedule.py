@@ -1,6 +1,13 @@
 """Pure scheduling and bounded read-only observations of visible campaign data."""
 from collections import Counter
+import hashlib
+import json
 import re
+
+if __package__:
+    from . import rsi_contact
+else:
+    import rsi_contact
 
 SLOTS = ("frontier", "family", "frontier", "quality", "frontier", "family", "frontier", "retry")
 REQUESTS = ("contact", "joins", "blockers", "work")
@@ -32,11 +39,35 @@ def request(text):
     return match[1] if match else None
 
 
-def observe(kind, visible):
+def contact(path, metric):
+    """Use only the controller-selected file, verified against the measured request."""
+    try:
+        if path.is_symlink() or path.stat().st_size > 16 * 1024**2:
+            return {"unavailable": "unsupported request file"}
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != metric["request_sha256"]:
+            return {"unavailable": "request digest mismatch"}
+        match = rsi_contact.refusal(metric)
+        if not match:
+            return {"unavailable": "no enclosed-pad refusal"}
+        request = json.loads(raw)
+        pad, = [p for p in request["pads"] if p["id"] == match[1]]
+        polygon, = [g for g in request["graphics"] if g["id"] == match[2]]
+        if len(polygon["shape"]["outer"]) > 256:
+            return {"unavailable": "polygon exceeds observation budget"}
+        result = rsi_contact.certificate(pad, polygon, max_cells=4096)
+        return {"enclosure_proved": result["proved"], "cells": result.get("cells", 0)}
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RecursionError):
+        return {"unavailable": "missing or unsupported contact geometry"}
+
+
+def observe(kind, visible, *, request_path=None, metric=None):
     """No command, board path or expression from a proposal is interpreted."""
     if kind not in REQUESTS:
         raise ValueError("unsupported observation")
     if kind == "contact":
+        if request_path is not None and metric is not None:
+            return contact(request_path, metric)
         block = visible.get("failure_diagnostics", {}).get("preflight_block") or {}
         if block.get("kind") == "enclosed_surface_pad":
             return {k: block[k] for k in ("kind", "net_pad_count", "pad_is_surface_only",

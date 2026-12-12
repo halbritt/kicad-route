@@ -518,7 +518,7 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
         policy = digest([source_policy, balanced, families, observe, correct, config.get("codex_profile"),
                          config.get("proposal_timeout_seconds"),
                          *[hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
-                           for f in ("rsi_propose.py", "rsi_schedule.py")]])
+                           for f in ("rsi_propose.py", "rsi_schedule.py", "rsi_contact.py", "rsi_profile.py")]])
         row.update(supplied=supplied, policy=policy)
         served = [r for r in past(root, number) if r.get("inputs") == inputs and r.get("policy") == policy
                   and r.get("served") and not r.get("supplied") and r.get("base") == base]
@@ -585,6 +585,8 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
             finally:
                 if (proposal_dir / "selection.json").is_file():
                     row["selection"] = read(proposal_dir / "selection.json")
+                    if not supplied and row["selection"].get("response_received"):
+                        row["served"] = True
         hypothesis = proposal_dir / "hypothesis.json"
         if hypothesis.is_file():
             row["hypothesis"] = read(hypothesis)["hypothesis"]
@@ -600,8 +602,10 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
                               visible.get("search_profile"), visible.get("failure_diagnostics")])
                 prior = next((r for r in served if r.get("observation", {}).get("key") == key), None)
                 if prior is None:
-                    row["observation"] = {"key": key, "target": target, "kind": kind,
-                                          "result": schedule.observe(kind, visible)}
+                    request_path = measurement.with_suffix("") / target / "native/request.json"
+                    answer = schedule.observe(kind, visible, request_path=request_path,
+                                              metric=proposal_metrics[target])
+                    row["observation"] = {"key": key, "target": target, "kind": kind, "result": answer}
                 else:
                     row["feedback"] = "Measurement already requested. Try another mechanism."
             return finish(root, state, row, "no-change", "proposer supplied no patch")
