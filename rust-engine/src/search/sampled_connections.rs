@@ -55,6 +55,8 @@ impl Tree {
         Ok(Some(i))
     }
     fn nearest(&self, engine: &Engine, p: Point, l: Option<u8>) -> Result<Option<usize>, Failure> {
+        #[cfg(feature = "route-trace")]
+        let _scan = engine.work.observe(crate::trace::Cost::SampledTree);
         engine.work.charge(self.nodes.len() as u64)?;
         Ok(self
             .nodes
@@ -67,6 +69,8 @@ impl Tree {
     // A nearer vertex behind a pin row must not hide a visible vertex
     // approaching the same terminal from the other side.
     fn neighbors(&self, engine: &Engine, p: Point, layer: u8) -> Result<Vec<usize>, Failure> {
+        #[cfg(feature = "route-trace")]
+        let _scan = engine.work.observe(crate::trace::Cost::SampledTree);
         engine.work.charge(self.nodes.len() as u64)?;
         let mut sectors = [None; 8];
         for (i, node) in self.nodes.iter().enumerate() {
@@ -260,6 +264,43 @@ fn terminal_groups(engine: &Engine, net: u32) -> Result<Vec<BTreeSet<(Point, u8)
     Ok(all)
 }
 fn connect(
+    engine: &Engine,
+    net: u32,
+    groups: &[BTreeSet<(Point, u8)>],
+    expanded: &mut u64,
+    limit: u64,
+    sequence_offset: u64,
+    round: u64,
+) -> Result<Option<Vec<PathEdge>>, Failure> {
+    #[cfg(feature = "route-trace")]
+    engine.work.enter(
+        "sampled_join",
+        Some(RouteUnitId::SingleNet(net)),
+        groups.len(),
+        *expanded,
+    );
+    let path = connect_inner(engine, net, groups, expanded, limit, sequence_offset, round);
+    #[cfg(feature = "route-trace")]
+    {
+        let status = match &path {
+            Ok(Some(_)) => Status::Complete,
+            Ok(None) => Status::Unroutable,
+            Err(e) => e.status,
+        };
+        engine.work.leave(
+            *expanded,
+            status,
+            if status == Status::Complete {
+                "path"
+            } else {
+                "failed"
+            },
+            None,
+        );
+    }
+    path
+}
+fn connect_inner(
     engine: &Engine,
     net: u32,
     groups: &[BTreeSet<(Point, u8)>],
@@ -566,9 +607,21 @@ pub(crate) fn solve(
                 }
                 let n = groups.len();
                 let sequence_offset = net as u64 * 31 + round * 293 + joins * 7;
-                let Some(edges) =
-                    connect(engine, net, &groups, expanded, end, sequence_offset, round)?
-                else {
+                #[cfg(feature = "route-trace")]
+                engine
+                    .work
+                    .enter("sampled_attempt", Some(u.id), n, *expanded);
+                let path = connect(engine, net, &groups, expanded, end, sequence_offset, round);
+                #[cfg(feature = "route-trace")]
+                if !matches!(&path, Ok(Some(_))) {
+                    engine.work.leave(
+                        *expanded,
+                        path.as_ref().err().map_or(Status::Unroutable, |e| e.status),
+                        "failed",
+                        None,
+                    );
+                }
+                let Some(edges) = path? else {
                     break;
                 };
                 let result = engine
@@ -583,6 +636,13 @@ pub(crate) fn solve(
                         Ok(())
                     })
                     .map_err(Failure::from);
+                #[cfg(feature = "route-trace")]
+                engine.work.leave(
+                    *expanded,
+                    result.as_ref().err().map_or(Status::Complete, |e| e.status),
+                    if result.is_ok() { "commit" } else { "rollback" },
+                    None,
+                );
                 match result {
                     Ok(()) => joins += 1,
                     Err(e) if e.status == Status::Unroutable => break,

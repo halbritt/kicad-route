@@ -14,6 +14,8 @@ pub struct RouteControl {
 #[derive(Debug)]
 pub(crate) struct WorkBudget {
     pub limits: Limits,
+    #[cfg(feature = "route-trace")]
+    pub(crate) trace: crate::trace::Trace,
     used: Cell<u64>,
     active: Cell<bool>,
     pending_setup_work: Cell<u64>,
@@ -27,6 +29,8 @@ impl WorkBudget {
     pub fn with_control(limits: Limits, control: Option<RouteControl>) -> Self {
         Self {
             limits,
+            #[cfg(feature = "route-trace")]
+            trace: Default::default(),
             used: Cell::new(0),
             active: Cell::new(false),
             pending_setup_work: Cell::new(0),
@@ -37,6 +41,8 @@ impl WorkBudget {
     pub fn with_setup_work(limits: Limits, control: Option<RouteControl>, setup_work: u64) -> Self {
         Self {
             limits,
+            #[cfg(feature = "route-trace")]
+            trace: Default::default(),
             used: Cell::new(setup_work),
             active: Cell::new(false),
             pending_setup_work: Cell::new(setup_work),

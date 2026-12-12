@@ -191,6 +191,10 @@ fn rescue(
         let end = stop.min(
             *expanded + ((stop - *expanded) / (4usize.saturating_sub(k).max(1) as u64)).max(24),
         );
+        #[cfg(feature = "route-trace")]
+        engine
+            .work
+            .enter("rescue", Some(RouteUnitId::SingleNet(net)), 0, *expanded);
         let trial = engine
             .transaction(|tx| -> Result<(), Failure> {
                 let mut old = Vec::new();
@@ -249,6 +253,13 @@ fn rescue(
                 Ok(())
             })
             .map_err(Failure::from);
+        #[cfg(feature = "route-trace")]
+        engine.work.leave(
+            *expanded,
+            trial.as_ref().err().map_or(Status::Complete, |e| e.status),
+            if trial.is_ok() { "commit" } else { "rollback" },
+            None,
+        );
         match trial {
             Ok(()) => return Ok(true),
             Err(e) if e.status == Status::Unroutable => {}
@@ -285,6 +296,8 @@ fn try_exchange(
     for &v in &victims {
         old.push((v, generated_edges(engine, v)?));
     }
+    #[cfg(feature = "route-trace")]
+    engine.work.enter("exchange", None, 0, *expanded);
     let trial = engine
         .transaction(|tx| -> Result<usize, Failure> {
             for &v in &victims {
@@ -374,6 +387,13 @@ fn try_exchange(
             Ok(total - after)
         })
         .map_err(Failure::from);
+    #[cfg(feature = "route-trace")]
+    engine.work.leave(
+        *expanded,
+        trial.as_ref().err().map_or(Status::Complete, |e| e.status),
+        if trial.is_ok() { "commit" } else { "rollback" },
+        None,
+    );
     match trial {
         Ok(gain) => Ok(gain),
         Err(e) if e.status == Status::Unroutable => Ok(0),
@@ -424,6 +444,8 @@ pub(super) fn repair(
     let per_net = states / (terminals.len() as u64);
     // Retain the real disconnected endpoints. Propose paths with just the
     // original board and protected units present. Roll back every removal.
+    #[cfg(feature = "route-trace")]
+    engine.work.enter("plan", None, 0, *expanded);
     let plan = engine
         .transaction(|tx| -> Result<(), Failure> {
             for &v in &active {
@@ -456,6 +478,13 @@ pub(super) fn repair(
             Err(no_improvement())
         })
         .map_err(Failure::from);
+    #[cfg(feature = "route-trace")]
+    engine.work.leave(
+        *expanded,
+        plan.as_ref().err().map_or(Status::Complete, |e| e.status),
+        if plan.is_ok() { "commit" } else { "rollback" },
+        None,
+    );
     if let Err(e) = plan {
         if e.status != Status::Unroutable {
             return Err(e);
