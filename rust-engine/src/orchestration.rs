@@ -2171,10 +2171,7 @@ fn phase_pre_snapshot_admission(
             result.request.project_sha256 = admitted_source.project_sha256.clone();
         }
         if let Some(dru_bytes) = &admitted_source.dru_bytes {
-            crate::kicad_format::sidecars::check_dru_framing(dru_bytes)
-                .map_err(format_error_to_op_status)?;
-            crate::rules::parse_kicad_dru(dru_bytes)
-                .map_err(|f| (map_routing_status(f.status), f.reason))?;
+            // Keep the admitted identity even if a rule later refuses search.
             if let Some(canon_src) = &result.source.canonical_path {
                 result.request.dru_path = Some(
                     Path::new(canon_src)
@@ -2184,6 +2181,10 @@ fn phase_pre_snapshot_admission(
                 );
             }
             result.request.dru_sha256 = admitted_source.dru_sha256.clone();
+            crate::kicad_format::sidecars::check_dru_framing(dru_bytes)
+                .map_err(format_error_to_op_status)?;
+            crate::rules::parse_kicad_dru(dru_bytes)
+                .map_err(|f| (map_routing_status(f.status), f.reason))?;
         }
 
         let rules_bytes = match &config.rules {
