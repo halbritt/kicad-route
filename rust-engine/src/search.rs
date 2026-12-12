@@ -9,6 +9,7 @@ mod axial_intervals;
 mod budgeted_terminal;
 mod confined_runs;
 mod contact_bound;
+mod graphic_start;
 mod layer_crossing;
 mod monotone_trunk;
 pub(crate) use monotone_trunk::clear_span;
@@ -621,7 +622,17 @@ fn join_from_first(
             frontier,
             batch,
         )
-        .map(|p| p.edges)
+        .and_then(|mut path| {
+            if !engine.input.graphics.is_empty() {
+                graphic_start::trim(
+                    &mut path.edges,
+                    &groups[0],
+                    engine.all_layers_slice(),
+                    &engine.work,
+                )?;
+            }
+            Ok(path.edges)
+        })
     };
     let mut result = try_from(groups, frontier.as_deref_mut());
     if matches!(groups, [a, b] if matches!(a.as_slice(), [Copper::Pad(_)]) &&
