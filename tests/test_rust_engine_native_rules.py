@@ -1,4 +1,5 @@
 """Public custom-rule acceptance under the installed native KiCad rule compiler."""
+import hashlib
 import json
 
 import pcbnew
@@ -97,3 +98,125 @@ def test_native_custom_rule_check_detects_a_discarded_file_on_an_unrouted_board(
             unrouted_board, project, valid + b'(rule bad (constraint no_such_constraint (min 0.1mm)))\n', 30)
     assert unrouted_board.read_bytes() == original
     assert not unrouted_board.with_suffix('.kicad_dru').exists()
+
+
+@pytest.mark.parametrize('artwork', [
+    '',
+    '(rule line (constraint text_thickness (min 0.15mm)))',
+    '(rule height (layer "?.Silkscreen") (constraint text_height (min 1mm)))',
+    '''(rule legend (layer "?.Silkscreen") (condition "A.Type == 'Text' || A.Type == 'Text Box'")
+            (constraint text_thickness (min 0.15mm)) (constraint text_height (min 1mm)))''',
+    '''(rule pad_silk (layer outer) (condition "A.Type == 'pad' && B.Layer == '?.Silkscreen'")
+            (constraint silk_clearance (min 0.15mm)))''',
+])
+def test_static_artwork_never_masks_copper_rule(unrouted_board, tmp_path, guarded_cli, artwork):
+    run, _ = guarded_cli
+    rules = unrouted_board.with_suffix('.kicad_dru')
+    text = f'''(version 1)
+{artwork}
+(rule wide (layer outer) (condition "A.Type == 'Track'") (constraint track_width (min 0.35mm)))
+'''
+    rules.write_text(text)
+    original = unrouted_board.read_bytes()
+    output = tmp_path / 'routed.kicad_pcb'
+    proc = run([str(_built_rust_engine(run)), 'route-native', str(unrouted_board), str(output)],
+               check=False)
+    op = json.loads(proc.stdout)
+    assert proc.returncode == 0 and op['status'] == 'complete', op.get('reason')
+    assert unrouted_board.read_bytes() == original and rules.read_text() == text
+    assert output.with_suffix('.kicad_dru').read_text() == text
+    saved = pcbnew.LoadBoard(str(output))
+    tracks = [t for t in saved.GetTracks() if not isinstance(t, pcbnew.PCB_VIA)]
+    assert {t.GetWidth() for t in tracks} == {350_000}
+    # A deliberately narrowed copy must also trip the native compiler's rule.
+    tracks[0].SetWidth(200_000)
+    invalid = tmp_path / 'invalid.kicad_pcb'
+    assert pcbnew.SaveBoard(str(invalid), saved)
+    invalid.with_suffix('.kicad_dru').write_text(text)
+    report = tmp_path / 'report.json'
+    run(['kicad-cli', 'pcb', 'drc', '--refill-zones', '--format', 'json',
+         '--severity-all', '--output', str(report), str(invalid)])
+    assert any(v['type'] == 'track_width' and v['severity'] == 'error'
+               for v in json.loads(report.read_text())['violations'])
+
+
+@pytest.mark.parametrize(('rule', 'reason'), [
+    ('(rule via_silk (condition "A.Type == \'*Text\' && B.Type == \'Via\'") '
+     '(constraint silk_clearance (min 0.2mm)))', 'silk_clearance'),
+    ('(rule unknown (constraint text_height (min 1mm)) '
+     '(constraint via_drill (min 0.12mm)))', 'via_drill'),
+    ('(rule unmodeled (condition "A.isPlated()") (constraint hole_size (min 0.5mm)))',
+     'isPlated'),
+])
+def test_unhandled_rule_after_text_is_still_refused(unrouted_board, tmp_path, guarded_cli, rule, reason):
+    run, _ = guarded_cli
+    rules = unrouted_board.with_suffix('.kicad_dru')
+    text = f'(version 1)\n(rule line (constraint text_thickness (min 0.1mm)))\n{rule}\n'
+    rules.write_text(text)
+    source = unrouted_board.read_bytes()
+    output = tmp_path / 'routed.kicad_pcb'
+    proc = run([str(_built_rust_engine(run)), 'route-native', str(unrouted_board), str(output)],
+               check=False)
+    op = json.loads(proc.stdout)
+    assert proc.returncode != 0 and op['status'] == 'unsupported'
+    assert reason in op['reason'] and not op['publication']['published']
+    assert '1 of 2, 0 routing, 1 native grade only' in op['reason']
+    assert op['request']['dru_sha256'] == hashlib.sha256(text.encode()).hexdigest()
+    assert not output.exists()
+    assert unrouted_board.read_bytes() == source and rules.read_text() == text
+
+
+def test_grouped_text_stays_in_native_grade_with_via_restrictions(unrouted_board, tmp_path, guarded_cli):
+    run, _ = guarded_cli
+    board = pcbnew.LoadBoard(str(unrouted_board))
+    back = pcbnew.LSET()
+    back.AddLayer(pcbnew.B_Cu)
+    next(p for p in board.GetPads() if p.GetParentFootprint().GetReference() == 'J2').SetLayerSet(back)
+    text = pcbnew.PCB_TEXT(board)
+    text.SetLayer(pcbnew.F_SilkS)
+    text.SetText('probe')
+    text.SetPosition(pcbnew.VECTOR2I(10_000_000, 4_000_000))
+    text.SetTextSize(pcbnew.VECTOR2I(900_000, 900_000))
+    text.SetTextThickness(110_000)
+    board.Add(text)
+    assert pcbnew.SaveBoard(str(unrouted_board), board)
+    sidecar = unrouted_board.with_suffix('.kicad_dru')
+    content = '''(version 1)
+(rule legend (layer "?.Silkscreen") (condition "A.Type == 'Text'")
+    (constraint text_height (min 1.5mm)) (constraint text_thickness (min 0.2mm)))
+(rule drill (condition "A.Type == 'via'") (constraint hole_size (min 0.45mm)))
+(rule land (condition "A.Type == 'via'") (constraint via_diameter (min 0.95mm)))
+'''
+    sidecar.write_text(content)
+    output = tmp_path / 'routed.kicad_pcb'
+    proc = run([str(_built_rust_engine(run)), 'route-native', str(unrouted_board), str(output)],
+               check=False)
+    op = json.loads(proc.stdout)
+    assert proc.returncode == 0 and op['status'] == 'complete', op.get('reason')
+    assert sidecar.read_text() == content
+    saved = pcbnew.LoadBoard(str(output))
+    via, = [t for t in saved.GetTracks() if isinstance(t, pcbnew.PCB_VIA)]
+    assert via.GetWidth(pcbnew.F_Cu) >= 950_000 and via.GetDrillValue() >= 450_000
+
+    def grade(path):
+        assert path.with_suffix('.kicad_dru').read_text() == content
+        report = tmp_path / 'grade.json'
+        run(['kicad-cli', 'pcb', 'drc', '--refill-zones', '--format', 'json',
+             '--severity-all', '--output', str(report), str(path)])
+        violations = json.loads(report.read_text())['violations']
+        for finding in violations:
+            if finding['type'] in ('text_height', 'text_thickness'):
+                assert finding['severity'] == 'warning'
+            if finding['type'] in ('via_diameter', 'drill_out_of_range'):
+                assert finding['severity'] == 'error'
+        return {v['type'] for v in violations}
+
+    measured = grade(output)
+    assert {'text_height', 'text_thickness'} <= measured
+    assert 'drill_out_of_range' not in measured and 'via_diameter' not in measured
+    via.SetDrill(300_000)
+    via.SetWidth(700_000)
+    bad = tmp_path / 'bad-via.kicad_pcb'
+    assert pcbnew.SaveBoard(str(bad), saved)
+    bad.with_suffix('.kicad_dru').write_text(content)
+    assert {'via_diameter', 'drill_out_of_range'} <= grade(bad)

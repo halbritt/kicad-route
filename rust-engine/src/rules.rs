@@ -1721,6 +1721,40 @@ pub enum DruExpr {
 }
 
 impl DruExpr {
+    // Both sides must exclude tracks and vias, even if KiCad exchanges
+    // A and B. An OR must establish the exclusion on *every* branch.
+    fn requires_fixed_item(&self, side: Side, aliases: &BTreeMap<String, String>) -> bool {
+        match self {
+            Self::Eq(DruValueExpr::Prop(s, DruProp::Type), DruValueExpr::StrLit(kind))
+                if *s == side =>
+            {
+                ["Pad", "Text", "Text Box"]
+                    .iter()
+                    .any(|name| kind.eq_ignore_ascii_case(name))
+            }
+            Self::Eq(DruValueExpr::Prop(s, DruProp::Layer), DruValueExpr::StrLit(pattern))
+                if *s == side =>
+            {
+                matches!(
+                    pattern.as_str(),
+                    "?.Silkscreen"
+                        | "F.Silkscreen"
+                        | "B.Silkscreen"
+                        | "?.SilkS"
+                        | "F.SilkS"
+                        | "B.SilkS"
+                ) && !aliases.values().any(|name| dru_string_eq(name, pattern))
+            }
+            Self::And(a, b) => {
+                a.requires_fixed_item(side, aliases) || b.requires_fixed_item(side, aliases)
+            }
+            Self::Or(a, b) => {
+                a.requires_fixed_item(side, aliases) && b.requires_fixed_item(side, aliases)
+            }
+            _ => false,
+        }
+    }
+
     fn resolve_layers(
         &mut self,
         layers: &[String],
@@ -1857,6 +1891,19 @@ impl DruExpr {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum DruConstraint {
+    // Text dimensions and proven fixed-object silk checks stay in the
+    // effective rules. KiCad compiles and grades the intact project sidecar.
+    TextHeight {
+        min_nm: i64,
+        max_nm: Option<i64>,
+    },
+    TextThickness {
+        min_nm: i64,
+        max_nm: Option<i64>,
+    },
+    SilkClearance {
+        min_nm: i64,
+    },
     Clearance {
         min_nm: i64,
     },
@@ -1915,10 +1962,21 @@ pub enum DruConstraint {
 }
 
 impl DruConstraint {
+    fn native_grade_only(&self) -> bool {
+        self.text_dimension() || matches!(self, Self::SilkClearance { .. })
+    }
+
+    fn text_dimension(&self) -> bool {
+        matches!(self, Self::TextHeight { .. } | Self::TextThickness { .. })
+    }
+
     fn is_binary(&self) -> bool {
         matches!(
             self,
-            Self::Clearance { .. } | Self::HoleClearance { .. } | Self::HoleToHole { .. }
+            Self::Clearance { .. }
+                | Self::HoleClearance { .. }
+                | Self::HoleToHole { .. }
+                | Self::SilkClearance { .. }
         )
     }
 }
@@ -2642,6 +2700,21 @@ fn parse_dru_constraint(items: &[Sexpr]) -> Result<DruConstraint, Failure> {
         .ok_or_else(|| Failure::new(Status::Invalid, "expected constraint kind in .kicad_dru"))?;
     let args = &items[2..];
     match kind {
+        "text_height" | "text_thickness" => {
+            let (min_nm, max_nm) = parse_min_max_dims(args, true, kind)?;
+            let min_nm = min_nm.unwrap_or(0);
+            Ok(if kind == "text_height" {
+                DruConstraint::TextHeight { min_nm, max_nm }
+            } else {
+                DruConstraint::TextThickness { min_nm, max_nm }
+            })
+        }
+        "silk_clearance" => {
+            let (min_nm, _) = parse_min_max_dims(args, false, kind)?;
+            Ok(DruConstraint::SilkClearance {
+                min_nm: min_nm.unwrap(),
+            })
+        }
         "clearance" => {
             let (min_nm, _) = parse_min_max_dims(args, false, kind)?;
             Ok(DruConstraint::Clearance {
@@ -2814,6 +2887,11 @@ pub fn parse_kicad_dru(bytes: &[u8]) -> Result<Vec<DruRule>, Failure> {
         ));
     }
 
+    // Diagnose independent blockers together. Never return a partial set of
+    // accepted rules. Limit the report size separately from the rule checks.
+    let mut refused = Vec::new();
+    let mut total_refused = 0;
+    let mut native_only = 0;
     let mut rules = Vec::new();
     for form in &forms[1..] {
         let Sexpr::List(items) = form else {
@@ -2831,115 +2909,156 @@ pub fn parse_kicad_dru(bytes: &[u8]) -> Result<Vec<DruRule>, Failure> {
         let name = sexpr_str(&items[1])
             .ok_or_else(|| Failure::new(Status::Invalid, ".kicad_dru rule missing name"))?
             .to_owned();
-        let mut layer = None;
-        let mut condition: Option<DruExpr> = None;
-        let mut constraint: Option<DruConstraint> = None;
-        let mut severity: Option<DruSeverity> = None;
-
-        for clause in &items[2..] {
-            let Sexpr::List(cl) = clause else {
-                return Err(Failure::new(
-                    Status::Invalid,
-                    "malformed clause in .kicad_dru rule",
-                ));
-            };
-            if cl.is_empty() {
-                return Err(Failure::new(
-                    Status::Invalid,
-                    "empty clause in .kicad_dru rule",
-                ));
+        match parse_dru_rule(items, &name) {
+            Ok(group) => {
+                if group.iter().all(|rule| rule.constraint.native_grade_only()) {
+                    native_only += 1;
+                }
+                rules.extend(group);
             }
-            match sexpr_str(&cl[0]) {
-                Some("layer") => {
-                    if layer.is_some() || cl.len() != 2 {
-                        return Err(Failure::new(
-                            Status::Unsupported,
-                            "invalid or duplicate layer clause in .kicad_dru",
-                        ));
-                    }
-                    let l = sexpr_str(&cl[1]).ok_or_else(|| {
-                        Failure::new(Status::Invalid, "expected layer string in .kicad_dru")
-                    })?;
-                    layer = Some(if matches!(&cl[1], Sexpr::Atom(_)) {
-                        LayerSelector::NameOrGroup(l.to_owned())
-                    } else {
-                        LayerSelector::pattern(l.to_owned())
-                    });
+            Err(failure) if failure.status == Status::Unsupported => {
+                total_refused += 1;
+                if refused.len() < 16 {
+                    let label: String = name.chars().take(96).collect();
+                    let reason: String = failure.reason.chars().take(224).collect();
+                    refused.push(format!("{label:?}: {reason}"));
                 }
-                Some("condition") => {
-                    if condition.is_some() || cl.len() != 2 {
-                        return Err(Failure::new(
-                            Status::Unsupported,
-                            "invalid or duplicate condition clause in .kicad_dru",
-                        ));
-                    }
-                    let cond_str = sexpr_str(&cl[1]).ok_or_else(|| {
-                        Failure::new(Status::Invalid, "expected condition string in .kicad_dru")
-                    })?;
-                    condition = Some(parse_dru_condition(cond_str)?);
-                }
-                Some("severity") => {
-                    if severity.is_some() || cl.len() != 2 {
-                        return Err(Failure::new(
-                            Status::Unsupported,
-                            "invalid or duplicate severity clause in .kicad_dru",
-                        ));
-                    }
-                    let sev = match sexpr_str(&cl[1]) {
-                        Some("error") => DruSeverity::Error,
-                        Some("warning") => DruSeverity::Warning,
-                        Some("ignore") => DruSeverity::Ignore,
-                        _ => {
-                            return Err(Failure::new(
-                                Status::Unsupported,
-                                "unsupported severity in .kicad_dru",
-                            ));
-                        }
-                    };
-                    severity = Some(sev);
-                }
-                Some("constraint") => {
-                    if constraint.is_some() {
-                        return Err(Failure::new(
-                            Status::Unsupported,
-                            "multiple constraints in single .kicad_dru rule",
-                        ));
-                    }
-                    constraint = Some(parse_dru_constraint(cl)?);
-                }
-                Some(other) => {
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
+    if total_refused != 0 {
+        let total = forms.len() - 1;
+        let routing = total - total_refused - native_only;
+        return Err(Failure::new(
+            Status::Unsupported,
+            format!(
+                "unsupported .kicad_dru rules ({total_refused} of {total}, {routing} routing, {native_only} native grade only): {}",
+                refused.join("; ")
+            ),
+        ));
+    }
+    Ok(rules)
+}
+
+fn parse_dru_rule(items: &[Sexpr], name: &str) -> Result<Vec<DruRule>, Failure> {
+    let mut rules = Vec::new();
+    let mut layer = None;
+    let mut condition: Option<DruExpr> = None;
+    let mut constraints: Vec<DruConstraint> = Vec::new();
+    let mut severity: Option<DruSeverity> = None;
+
+    for clause in &items[2..] {
+        let Sexpr::List(cl) = clause else {
+            return Err(Failure::new(
+                Status::Invalid,
+                "malformed clause in .kicad_dru rule",
+            ));
+        };
+        if cl.is_empty() {
+            return Err(Failure::new(
+                Status::Invalid,
+                "empty clause in .kicad_dru rule",
+            ));
+        }
+        match sexpr_str(&cl[0]) {
+            Some("layer") => {
+                if layer.is_some() || cl.len() != 2 {
                     return Err(Failure::new(
                         Status::Unsupported,
-                        format!("unsupported clause '{other}' in .kicad_dru rule"),
+                        "invalid or duplicate layer clause in .kicad_dru",
                     ));
                 }
-                None => {
+                let l = sexpr_str(&cl[1]).ok_or_else(|| {
+                    Failure::new(Status::Invalid, "expected layer string in .kicad_dru")
+                })?;
+                layer = Some(if matches!(&cl[1], Sexpr::Atom(_)) {
+                    LayerSelector::NameOrGroup(l.to_owned())
+                } else {
+                    LayerSelector::pattern(l.to_owned())
+                });
+            }
+            Some("condition") => {
+                if condition.is_some() || cl.len() != 2 {
                     return Err(Failure::new(
-                        Status::Invalid,
-                        "malformed clause head in .kicad_dru",
+                        Status::Unsupported,
+                        "invalid or duplicate condition clause in .kicad_dru",
                     ));
                 }
+                let cond_str = sexpr_str(&cl[1]).ok_or_else(|| {
+                    Failure::new(Status::Invalid, "expected condition string in .kicad_dru")
+                })?;
+                condition = Some(parse_dru_condition(cond_str)?);
+            }
+            Some("severity") => {
+                if severity.is_some() || cl.len() != 2 {
+                    return Err(Failure::new(
+                        Status::Unsupported,
+                        "invalid or duplicate severity clause in .kicad_dru",
+                    ));
+                }
+                let sev = match sexpr_str(&cl[1]) {
+                    Some("error") => DruSeverity::Error,
+                    Some("warning") => DruSeverity::Warning,
+                    Some("ignore") => DruSeverity::Ignore,
+                    _ => {
+                        return Err(Failure::new(
+                            Status::Unsupported,
+                            "unsupported severity in .kicad_dru",
+                        ));
+                    }
+                };
+                severity = Some(sev);
+            }
+            Some("constraint") => {
+                let next = parse_dru_constraint(cl)?;
+                if constraints.iter().any(|c| {
+                    std::mem::discriminant(c) == std::mem::discriminant(&next)
+                        || (!c.text_dimension() && !next.text_dimension())
+                }) {
+                    return Err(Failure::new(
+                        Status::Unsupported,
+                        "duplicate or multiple non-text constraints in .kicad_dru rule",
+                    ));
+                }
+                constraints.push(next);
+            }
+            Some(other) => {
+                return Err(Failure::new(
+                    Status::Unsupported,
+                    format!("unsupported clause '{other}' in .kicad_dru rule"),
+                ));
+            }
+            None => {
+                return Err(Failure::new(
+                    Status::Invalid,
+                    "malformed clause head in .kicad_dru",
+                ));
             }
         }
-        let constraint = constraint.ok_or_else(|| {
-            Failure::new(
-                Status::Invalid,
-                format!(".kicad_dru rule '{name}' missing constraint"),
-            )
-        })?;
+    }
+    if constraints.is_empty() {
+        return Err(Failure::new(
+            Status::Invalid,
+            format!(".kicad_dru rule '{name}' missing constraint"),
+        ));
+    }
+    for constraint in constraints {
         if !constraint.is_binary() && condition.as_ref().is_some_and(DruExpr::uses_b_or_ab) {
             return Err(Failure::new(
                 Status::Unsupported,
                 format!(".kicad_dru unary rule '{name}' cannot reference B or AB"),
             ));
         }
-        rules.push(DruRule {
-            name,
-            layer,
-            condition,
+        let rule = DruRule {
+            name: name.to_owned(),
+            layer: layer.clone(),
+            condition: condition.clone(),
             constraint,
             severity: severity.unwrap_or(DruSeverity::Error),
-        });
+        };
+        check_silk_scope(&rule, &BTreeMap::new())?;
+        rules.push(rule);
     }
     Ok(rules)
 }
@@ -3394,6 +3513,7 @@ impl EffectiveRules {
             let valid_dim = |v: i64| (0..=2 * MAX_NM).contains(&v);
             match rule.constraint {
                 DruConstraint::Clearance { min_nm }
+                | DruConstraint::SilkClearance { min_nm }
                 | DruConstraint::HoleClearance { min_nm }
                 | DruConstraint::HoleToHole { min_nm }
                 | DruConstraint::EdgeClearance { min_nm }
@@ -3406,6 +3526,8 @@ impl EffectiveRules {
                     }
                 }
                 DruConstraint::TrackWidth { min_nm, max_nm }
+                | DruConstraint::TextHeight { min_nm, max_nm }
+                | DruConstraint::TextThickness { min_nm, max_nm }
                 | DruConstraint::ViaDiameter { min_nm, max_nm }
                 | DruConstraint::ViaDrill { min_nm, max_nm } => {
                     if !valid_dim(min_nm) || max_nm.is_some_and(|mx| !valid_dim(mx) || min_nm > mx)
@@ -3495,6 +3617,9 @@ impl EffectiveRules {
                     max_via_annular_nm = max_via_annular_nm.max(min_nm);
                 }
                 DruConstraint::ViaCount { .. }
+                | DruConstraint::TextHeight { .. }
+                | DruConstraint::TextThickness { .. }
+                | DruConstraint::SilkClearance { .. }
                 | DruConstraint::Disallow { .. }
                 | DruConstraint::DiffPairGap { .. }
                 | DruConstraint::DiffPairUncoupled { .. }
@@ -4139,12 +4264,32 @@ fn check_native_pattern_members(
     Ok(())
 }
 
+fn check_silk_scope(rule: &DruRule, aliases: &BTreeMap<String, String>) -> Result<(), Failure> {
+    if matches!(rule.constraint, DruConstraint::SilkClearance { .. })
+        && !rule.condition.as_ref().is_some_and(|condition| {
+            condition.requires_fixed_item(Side::A, aliases)
+                && condition.requires_fixed_item(Side::B, aliases)
+        })
+    {
+        return Err(Failure::new(
+            Status::Unsupported,
+            "silk_clearance may apply to generated tracks or vias",
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_rule_layers(
     rules: &mut [DruRule],
     layers: &[String],
     aliases: &BTreeMap<String, String>,
 ) -> Result<(), Failure> {
     for rule in rules {
+        check_silk_scope(rule, aliases)?;
+        if rule.constraint.native_grade_only() {
+            // Preserve non-copper layer selectors for the native compiler.
+            continue;
+        }
         if rule.severity == DruSeverity::Ignore {
             continue;
         }
@@ -5085,6 +5230,73 @@ mod tests {
         ] {
             let err = parse_kicad_dru(bad.as_bytes()).unwrap_err();
             assert_eq!(err.status, expected, "input: {bad}");
+        }
+    }
+
+    #[test]
+    fn grouped_text_constraints_preserve_copper_and_severity() {
+        let rules = parse_kicad_dru(
+            br#"(version 1)
+            (rule mixed (layer outer) (severity warning)
+                (constraint text_thickness (min 0.15mm))
+                (constraint track_width (min 0.35mm))
+                (constraint text_height (min 1mm)))"#,
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 3);
+        assert!(rules
+            .iter()
+            .all(|r| r.severity == DruSeverity::Warning
+                && r.layer == Some(LayerSelector::from("outer"))));
+        assert!(matches!(
+            rules[0].constraint,
+            DruConstraint::TextThickness { min_nm: 150000, .. }
+        ));
+        assert!(matches!(
+            rules[1].constraint,
+            DruConstraint::TrackWidth { min_nm: 350000, .. }
+        ));
+        assert!(matches!(
+            rules[2].constraint,
+            DruConstraint::TextHeight {
+                min_nm: 1000000,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn silk_scope_rejects_copper_aliases_and_any_branch_involving_vias() {
+        let mut fixed = parse_kicad_dru(
+            br#"(version 1)
+            (rule fixed (condition "A.Type == 'Pad' && B.Layer == '?.Silkscreen'")
+                (constraint silk_clearance (min 0.25mm)))"#,
+        )
+        .unwrap();
+        let alias = BTreeMap::from([("F.Cu".to_owned(), "F.Silkscreen".to_owned())]);
+        let layers = vec!["F.Cu".to_owned(), "B.Cu".to_owned()];
+        assert_eq!(
+            resolve_rule_layers(&mut fixed, &layers, &alias)
+                .unwrap_err()
+                .status,
+            Status::Unsupported
+        );
+        let error = parse_kicad_dru(br#"(version 1)
+            (rule mixed (condition "A.Type == 'Pad' && (B.Type == 'Text' || B.Type == 'Via')")
+                (constraint silk_clearance (min 0.25mm)))
+            (rule plated (condition "A.isPlated()") (constraint hole_size (min 0.2mm)))
+            (rule duplicate (constraint text_height (min 1mm)) (constraint text_height (min 2mm)))"#)
+            .unwrap_err();
+        assert_eq!(error.status, Status::Unsupported);
+        for expected in [
+            "3 of 3",
+            "mixed",
+            "silk_clearance",
+            "plated",
+            "A.isPlated",
+            "duplicate",
+        ] {
+            assert!(error.reason.contains(expected), "{}", error.reason);
         }
     }
 
