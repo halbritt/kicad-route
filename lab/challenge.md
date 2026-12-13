@@ -19,6 +19,19 @@ mise run host:exec -- --timeout 30m --weight 1 -- /usr/bin/python3 -B -m lab.cha
 
 The reference of a derived task must pass refill and agree on pad identities, nets, layers and placement. Eight-net tasks remove exactly the routed two-pad nets selected by ascending SHA-256 of UTF-8 net name, skipping zone and locked nets. Preserve original track, arc and via properties by UUID. Inspect input warnings and exclusions, require real opens and a positive width floor, compare the project to the native request, and check the generated dimensions against resolved net classes. A disposable narrower segment must trigger a native width error on the same UUID under the original project. This verifies a specific active rule and its severity. Other capabilities need their own controls.
 
+### Checkpoint serialization
+
+KiCad can serialize an outer-only non-plated hole on a two-layer board
+as `*.Cu` instead of `F&B.Cu`. The two masks differ on disabled layers.
+For a diagnostic checkpoint only, the evaluator retains the raw observer file
+and saves the untouched input separately. That save must reproduce the full
+geometry difference. When the only discrepancy is this exact expansion, the
+evaluator preserves the original mask by pad UUID in a separate copy under
+`frontier/preservation/`. It reloads the copy and requires exact agreement
+with the original before normal refill, copper, rule and negative-control checks.
+An unexpected serialization or residual difference blocks qualification.
+Completed router outputs always go directly through the original checks.
+
 Read `panel.json` for coverage toward three families per stratum, measured costs, exclusions and both attempts. Failure to produce a comparable physical board or parity-checked checkpoint excludes that case from measured coverage. The stock grade remains authoritative. A protected incomplete checkpoint can qualify as a challenge and still earn zero completion credit. Physical results and elapsed cost are separate. A repeated wall time is not performance qualification.
 
 Before changing panel versions, run **both** archived revisions with the same tools on **each** manifest. Compare the four private reports in order.

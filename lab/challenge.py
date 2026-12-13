@@ -163,6 +163,57 @@ def check_mapping(request, before):
         require(received == expected and len(received) == len(items), f"native {field} mapping differs")
 
 
+def preserve_checkpoint(source, raw):
+    """Keep explicit outer-only NPTH masks when KiCad writes a wildcard on two layers.
+
+    Only the trusted observer's scratch serialization is eligible. Never edit a
+    router output or compare geometry using a reduced set of layers.
+    """
+    expected = grade._geometry(source)
+    actual = grade._geometry(raw)
+    if actual == expected:
+        return raw
+    require(expected["copper_layers"] == actual["copper_layers"] == 2,
+            "checkpoint changed stackup or multilayer geometry")
+
+    # A save without any routing must independently reproduce the entire delta.
+    before = pcbnew.LoadBoard(str(source))
+    scratch = raw.parent / "preservation"
+    scratch.mkdir()
+    control = scratch / "control" / source.name
+    control.parent.mkdir()
+    require(pcbnew.SaveBoard(str(control), before, True), "checkpoint control save failed")
+    require(grade._geometry(control) == actual, "checkpoint differs from no-routing control")
+    saved = pcbnew.LoadBoard(str(raw))
+    enabled = set(before.GetEnabledLayers().Seq())
+    require(enabled == set(saved.GetEnabledLayers().Seq()), "checkpoint changed enabled layers")
+    outer = {pcbnew.F_Cu, pcbnew.B_Cu, pcbnew.F_Mask, pcbnew.B_Mask}
+    full = set(pcbnew.LSET.AllCuMask().Seq()) | outer
+    require(not (full - outer) & enabled, "checkpoint would alter active layers")
+    pads = {p.m_Uuid.AsString(): p for p in saved.GetPads()}
+    data = raw.read_bytes()
+    original = pcbnew.LoadBoard(str(source))
+    for pad in original.GetPads():
+        if pad.GetAttribute() != pcbnew.PAD_ATTRIB_NPTH or set(pad.GetLayerSet().Seq()) != outer:
+            continue
+        uid = pad.m_Uuid.AsString()
+        other = pads[uid]
+        if set(other.GetLayerSet().Seq()) == outer:
+            continue
+        require(other.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH
+                and set(other.GetLayerSet().Seq()) == full,
+                "checkpoint has unexpected hole layers")
+        # Match only the writer's exact adjacent fields. A new format must fail
+        # closed until reviewed. Preserve every other byte, including all copper.
+        fields = b'(layers "*.Cu" "*.Mask")\n\t\t\t(uuid "' + uid.encode("ascii") + b'")'
+        require(data.count(fields) == 1, "checkpoint hole layer fields missing or ambiguous")
+        data = data.replace(fields, fields.replace(b'"*.Cu"', b'"F&B.Cu"'))
+    result = scratch / source.name
+    result.write_bytes(data)
+    require(grade._geometry(result) == expected, "checkpoint failed exact geometry reload")
+    return result
+
+
 def audit_output(config, row, bench, path):
     source = path / "native/input" / row["identity"]["files"]["board"]["name"]
     request = grade._json(path / "native/request.json")
@@ -176,9 +227,11 @@ def audit_output(config, row, bench, path):
         require(row["status"] in ("work_exhausted", "budget_exhausted"), "no gradable checkpoint")
         target, error = rsi_frontier.replay(discovery.TREE, Path(config["observer"]), path, row, 930, bench)
         require(target, error)
-        physical = grade._grade_output(target, source, bench, target.parent / "grade", 120,
+        frontier = target.parent
+        target = preserve_checkpoint(source, target)
+        physical = grade._grade_output(target, source, bench, frontier / "grade", 120,
                                        path / "input-grade/drc.json", grade._geometry(source))
-        grade._write(target.parent / "metrics.json", physical)
+        grade._write(frontier / "metrics.json", physical)
     require(physical["geometry_ok"] and not physical["introduced_errors"], "unsafe physical grade")
     for kind in ("input_drc_report", "output_drc_report"):
         staged = Path(physical[kind]).parent / source.name
