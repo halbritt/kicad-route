@@ -6,7 +6,7 @@ Do not put a challenge manifest in the live campaign. Use a new private director
 |---|---|
 | `family`, `stratum` | Reviewed lineage, assigned to exactly one of `mixed`, `dense`, `zone`, `protected` before results. Count family members together. |
 | `origin`, `original`, `original_sha256` | Immutable upstream and corpus revisions with paths, absolute local original PCB and pinned bytes. |
-| `files` | SHA-256 by key, including `board`, `.kicad_pro`, and any `.kicad_dru` or `fp-lib-table`. Copy these from the discovery identity after independently verifying against upstream. Preserve all corresponding files alongside each PCB. |
+| `files` | SHA-256 by key, including `board`, `.kicad_pro`, any `.kicad_dru` or `fp-lib-table`, and each [local library module](discovery.md#project-footprint-libraries). Copy these from the discovery identity after independently verifying against upstream. Preserve all corresponding files alongside each PCB. |
 | `transform` | `none` for authentic layouts. For `strip_routes` or `eight_nets`, include an absolute `recipe` and `recipe_sha256` referring to the upstream transformation record or script. Supply an already transformed copy. |
 | `license`, `license_file`, `license_sha256`, `permitted_use` | Reviewed license, absolute local evidence and digest. Only `local_evaluation` proceeds. Keep redistribution and fabrication outside this workflow. |
 | `review` | Record hardware-specific permission scope, ancestry review, routing density, warnings, severity overrides, schematic availability and any remaining uncertainty. |

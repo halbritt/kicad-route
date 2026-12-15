@@ -10,7 +10,7 @@ import shutil
 import sys
 import time
 
-from . import rsi_eval as grade
+from . import project_libraries, rsi_eval as grade
 from .rsi_isolate import candidate_env
 
 TREE = Path(__file__).resolve().parents[1]
@@ -37,6 +37,8 @@ def identify(config):
         "evaluator": Path(grade.__file__),
         "isolation": TREE / "lab/rsi_isolate.py",
         "discovery": Path(__file__),
+        "libraries": Path(project_libraries.__file__),
+        "table_parser": TREE / "tools/rust_engine_kicad.py",
     }
     if "observer" in config:
         files.update(observer=Path(config["observer"]), replay=TREE / "lab/rsi_frontier.py",
@@ -110,15 +112,30 @@ def route(config, tools, bench, out, source, args, options, frozen, row):
         return target
 
 
-def measure(case, config, tools, bench, out, row):
+def stage(case, native):
+    """Extend the offline case identity without changing live RSI inputs."""
     # Never pass user-supplied arguments into the evaluator.
     source_case = dict(name=case["name"], board=case["board"], role="development",
                        args=["--protect", "existing"])
+    project = grade._absolute(source_case["board"]).parent
+    libraries = project_libraries.inventory(project)
     _, identity = grade._case_inputs(source_case, TIMEOUT_MS)
-    row.update(identity=identity, project_sha256=identity["files"].get(".kicad_pro", {}).get("sha256"))
+    files = {**identity["files"], **libraries}
+    if "files" in case and case["files"] != {k: v["sha256"] for k, v in files.items()}:
+        raise ValueError("case pins changed before staging")
+    source, args, options, frozen = grade._stage_case(source_case, identity, native)
+    if (project_libraries.inventory(project, source.parent) != libraries
+            or project_libraries.inventory(source.parent) != libraries):
+        raise ValueError("project footprint library changed during staging")
+    frozen.update({source.parent / entry["name"]: entry["sha256"] for entry in libraries.values()})
+    return source, args, options, frozen, {**identity, "files": files}
+
+
+def measure(case, config, tools, bench, out, row):
     native = out / "native"
     native.mkdir()
-    source, args, options, frozen = grade._stage_case(source_case, identity, native)
+    source, args, options, frozen, identity = stage(case, native)
+    row.update(identity=identity, project_sha256=identity["files"].get(".kicad_pro", {}).get("sha256"))
     row["stage"] = "parse"
     geometry = grade._geometry(source)
     row["stage"] = "input_refill"
@@ -128,6 +145,9 @@ def measure(case, config, tools, bench, out, row):
                input_findings=dict(Counter(r["severity"] for r in data["violations"])))
     row["stage"] = "route"
     target = route(config, tools, bench, out, source, args, options, frozen, row)
+    libraries = {k: v for k, v in identity["files"].items() if k.startswith("library:")}
+    if project_libraries.inventory(source.parent) != libraries:
+        raise ValueError("staged footprint library changed")
     if not target:
         return
     if row["complete"]:

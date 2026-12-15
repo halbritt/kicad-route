@@ -11,7 +11,7 @@ import time
 
 import pcbnew
 
-from . import discovery, rsi_eval as grade, rsi_frontier
+from . import discovery, project_libraries, rsi_eval as grade, rsi_frontier
 
 STRATA = ("mixed", "dense", "zone", "protected")
 CAPABILITIES = ("coupled_pair", "custom_rules")
@@ -60,8 +60,10 @@ def verify_removal(original, task, transform):
 
 
 def files(board):
+    libraries = project_libraries.inventory(Path(board).parent)
     _, identity = grade._case_inputs(dict(name="pin", role="development", board=str(board)),
                                      discovery.TIMEOUT_MS)
+    identity["files"].update(libraries)
     return {k: v["sha256"] for k, v in identity["files"].items()}
 
 
