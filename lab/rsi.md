@@ -54,8 +54,11 @@ cfg="$HOME/.config/kicad-route/rsi/router.json"
 /usr/bin/python3 lab/rsi_service.py --config "$cfg" start --interval-minutes 60
 ```
 
-The first command measures the starting revision. The user timer starts a
-cycle upon activation and waits the selected interval after each completion.
+The first command measures the starting revision. The first timer deadline is two
+seconds after the user manager starts. A newly installed timer can run
+immediately if that deadline has passed. After each completion the timer
+waits the selected interval. Using `OnStartupSec` keeps a manager reload
+from rearming the initial trigger while the timer waits.
 It uses host capacity admission and one exclusive campaign lock. The service
 deadline accounts for the number of cases and their build, route and grade budgets. The timer returns when the user systemd manager starts again.
 To run a single proposal manually, use `once` without `--baseline-only`.

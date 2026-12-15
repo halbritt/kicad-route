@@ -72,7 +72,7 @@ KillMode=control-group
 Description=Periodic PCB router RSI ({name})
 
 [Timer]
-OnActiveSec=2s
+OnStartupSec=2s
 OnUnitInactiveSec={interval_minutes}min
 AccuracySec=5s
 Unit={name}.service
@@ -115,7 +115,8 @@ def main():
             save(unit_dir / unit, contents)
         subprocess.run([*ctl, "daemon-reload"], check=True)
         subprocess.run([*ctl, "enable", "--now", name + ".timer"], check=True)
-        print(f"{name}.timer enabled; a cycle runs on activation and {args.interval_minutes} minutes after each completion")
+        print(f"{name}.timer enabled. Initial deadline is 2s after user manager startup. "
+              f"Subsequent cycles wait {args.interval_minutes} minutes after completion.")
     elif args.action == "stop":
         subprocess.run([*ctl, "disable", "--now", name + ".timer"], check=True)
         subprocess.run([*ctl, "stop", name + ".service"], check=True)

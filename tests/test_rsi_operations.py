@@ -56,13 +56,19 @@ def test_reference_requires_same_case_sidecars_and_flags(tmp_path):
     assert "different" in rsi_report.stock_score("a", metric, path)
 
 
-def test_timer_rate_and_scoping(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interval", [60, 90])
+def test_timer_rate_and_scoping(tmp_path, monkeypatch, interval):
     monkeypatch.setattr(rsi_service.shutil, "which", lambda exe: "/usr/bin/" + exe)
     config = tmp_path / "my config.json"
     config.write_text(json.dumps(dict(repo=str(tmp_path), state_dir=str(tmp_path / "state"),
                                       campaign="router-test", cases=[{}, {}])))
-    units = rsi_service.make_units(config, 90)
-    assert "OnUnitInactiveSec=90min" in units["kicad-route-rsi-router-test.timer"]
+    units = rsi_service.make_units(config, interval)
+    timer = units["kicad-route-rsi-router-test.timer"]
+    # OnActiveSec can rearm during a manager reload and cause an extra proposal.
+    triggers = [line for line in timer.splitlines() if line.startswith("On")]
+    assert triggers == ["OnStartupSec=2s", f"OnUnitInactiveSec={interval}min"]
+    assert "AccuracySec=5s" in timer.splitlines()
+    assert "Unit=kicad-route-rsi-router-test.service" in timer.splitlines()
     service = units["kicad-route-rsi-router-test.service"]
     assert '"once"' in service and f'"{config}"' in service and "KillMode=control-group" in service
     with pytest.raises(ValueError):
