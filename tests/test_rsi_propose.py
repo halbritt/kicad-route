@@ -342,3 +342,37 @@ def test_quota_rejection_leaves_readable_unserved_selection(tmp_path, monkeypatc
         worker._propose(tmp_path, {}, [], tmp_path, "codex", tmp_path, 10, 1, (), {"record_selection": True})
     audit = json.loads((tmp_path / "selection.json").read_text())
     assert "response_received" not in audit and len(audit["prompt_sha256"]) == 64
+
+
+@pytest.mark.parametrize("target", [None, "beta", "done"])
+def test_large_panel_keeps_target_detail_and_every_grade(target):
+    dev = {name: {"status": "work_exhausted", "passes": False, "frontier": {"opens": i},
+                  "search_profile": {"trace": name * 2800}, "repair_comparison": {"work": 500}}
+           for i, name in enumerate(("alpha", "beta", "gamma"))}
+    dev["done"] = {"status": "complete", "passes": True, "vias": 9, "repair_comparison": {"work": 200}}
+    original = json.dumps(dev)
+    audit = {}
+    prompt = worker._prompt(_engine(), dev, [], 1, plan={"target": target}, audit=audit)
+    encoded = prompt.split("Development results: ", 1)[1].splitlines()[0]
+    rows = json.loads(encoded)
+    assert len(encoded.encode()) <= worker._MAX_EVIDENCE
+    assert audit["target"] == (target or "alpha")
+    assert rows[audit["target"]] == dev[audit["target"]]
+    assert set(rows) == set(dev)
+    for name in dev:
+        for field in ("passes", "status", "frontier", "vias"):
+            assert rows[name].get(field) == dev[name].get(field)
+    assert json.dumps(dev) == original
+
+
+def test_large_target_still_refuses_when_utf8_exceeds_budget():
+    dev = {"one": {"passes": False, "status": "work_exhausted", "search_profile": "Ω" * 16500}}
+    with pytest.raises(worker.ProposalError, match="context budget"):
+        worker._prompt(_engine(), dev, [], 1)
+
+
+def test_whitespace_is_removed_before_peer_diagnostics(monkeypatch):
+    dev = {"a": {"passes": True}, "b": {"passes": False, "search_profile": {"joins": 2}}}
+    compact = json.dumps(dev, separators=(",", ":"))
+    monkeypatch.setattr(worker, "_MAX_EVIDENCE", len(compact.encode()))
+    assert worker._development_json(dev, "a") == compact

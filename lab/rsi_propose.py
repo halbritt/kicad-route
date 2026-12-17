@@ -528,26 +528,41 @@ def _ledger(history: list, development: dict) -> str:
             + "\n".join(reversed(lines)) + "\n")
 
 
+def _development_json(development, target):
+    for separators in (None, (",", ":")):
+        metrics = json.dumps(development, ensure_ascii=False, separators=separators)
+        if len(metrics.encode("utf-8")) <= _MAX_EVIDENCE:
+            return metrics
+    # Keep every grade, checkpoint and probe. Only the selected board
+    # needs the full diagnostic traces and matched repair experiments.
+    detail = {"failure_diagnostics", "search_profile", "repair_comparison", "repair_attempt"}
+    rows = {name: row if name == target or not isinstance(row, dict) else
+            {k: v for k, v in row.items() if k not in detail}
+            for name, row in development.items()}
+    metrics = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+    if len(metrics.encode("utf-8")) > _MAX_EVIDENCE:
+        raise ProposalError("The development summary exceeds the proposal context budget")
+    return metrics
+
+
 def _prompt(source: dict, development: dict, history: list, iteration: int, timed_cases=(), *, plan=None, audit=None) -> str:
     # Never add source tree paths, config, local assets or other evaluation
     # inputs to the context. Development results and attempts arrive already
     # limited to development boards.
-    metrics = json.dumps(development, ensure_ascii=False)
-    if len(metrics.encode("utf-8")) > _MAX_EVIDENCE:
-        raise ProposalError("The development summary exceeds the proposal context budget")
     failing = _failing(development)
     plan = plan or {}
     execution = plan.get("source_policy", "classic") == "execution"
     target = plan.get("target")
     if target is not None and target not in development:
         raise ProposalError("target must be a development case")
+    if target is None and failing:
+        target = failing[(iteration - 1) % len(failing)][0]
+    metrics = _development_json(development, target)
     quality = target is not None and development[target].get("passes") is True
     analysis, relevance, primary = "", None, []
     if quality:
         analysis = f"Quality target: {target}. Reduce vias or track length while keeping all passes.\n"
     elif failing:
-        if target is None:
-            target = failing[(iteration - 1) % len(failing)][0]
         analysis, relevance = _failure_analysis(source, development, failing, iteration,
                                                 target=target, execution=execution)
     if target is not None and execution:

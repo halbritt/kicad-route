@@ -130,6 +130,17 @@ receives this profile only after a matching replay. Profiles are cached by
 source revision, evaluation inputs and observer code in the campaign's
 `profiles/` directory.
 
+The proposer caps development results at 32 KiB of UTF-8 JSON. If compact
+JSON still exceeds that limit, it keeps full diagnostics and repair comparisons
+for the selected target only. Every board retains its grade, checkpoint and
+probe results. If those still exceed the limit, the cycle stops before contacting
+the model.
+
+For older boards, KiCad may create missing footprint fields on load. When
+checking repair candidates, the controller loads the original again to identify
+field UUIDs that vary across loads. Only those UUIDs can differ. Field contents,
+stable identifiers and original copper remain protected.
+
 Set `"development_probe_nets": [4, 16]` to measure repeatable groups of open nets on
 each failed, unrestricted development board. The controller matches the input
 KiCad ratsnest endpoints to native net IDs, ranks the nets by open connections

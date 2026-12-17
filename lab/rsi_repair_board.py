@@ -16,6 +16,16 @@ def normalize(board, path):
         raise OSError(f"cannot serialize {path}")
 
 
+def property_ids(nodes):
+    for node in nodes:
+        if node[0] == "footprint":
+            footprint = find(node, "uuid")[1]
+            for index, field in enumerate(node):
+                if isinstance(field, list) and field[0] == "property":
+                    if uid := find(field, "uuid"):
+                        yield (footprint, index, field[1]), uid
+
+
 def design(path):
     # KiCad regenerates teardrops and pour fill polygons after copper edits.
     # The user-defined zone outline, settings and pad teardrop settings remain exact.
@@ -26,8 +36,24 @@ def design(path):
             if find(find(node, "attr") or [], "teardrop"):
                 continue
             node = [v for v in node if not isinstance(v, list) or v[0] != "filled_polygon"]
-        result.append(json.dumps(node, separators=(",", ":")))
-    return sorted(result)
+        result.append(node)
+    return result
+
+
+def same_design(original, left, right, control):
+    expected, actual = design(left), design(right)
+    if expected == actual:
+        return True
+    # Loading an older file can synthesize footprint fields with a new UUID
+    # on each load. Only reconcile IDs proven unstable by a second source
+    # load. Keep the field itself, its position and all stable IDs exact.
+    normalize(pcbnew.LoadBoard(str(original)), control)
+    repeat = dict(property_ids(design(control)))
+    source = dict(property_ids(expected))
+    for key, uid in property_ids(actual):
+        if key in source and key in repeat and source[key] != repeat[key]:
+            uid[1] = source[key][1]
+    return sorted(map(json.dumps, expected)) == sorted(map(json.dumps, actual))
 
 
 def prepare(original, candidate, output, net, endpoint, lift, offending=()):
@@ -37,7 +63,7 @@ def prepare(original, candidate, output, net, endpoint, lift, offending=()):
         board = pcbnew.LoadBoard(str(candidate))
         normalize(board, right)
         source, tracks = copper_trees(left), copper_trees(right)
-        if design(left) != design(right):
+        if not same_design(original, left, right, Path(tmp) / "control.kicad_pcb"):
             raise ValueError("candidate changed the original board design")
         if any(tracks.get(uid) != value for uid, value in source.items()):
             raise ValueError("candidate removed or altered original copper")

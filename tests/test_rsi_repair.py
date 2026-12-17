@@ -140,3 +140,24 @@ def test_identical_skips_are_missing_evidence_and_findings_are_multisets():
     assert repair.compare_pairs(before, after, cases, audit=audit)[1]
     assert len(audit["a"]["fresh"]["added"]) == 1
     assert repair.compare_pairs(before, before, cases)[1]
+
+
+def test_repair_allows_only_regenerated_footprint_field_ids(tmp_path):
+    # Older boards omit standard fields which KiCad creates on load.
+    text = (FIXTURE / "route_demo.kicad_pcb").read_text()
+    start = text.index('(property "Datasheet"')
+    end = text.index('(property "Description"', start)
+    source = tmp_path / "original.kicad_pcb"
+    source.write_text(text[:start] + text[end:])
+    candidate, output = tmp_path / "new.kicad_pcb", tmp_path / "checked.kicad_pcb"
+    assert pcbnew.SaveBoard(str(candidate), pcbnew.LoadBoard(str(source)), aSkipSettings=True)
+    assert repair.prepare(source, candidate, output) == []
+    saved = candidate.read_text()
+    candidate.write_text(saved.replace('(property "Datasheet" ""', '(property "Datasheet" "altered"', 1))
+    with pytest.raises(ValueError, match="original board design"):
+        repair.prepare(source, candidate, output)
+    # An otherwise identical field whose ID exists in the original stays bound.
+    uid = text.index('(uuid "', start) + len('(uuid "')
+    candidate.write_text(text[:uid] + ('1' if text[uid] == '0' else '0') + text[uid + 1:])
+    with pytest.raises(ValueError, match="original board design"):
+        repair.prepare(FIXTURE / "route_demo.kicad_pcb", candidate, output)
