@@ -1,5 +1,7 @@
 //! Connect copper islands from both ends on deterministic low-discrepancy samples.
 //! Search nodes retain their layer, parent and full continuous copper edge.
+#[cfg(test)]
+mod channel_tests;
 mod displaced;
 mod elastic;
 mod launch;
