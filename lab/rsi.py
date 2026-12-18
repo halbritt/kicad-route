@@ -519,6 +519,9 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
                          config.get("proposal_timeout_seconds"),
                          *[hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
                            for f in ("rsi_propose.py", "rsi_schedule.py", "rsi_contact.py", "rsi_profile.py")]])
+        if "cairn_committee" in config:
+            committee = Path(__file__).with_name("rsi_committee.py")
+            policy = digest([policy, config["cairn_committee"], hashlib.sha256(committee.read_bytes()).hexdigest()])
         row.update(supplied=supplied, policy=policy)
         served = [r for r in past(root, number) if r.get("inputs") == inputs and r.get("policy") == policy
                   and r.get("served") and not r.get("supplied") and r.get("base") == base]
@@ -565,7 +568,7 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
                 row["correction_target"] = last.get("selection", {}).get("target")
                 history.append({"iteration": last["iteration"], "feedback":
                                 "One correction attempt. " + last["correction"]})
-        options = {k: config[k] for k in ("codex_profile", "proposal_timeout_seconds") if k in config}
+        options = {k: config[k] for k in ("codex_profile", "proposal_timeout_seconds", "cairn_committee") if k in config}
         options.update(iteration=turn, source_policy=source_policy, record_selection=True)
         if not supplied and (balanced or observe):
             slot = schedule.target_plan(development, served, parent, families)
@@ -777,10 +780,14 @@ def main():
                     print(name, item.get("best", item.get("skipped")))
             return 0
         import rsi_eval
-        import rsi_propose
+        if "cairn_committee" in config:
+            import rsi_committee as proposer
+        else:
+            import rsi_propose as proposer
         if bool(args.patch) != bool(args.patch_base):
             parser.error("--patch and --patch-base must be supplied together")
-        proposer = SuppliedPatch(args.patch, args.patch_base) if args.patch else rsi_propose
+        if args.patch:
+            proposer = SuppliedPatch(args.patch, args.patch_base)
         result = once(config, rsi_eval, proposer, args.baseline_only)
         print(f'{result.get("iteration", "-")} {result["status"]}: {result["reason"]}')
         if config.get("continue_layouts") and result["status"] in {"no-change", "research", "accepted", "rejected"}:

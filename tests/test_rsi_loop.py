@@ -488,3 +488,31 @@ def test_actual_invalid_response_counts_as_served(lab):
     proposer.propose.side_effect = invalid
     a, b = rsi.once(*lab), rsi.once(*lab)
     assert a["served"] and a["status"] == "errored" and b["slot"]["ordinal"] == 1
+
+
+def test_committee_scored_once_without_private_inputs(lab, monkeypatch):
+    from lab import rsi_committee
+
+    config, evaluator, _ = lab
+    roster = {s: {"agent_id": s, "execution_id": "demo"} for s in rsi_committee.MODELS}
+    config["cairn_committee"] = {"repo": "/collection", "members": roster}
+    stages = []
+
+    def exchange(committee, stage, packet, directory, until):
+        stages.append(stage)
+        assert "example" in packet and "private" not in packet and config["state_dir"] not in packet
+        if stage == "propose":
+            return {s: {"hypothesis": f"Use {i}", "edits": [
+                {"path": SOURCE, "before": "{ 1 }", "after": "{ %d }" % i}]}
+                for i, s in enumerate(roster, 2)}
+        return {s: {"ranking": ["B", "A", "C"]} for s in roster}
+
+    monkeypatch.setattr(rsi_committee, "exchange", exchange)
+    tests = Mock(return_value=True)
+    monkeypatch.setattr(rsi, "test_candidate", tests)
+    result = rsi.once(config, evaluator, rsi_committee)
+    assert result["status"] == "accepted"
+    assert stages == ["propose", "vote"] and tests.call_count == 1
+    assert result["selection"]["winner"] == "B"
+    assert result["patch_sha256"] == result["selection"]["candidates"]["B"]
+    assert len(evaluator.measurements) == 2  # baseline and only the winner

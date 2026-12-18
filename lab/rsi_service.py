@@ -39,9 +39,10 @@ def make_units(config_path, interval_minutes):
     cmd = [admit, "run", "--weight", "1", "--max-wait", "600", "--label", name, "--",
            sys.executable, driver, "--config", config_path, "once"]
     # User managers often have only /usr/bin even when Cargo is installed by rustup.
-    tools = [shutil.which(exe) for exe in ("cargo", "codex", "git", "kicad-cli")]
+    proposer = "cairn" if "cairn_committee" in config else "codex"
+    tools = [shutil.which(exe) for exe in ("cargo", proposer, "git", "kicad-cli")]
     if not all(tools):
-        raise ValueError("cargo, codex, git and kicad-cli must be available to start the timer")
+        raise ValueError(f"cargo, {proposer}, git and kicad-cli must be available to start the timer")
     path = os.pathsep.join(dict.fromkeys([str(Path(exe).parent) for exe in [admit, *tools]] +
                                         ["/usr/local/bin", "/usr/bin", "/bin"]))
     # A cycle can remeasure both the incumbent and a candidate. Allow every configured
@@ -49,7 +50,7 @@ def make_units(config_path, interval_minutes):
     repeats = max(1, int(config.get("performance_repeats", 0)) + 1)
     per_case = int(config.get("route_timeout_ms", 120000)) / 1000 + 2 * int(config.get("grade_timeout_s", 120)) + 60
     per_arm = int(config.get("build_timeout_s", 600)) + len(config["cases"]) * repeats * per_case
-    seconds = int(2 * per_arm + int(config.get("proposal_timeout_seconds", 300)) + 2700)
+    seconds = int(2 * per_arm + int(config.get("proposal_timeout_seconds", 900 if proposer == "cairn" else 300)) + 2700)
     if config.get("continue_layouts"):
         # Compare two measured engines. Each pair gets up to three more route
         # slices and their checkpoint replays. Then continue each winning layout.

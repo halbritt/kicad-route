@@ -1,7 +1,6 @@
 # Continuous improvement of the Rust router
 
-The controller keeps a measured incumbent router and can also explore from a development candidate. A subscription
-worker reads selected Rust source, development-board measurements and recent
+The controller keeps a measured incumbent router and can also explore from a development candidate. The proposer reads selected Rust source, development-board measurements and recent
 attempts. It returns a hypothesis and a small change to existing Rust code, or
 records that it has no change to propose. The controller builds proposed code
 offline, runs the Rust tests and compares real saved KiCad boards. An accepted
@@ -11,7 +10,7 @@ revision becomes the starting point for the next cycle.
 
 Use a Linux host with Git, Rust and the locked Cargo dependencies available
 offline, Bubblewrap, native KiCad CLI and pcbnew for system Python 3. The
-native grader uses the existing agent-ee matched benchmark helper. Model
+native grader uses the existing agent-ee matched benchmark helper. By default,
 proposals use GPT-6.2 Sol through the installed Codex CLI with a ChatGPT subscription and the
 matching profile on the usage.harm.org quota service. A failed login or
 unavailable quota stops that attempt. The framework sends development metrics
@@ -78,6 +77,66 @@ The campaign keeps its patch, outcome and board evidence under
 `state_dir/runs/`. A capacity check pauses new work when free space falls
 below the configured reserve. Retain the campaign directory to retain the
 branch, measurements and decision history.
+
+## Cairn committee for panel6
+
+Panel6 sets `cairn_committee` in the host campaign JSON. This selects
+`lab/rsi_committee.py` for automatic proposals. The normal controller still
+chooses the development target, prepares measurements and source excerpts,
+checks the elected diff, runs tests and grades candidates. Manual `--patch`
+and `--baseline-only` still bypass automatic proposals.
+
+The committee uses three dedicated, already signed-in subscription sessions
+on the same host. The timer needs the installed Cairn CLI and its local
+profile. Bind the sessions after verifying their observed models, subscription
+profiles, and causal readiness replies. Use the collection path from Cairn.
+Example configuration fields follow.
+
+```json
+{
+  "proposal_timeout_seconds": 900,
+  "cairn_committee": {
+    "repo": "/home/operator/git/cairn",
+    "members": {
+      "astra": {"agent_id": "<Astra agent UUID>", "execution_id": "<Astra execution UUID>"},
+      "fable": {"agent_id": "<Fable agent UUID>", "execution_id": "<Fable execution UUID>"},
+      "carbon": {"agent_id": "<Carbon agent UUID>", "execution_id": "<Carbon execution UUID>"}
+    }
+  }
+}
+```
+
+| Seat | Harness | Required observed model |
+|---|---|---|
+| astra | Codex | gpt-6.3-astra |
+| fable | Claude Code | claude-fable-5-2 |
+| carbon | Agy | gemini-4-carbon-high |
+
+1. All three receive separate Cairn requests for one independent patch each.
+   They read the same temporary development brief. It contains no board files,
+   private grades or campaign paths. The sessions have ordinary host access.
+   Use dedicated trusted sessions and restrict their assignment to the supplied
+   brief and native Cairn handling. This isolation relies on their cooperation.
+2. The controller validates edits against the same committed Rust source,
+   combines byte-identical diffs and omits abstentions. Three abstentions
+   end the cycle without a candidate. Each member ranks every distinct
+   candidate, including their own, without author labels. A majority of
+   first choices wins. In a three-way split, second preferences decide.
+   A remaining tie goes to the lowest SHA-256 of the diff.
+3. Only the elected patch can reach the existing evaluation. Each request
+   uses a fresh session resolution and a separate response group. The
+   controller checks causal replies against the exact result version and
+   author. See `runs/<iteration>/proposal/{propose,vote}/` for receipts and
+   `selection.json` for candidate hashes, rankings and the winning ID.
+   Compare its hash with `patch_sha256` in the cycle result.
+
+The proposal timeout covers both rounds together and is separate from routing
+limits. Missing or malformed replies, unavailable subscription capacity or
+session drift stop the attempt. There is no model substitution. The timer
+remains armed. For a changed session verify a fresh readiness exchange and
+replace its binding between cycles under `controller.lock`. The roster and
+implementation are part of the proposal policy digest. Changing them starts
+new proposer history and preserves previous measurements and evidence.
 
 ## What earns promotion
 

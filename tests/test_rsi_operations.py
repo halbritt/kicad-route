@@ -73,3 +73,12 @@ def test_timer_rate_and_scoping(tmp_path, monkeypatch, interval):
     assert '"once"' in service and f'"{config}"' in service and "KillMode=control-group" in service
     with pytest.raises(ValueError):
         rsi_service.make_units(config, 0)
+
+
+def test_committee_timer_uses_cairn(tmp_path, monkeypatch):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"state_dir": "/campaign", "cases": [], "cairn_committee": {}}))
+    monkeypatch.setattr(rsi_service.shutil, "which",
+                        lambda exe: None if exe == "codex" else "/opt/" + exe + "/bin/" + exe)
+    service = rsi_service.make_units(config, 60)["kicad-route-rsi-campaign.service"]
+    assert "/opt/cairn/bin" in service
