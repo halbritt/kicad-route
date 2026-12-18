@@ -3079,6 +3079,27 @@ fn solve_with_adapter_units_inner(
         original_order.insert(u.id, idx);
     }
 
+    // On drilled layouts, use one portfolio arm for free-space routing
+    // between rows. The normal negotiator must still certify every unit.
+    if units.len() > 1
+        && adapter.as_single_ended().is_some()
+        && tx.engine.strategy().bank_skew_first
+        && tx.engine.layer_count() > 2
+        && tx.engine.has_multilayer_refill
+        && !tx
+            .engine
+            .input
+            .pads
+            .iter()
+            .any(|p| p.net != 0 && p.drill.is_none())
+    {
+        crate::search::sampled_connections::drill_grid::seed(
+            tx.engine,
+            units,
+            expanded,
+            batch_limit,
+        )?;
+    }
     let mut history = CongestionHistory::with_weight_mul(tx.engine.strategy().history_weight_num);
     let mut rip_counts: BTreeMap<RouteUnitId, u32> = BTreeMap::new();
     let mut failed_history_count: BTreeMap<RouteUnitId, u32> = BTreeMap::new();

@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod channel_tests;
 mod displaced;
+pub(crate) mod drill_grid;
 mod elastic;
 mod launch;
 mod predicted_fill;

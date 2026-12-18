@@ -1,0 +1,167 @@
+use super::*;
+use crate::model::{Input, OutlinePolygon};
+use serde_json::json;
+
+fn layout() -> Input {
+    let layers = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"];
+    let project = json!({
+        "meta":{"version":3},
+        "board":{"design_settings":{"rules":{
+            "min_via_diameter":0.3, "min_through_hole_diameter":0.15,
+            "min_via_annular_width":0.05,"min_hole_to_hole":0.1
+        }}},
+        "net_settings":{"classes":[{"name":"Default","track_width":0.1,
+            "clearance":0.1,"via_diameter":0.3,"via_drill":0.15}]}
+    });
+    let pads: Vec<_> = [
+        (1, 900_000, 3_500_000),
+        (1, 5_100_000, 3_500_000),
+        (1, 3_100_000, 4_400_000),
+        (2, 900_000, 1_000_000),
+        (2, 5_100_000, 1_000_000),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (net, x, y))| {
+        json!({
+          "id":format!("00000000-0000-4000-8000-{:012}",i+1),"net":net,"at":[x,y],
+          "layers":layers,"shape":{"kind":"circle","radius_nm":240_000},
+          "drill":{"kind":"circle","diameter_nm":200_000}
+        })
+    })
+    .collect();
+    let left = json!({"outer":[[400_000,400_000],[2_600_000,400_000],[2_600_000,1_800_000],[400_000,1_800_000]]});
+    let right = json!({"outer":[[3_400_000,400_000],[5_600_000,400_000],[5_600_000,1_800_000],[3_400_000,1_800_000]]});
+    serde_json::from_value(json!({
+        "version":1,"layer":"F.Cu","layers":layers,"source_id":"b".repeat(64),
+        "bounds":{"min":[0,0],"max":[6_000_000,5_000_000]},
+        "rules":{"width_nm":100_000,"clearance_nm":100_000,"grid_nm":100_000,"edge_clearance_nm":100_000},
+        "project_rules":project.to_string(),"max_expansions":100_000,
+        "nets":[{"id":1,"name":"data"},{"id":2,"name":"supply"}],
+        "pads":pads,"tracks":[],
+        "zones":[{"id":"00000000-0000-4000-8000-000000000010","net":2,
+            "layers":["In1.Cu","In2.Cu"],"connection":"solid","refillable":true,"filled":true,
+            "outer":[[400_000,400_000],[5_600_000,400_000],[5_600_000,1_800_000],[400_000,1_800_000]],
+            "layer_fills":[{"layer":"In1.Cu","polygons":[left,right]},
+                {"layer":"In2.Cu","polygons":[left,right]}]}]
+    })).unwrap()
+}
+
+fn unit(net: u32) -> UnitSpec {
+    UnitSpec {
+        id: RouteUnitId::SingleNet(net),
+        nets: vec![net],
+        priority_tier: 1,
+        rippable_by_single: true,
+    }
+}
+
+#[test]
+fn channel_center_is_reserved_before_filling_regular_rows() {
+    let mut input = layout();
+    input.pads[1].at[0] = 1_800_000;
+    let e = Engine::new(input).unwrap();
+    let x = axis(&e, 0, 200_001, 150_000).unwrap();
+    assert!(x.contains(&1_350_000));
+    assert!(x.windows(2).all(|p| p[1] - p[0] >= 200_001));
+}
+
+#[test]
+fn drill_tree_connects_three_terminals_and_leaves_planes_for_refill() {
+    let mut e = Engine::new(layout()).unwrap();
+    let mut count = 0;
+    e.transaction(|tx| seed(tx.engine, &[unit(1), unit(2)], &mut count, 10_000))
+        .unwrap();
+    assert!((1..=10_000).contains(&count));
+    assert_eq!(e.components(1).unwrap().len(), 1);
+    assert_eq!(e.components(2).unwrap().len(), 2);
+    assert!(e.copper.generated().all(|t| t.net == 1));
+}
+
+#[test]
+fn repair_uses_the_pours_layers_and_preserves_first_pass_copper() {
+    let mut e = Engine::new(layout()).unwrap();
+    e.transaction(|tx| {
+        tx.engine.insert_edges(
+            1,
+            vec![track([900_000, 3_500_000], [5_100_000, 3_500_000], 0)],
+        )
+    })
+    .unwrap();
+    let old = e.copper.generated().next().unwrap().clone();
+    let mut count = 50;
+    e.transaction(|tx| seed(tx.engine, &[unit(1), unit(2)], &mut count, 10_000))
+        .unwrap();
+    assert!((51..=10_000).contains(&count));
+    assert_eq!(e.components(2).unwrap().len(), 1);
+    assert!(e
+        .copper
+        .generated()
+        .any(|t| t.id == old.id && t.start == old.start && t.end == old.end));
+    let added: Vec<_> = e.copper.generated().filter(|t| t.net == 2).collect();
+    assert!(!added.is_empty());
+    assert!(added
+        .iter()
+        .all(|t| matches!(t.layer.as_str(), "In1.Cu" | "In2.Cu")));
+}
+
+#[test]
+fn excluded_units_and_spent_expansion_allowances_cannot_add_copper() {
+    let mut e = Engine::new(layout()).unwrap();
+    let mut count = 100;
+    e.transaction(|tx| seed(tx.engine, &[unit(1)], &mut count, 100))
+        .unwrap();
+    let mut excluded = unit(1);
+    excluded.rippable_by_single = false;
+    e.transaction(|tx| seed(tx.engine, &[excluded, unit(2)], &mut count, 5000))
+        .unwrap();
+    assert_eq!(count, 100);
+    assert_eq!(
+        e.copper.generated().count() + e.copper.generated_vias().count(),
+        0
+    );
+}
+
+#[test]
+fn work_failure_rolls_back_candidate_copper() {
+    let mut e = Engine::new(layout()).unwrap();
+    e.work.limits.max_work = e.work.used() + 50;
+    let mut count = 0;
+    let error = e
+        .transaction(|tx| seed(tx.engine, &[unit(1)], &mut count, 10000))
+        .map_err(Failure::from)
+        .unwrap_err();
+    assert_eq!(error.status, Status::WorkExhausted);
+    assert_eq!(
+        e.copper.generated().count() + e.copper.generated_vias().count(),
+        0
+    );
+}
+
+#[test]
+fn fill_scan_respects_holes_and_layer_offsets() {
+    let e = Engine::new(layout()).unwrap();
+    let grid = DrillGrid {
+        x: vec![1, 3, 5, 7, 9],
+        y: vec![1, 5, 9],
+        w: 5,
+        n: 15,
+        l: 2,
+        owner: vec![0; 30],
+        no_via: vec![false; 15],
+        seen: vec![0; 30],
+        parent: vec![0; 30],
+        score: vec![0; 30],
+        round: 0,
+        via_track: 2,
+        via_via: 3,
+    };
+    let poly = OutlinePolygon {
+        outer: vec![[0, 0], [10, 0], [10, 10], [0, 10]],
+        holes: vec![vec![[2, 2], [8, 2], [8, 8], [2, 8]]],
+    };
+    let mut labels = vec![0; 30];
+    grid.raster(&e, &poly, 1, &mut labels, 3).unwrap();
+    assert_eq!(labels[..15], [0; 15]);
+    assert_eq!(labels[15..], [3, 3, 3, 3, 3, 3, 0, 0, 0, 3, 3, 3, 3, 3, 3]);
+}
