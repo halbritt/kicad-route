@@ -4660,6 +4660,26 @@ def test_unfilled_collinear_gr_poly_fails_closed_while_5pt_collinear_edge_rect_r
         assert drc_ok['unconnected_items'] == [] and drc_ok['violations'] == [], (fill_flag, drc_ok)
 
 
+@pytest.mark.parametrize('form, label', [
+    ('(gr_arc {})', 'arc graphic'),
+    ('(footprint "U" (fp_arc {}))', 'arc graphic'),
+    ('(arc {})', 'copper arc'),
+])
+def test_source_arc_validation_before_kicad_normalizes_folded_arcs(form, label):
+    def validate(points):
+        body = '(kicad_pcb ' + form.format(points) + ')'
+        bridge.validate_native_pad_scalars(body.encode())
+
+    with pytest.raises(bridge.UnsupportedBoard, match=f'degenerate {label}'):
+        validate('(end 0 0) (start -1 -1) (mid 0.000001 0.000001)')
+    validate('(start -1 -1) (mid -0.5 -0.5) (end 0 0)')
+    validate('(start -1 -1) (mid 0.000001 0.000002) (end 0 0)')
+    validate('(start 0 0) (end 1 0) (angle 90)')
+    bridge.validate_native_pad_scalars(
+        b'(kicad_pcb (gr_text "(gr_arc (start 1 1) (mid 3 1) (end 2 1))"))'
+    )
+
+
 def test_degenerate_rect_circle_arc_and_zone_fail_closed_uniformly(tmp_path, guarded_cli):
     run, _ = guarded_cli
     engine = _built_rust_engine(run)

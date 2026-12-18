@@ -1052,7 +1052,7 @@ def _decode_effective_pad_shape_checked(pad, copper, attrib, size, kind, radius,
     return shape
 
 
-def _check_decimal_nm(value, *, min_mm, max_mm, message):
+def _check_decimal_nm(value, *, min_mm, max_mm, message, label='pad dimensions'):
     if '_' in value:
         raise ValueError(message)
     try:
@@ -1067,12 +1067,37 @@ def _check_decimal_nm(value, *, min_mm, max_mm, message):
         raise ValueError(message)
     _, digits, exponent = num.as_tuple()
     if exponent < -6 and any(digits[max(0, len(digits) + exponent + 6):]):
-        raise ValueError('pad dimensions must be exact integer nanometres')
+        raise ValueError(f'{label} must be exact integer nanometres')
     return num
 
 
+_ARC_LABELS = {'gr_arc': 'arc graphic', 'fp_arc': 'arc graphic', 'arc': 'copper arc'}
+_ARC_POINTS = ('start', 'mid', 'end')
+
+
+def _check_source_arc(head, fields):
+    # KiCad can convert a folded arc to a segment during LoadBoard, losing
+    # the midpoint. Keep legacy center/end/angle decoding with pcbnew.
+    points = dict(fields)
+    if 'mid' not in points:
+        return
+    if len(fields) != 3 or points.keys() != set(_ARC_POINTS):
+        raise UnsupportedBoard(f'invalid {_ARC_LABELS[head]} points')
+
+    def coordinate(value):
+        # pcbnew stores VECTOR2I coordinates in signed 32-bit nanometres.
+        mm = _check_decimal_nm(
+            value, min_mm=Decimal('-2147.483648'), max_mm=Decimal('2147.483647'),
+            label='arc coordinates', message='arc coordinates must fit native integer nanometres',
+        )
+        return int(mm * 1_000_000)
+
+    _check_arc_points(*(tuple(map(coordinate, points[k])) for k in _ARC_POINTS),
+                      context_label=_ARC_LABELS[head])
+
+
 def validate_native_pad_scalars(body: bytes):
-    """Reject native values pcbnew otherwise clamps before exposing its model.
+    """Check pad scalars and arc points before pcbnew normalizes the model.
 
     This small S-expression token walk validates source scalars only. Native
     decoding still owns the board, and Rust owns all copper geometry decisions.
@@ -1093,6 +1118,14 @@ def validate_native_pad_scalars(body: bytes):
             if not stack:
                 raise ValueError('unbalanced native board expression')
             head, values, in_pad_descendant, in_pad_direct, saw_size, in_drill_direct = stack.pop()
+            if head in _ARC_POINTS and stack and stack[-1][0] in _ARC_LABELS:
+                if len(values) != 2:
+                    raise ValueError('arc point requires two coordinates')
+                stack[-1][1].append((head, values))
+                continue
+            if head in _ARC_LABELS:
+                _check_source_arc(head, values)
+                continue
             if in_pad_descendant and head == 'drill':
                 pad_frame = next((frame for frame in reversed(stack) if frame[0] == 'pad'), None)
                 pad_attrib = pad_frame[1][1] if pad_frame and len(pad_frame[1]) >= 2 else None
@@ -1151,6 +1184,8 @@ def validate_native_pad_scalars(body: bytes):
         elif stack:
             if stack[-1][0] is None:
                 stack[-1][0] = token
+            elif stack[-1][0] in _ARC_POINTS and len(stack) >= 2 and stack[-2][0] in _ARC_LABELS:
+                stack[-1][1].append(token)
             elif stack[-1][0] == 'pad':
                 stack[-1][1].append(token)
             elif stack[-1][3] and stack[-1][0] in ('size', 'roundrect_rratio', 'drill'):
