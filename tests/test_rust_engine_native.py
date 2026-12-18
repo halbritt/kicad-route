@@ -4680,6 +4680,29 @@ def test_source_arc_validation_before_kicad_normalizes_folded_arcs(form, label):
     )
 
 
+def test_normalized_copper_arc_retains_midpoint_for_export_only(native_board):
+    # Simulate a KiCad build that converted the arc into its chord. Point
+    # coordinates and the UUID survive, but saving the board would lose copper.
+    board = pcbnew.LoadBoard(str(native_board))
+    track = next(t for t in board.GetTracks() if type(t) is pcbnew.PCB_TRACK)
+    ident = track.m_Uuid.AsString()
+    start, end = bridge.point(track.GetStart()), bridge.point(track.GetEnd())
+    mid = [start[0] - 1, start[1] - 1]
+    raw = [(ident, (start, mid, end))]
+    with patch.object(bridge, 'validate_native_pad_scalars', return_value=raw):
+        data = bridge.export_snapshot(native_board, RULES)
+        assert not any(t['id'] == ident for t in data['tracks'])
+        graphic = next(g for g in data['graphics'] if g['id'] == ident)
+        assert graphic['shape']['kind'] == 'arc'
+        assert graphic['shape']['mid'] == mid
+        with pytest.raises(bridge.UnsupportedBoard, match='flattened a copper arc'):
+            bridge.load_supported(native_board)
+    with pytest.raises(bridge.UnsupportedBoard, match='changed a copper arc'):
+        bridge._flattened_copper_arcs(board, [(ident, (end, mid, start))])
+    with pytest.raises(bridge.UnsupportedBoard, match='unidentified copper arc'):
+        bridge._flattened_copper_arcs(board, [(None, (start, mid, end))])
+
+
 def test_degenerate_rect_circle_arc_and_zone_fail_closed_uniformly(tmp_path, guarded_cli):
     run, _ = guarded_cli
     engine = _built_rust_engine(run)

@@ -33,3 +33,7 @@ To reproduce the engine state, use the campaign repository and the measured revi
 ### Integration check
 
 The measured bridge SHA-256 was `ef2d8d30454360df45c83ec43e90276d9b414f0e7e1285eb2a2651f489a9027a`. Use the copy in the cycle 20 candidate directory for exact reproduction. The integration suite exposed a separate input validation defect on both the previous trunk and the new router. KiCad 10.0.9 converted a folded graphic arc to a segment during board loading, dropping the midpoint. The updated bridge checks source arc points before loading, using the same degeneracy check as the decoded geometry. All 14 original boards and all ten passing outputs passed that validation. The controller detects the changed bridge digest and remeasures its incumbent on the next cycle.
+
+A separate native shape test exposed the same conversion for a noncollinear, nearly full copper arc. For a converted track with a matching UUID and endpoints, the bridge preserves the original midpoint in the request so the engine can reject unsupported extents. Applying edits to a board with a flattened copper arc is refused.
+
+The frozen campaign uses the measured native bridge for routing. With a different hash the frozen engine would force Python export, which changes one of the five requests that used Rust export. The checkpoint observer uses the current trunk bridge independently.

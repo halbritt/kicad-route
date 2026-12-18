@@ -1081,7 +1081,10 @@ def _check_source_arc(head, fields):
     points = dict(fields)
     if 'mid' not in points:
         return
-    if len(fields) != 3 or points.keys() != set(_ARC_POINTS):
+    if len(fields) != len(points):
+        raise UnsupportedBoard(f'duplicate {_ARC_LABELS[head]} field')
+    ident = points.pop('uuid', None)
+    if points.keys() != set(_ARC_POINTS):
         raise UnsupportedBoard(f'invalid {_ARC_LABELS[head]} points')
 
     def coordinate(value):
@@ -1092,8 +1095,10 @@ def _check_source_arc(head, fields):
         )
         return int(mm * 1_000_000)
 
-    _check_arc_points(*(tuple(map(coordinate, points[k])) for k in _ARC_POINTS),
-                      context_label=_ARC_LABELS[head])
+    arc = tuple([coordinate(v) for v in points[k]] for k in _ARC_POINTS)
+    _check_arc_points(*arc, context_label=_ARC_LABELS[head])
+    if head == 'arc' and _cross(*arc) != 0:
+        return ident, arc
 
 
 def validate_native_pad_scalars(body: bytes):
@@ -1101,8 +1106,10 @@ def validate_native_pad_scalars(body: bytes):
 
     This small S-expression token walk validates source scalars only. Native
     decoding still owns the board, and Rust owns all copper geometry decisions.
-    Quoted text cannot manufacture a pad/size/radius expression.
+    Return the source copper arcs for comparison with the native model.
+    Quoted text cannot manufacture a pad or arc expression.
     """
+    copper_arcs = []
     stack = []
     tokens = re.finditer(r'\(|\)|"(?:\\.|[^"\\])*"|[^\s()"]+|"', body.decode('utf-8'))
     for match in tokens:
@@ -1123,8 +1130,15 @@ def validate_native_pad_scalars(body: bytes):
                     raise ValueError('arc point requires two coordinates')
                 stack[-1][1].append((head, values))
                 continue
+            if head == 'uuid' and stack and stack[-1][0] == 'arc':
+                if len(values) != 1:
+                    raise ValueError('copper arc requires one UUID')
+                stack[-1][1].append((head, str(uuid.UUID(values[0].strip('"')))))
+                continue
             if head in _ARC_LABELS:
-                _check_source_arc(head, values)
+                arc = _check_source_arc(head, values)
+                if arc and stack and stack[-1][0] == 'kicad_pcb':
+                    copper_arcs.append(arc)
                 continue
             if in_pad_descendant and head == 'drill':
                 pad_frame = next((frame for frame in reversed(stack) if frame[0] == 'pad'), None)
@@ -1184,6 +1198,8 @@ def validate_native_pad_scalars(body: bytes):
         elif stack:
             if stack[-1][0] is None:
                 stack[-1][0] = token
+            elif stack[-1][0] == 'uuid' and len(stack) >= 2 and stack[-2][0] == 'arc':
+                stack[-1][1].append(token)
             elif stack[-1][0] in _ARC_POINTS and len(stack) >= 2 and stack[-2][0] in _ARC_LABELS:
                 stack[-1][1].append(token)
             elif stack[-1][0] == 'pad':
@@ -1194,6 +1210,7 @@ def validate_native_pad_scalars(body: bytes):
                 stack[-1][1].append(token)
     if stack:
         raise ValueError('unbalanced native board expression')
+    return copper_arcs
 
 
 def _extract_text_shapes(drawing, *, layer, base_id, context_label):
@@ -1678,8 +1695,15 @@ def _check_text_context(item, has_variants):
 
 
 def load_supported(path: Path, *, project_path: Path | None = None):
+    board, flattened = _load_native_geometry(path, project_path=project_path)
+    if flattened:
+        raise UnsupportedBoard('KiCad flattened a copper arc during load')
+    return board
+
+
+def _load_native_geometry(path, *, project_path=None):
     resolve_sidecars(path, project_path=project_path)
-    validate_native_pad_scalars(read_bounded(path))
+    copper_arcs = validate_native_pad_scalars(read_bounded(path))
     board = pcbnew.LoadBoard(str(path))
     if board is None:
         raise ValueError(f'KiCad could not load {path}')
@@ -1761,7 +1785,34 @@ def load_supported(path: Path, *, project_path: Path | None = None):
             continue
         raise UnsupportedBoard('track or via references unsupported type or disabled layer')
     _board_bounds_and_outline(board)
-    return board
+    return board, _flattened_copper_arcs(board, copper_arcs)
+
+
+def _flattened_copper_arcs(board, copper_arcs):
+    # Some KiCad versions reduce a near-full arc to its short chord. Preserve
+    # the source geometry for the engine, but never apply a plan to that chord.
+    if not copper_arcs:
+        return {}
+    tracks = {item_id(t): t for t in board.GetTracks()}
+    flattened = {}
+    anonymous = Counter()
+    for ident, arc in copper_arcs:
+        if ident is None:
+            anonymous[tuple(arc[0]), tuple(arc[2])] += 1
+            continue
+        t = tracks.pop(ident, None)
+        if type(t) is pcbnew.PCB_ARC:
+            continue
+        if (type(t) is not pcbnew.PCB_TRACK or point(t.GetStart()) != arc[0]
+                or point(t.GetEnd()) != arc[2]):
+            raise UnsupportedBoard('KiCad changed a copper arc during load')
+        flattened[ident] = arc
+    if anonymous:
+        loaded = Counter((tuple(point(t.GetStart())), tuple(point(t.GetEnd())))
+                         for t in tracks.values() if type(t) is pcbnew.PCB_ARC)
+        if anonymous - loaded:
+            raise UnsupportedBoard('KiCad flattened an unidentified copper arc during load')
+    return flattened
 
 
 def _try_rectangular_bounds(board):
@@ -2128,7 +2179,7 @@ def export_snapshot(path: Path, rules: dict | None = None, max_expansions: int =
                     limits: dict | None = None):
     if limits is not None and not isinstance(limits, dict):
         raise ValueError('limits must be an object')
-    board = load_supported(path)
+    board, flattened = _load_native_geometry(path)
     cu_layers, layer_names = _cu_stack(board)
     cu_set = set(cu_layers)
     settings = board.GetDesignSettings()
@@ -2246,7 +2297,8 @@ def export_snapshot(path: Path, rules: dict | None = None, max_expansions: int =
     vias = []
     graphics = []
     for track in board.GetTracks():
-        if type(track) is pcbnew.PCB_TRACK and track.GetLayer() in cu_set:
+        source_arc = flattened.get(item_id(track)) if flattened else None
+        if type(track) is pcbnew.PCB_TRACK and source_arc is None and track.GetLayer() in cu_set:
             lname = pcbnew.LayerName(track.GetLayer())
             item = {'id': item_id(track), 'net': int(track.GetNetCode()),
                     'start': point(track.GetStart()), 'end': point(track.GetEnd()),
@@ -2254,9 +2306,9 @@ def export_snapshot(path: Path, rules: dict | None = None, max_expansions: int =
             if lname != 'F.Cu':
                 item['layer'] = lname
             tracks.append(item)
-        elif type(track) is pcbnew.PCB_ARC and track.GetLayer() in cu_set:
+        elif (type(track) is pcbnew.PCB_ARC or source_arc is not None) and track.GetLayer() in cu_set:
             layer_name = pcbnew.LayerName(track.GetLayer())
-            start, mid, end = point(track.GetStart()), point(track.GetMid()), point(track.GetEnd())
+            start, mid, end = source_arc or (point(track.GetStart()), point(track.GetMid()), point(track.GetEnd()))
             _check_arc_points(start, mid, end, context_label='copper arc')
             graphics.append({
                 'id': item_id(track),
