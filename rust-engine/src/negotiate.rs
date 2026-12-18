@@ -2992,7 +2992,9 @@ pub fn solve_with_adapter(
             .pads
             .iter()
             .any(|p| p.net != 0 && p.drill.is_none());
-    let res = if distribute {
+    let res = if distribute && crate::search::sampled_connections::channel_search(tx.engine) {
+        solve_with_adapter_units(tx, adapter, expanded, batch_limit, &units, true)
+    } else if distribute {
         tx.engine.recovery_budget = Some((
             *expanded + (batch_limit - *expanded) / 2,
             tx.engine.work.used() + tx.engine.work.remaining() / 2,
@@ -3142,10 +3144,22 @@ fn solve_with_adapter_units_inner(
         .surface_search_share
         .filter(|_| (recover || tx.engine.measure_initial) && adapter.as_single_ended().is_some())
     {
+        let mut guard = if recover && crate::search::sampled_connections::channel_search(tx.engine)
+        {
+            crate::search::sampled_connections::reserve(tx.engine, units, expanded, batch_limit)?
+        } else {
+            BTreeSet::new()
+        };
         for unit in units {
             let RouteUnitId::SingleNet(net) = unit.id else {
                 continue;
             };
+            if !guard.is_empty() {
+                tx.engine.work.charge(1 + guard.len().ilog2() as u64)?;
+                if guard.remove(&net) {
+                    tx.engine.remove_generated_net(net)?;
+                }
+            }
             let limit = expanded.saturating_add(share).min(batch_limit);
             if limit <= *expanded {
                 break;
@@ -3181,6 +3195,10 @@ fn solve_with_adapter_units_inner(
                         && *expanded >= limit => {}
                 Err(UnitRouteError::Fatal(e)) => return Err(e),
             }
+        }
+        // In case the last expansion was spent before reaching a reserved net.
+        for net in guard {
+            tx.engine.remove_generated_net(net)?;
         }
     }
     if recover {

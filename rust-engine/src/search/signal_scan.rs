@@ -173,6 +173,7 @@ fn field(
     step: i64,
     nx: usize,
     ny: usize,
+    check: bool,
 ) -> Result<Grid, Failure> {
     let area = nx * ny;
     let lname = e.layer_name(l).to_owned();
@@ -187,6 +188,7 @@ fn field(
     };
     let guard = step / 2;
     for p in &e.input.pads {
+        e.work.charge(1)?;
         if p.net == net || Copper::Pad(p).layer_mask(e.all_layers_slice()) & (1 << l) == 0 {
             continue;
         }
@@ -197,7 +199,10 @@ fn field(
             crate::geometry::track_near_pad(q, q, width, clr, p, true)
         })?;
     }
-    for t in e.input.tracks.iter().chain(e.copper.generated()) {
+    // Engine setup moves imported tracks and vias into the copper store.
+    // Respect imported and generated obstacles in the same clearance field.
+    for t in e.copper.tracks() {
+        e.work.charge(1)?;
         if t.net != net && t.layer == lname {
             capsule(
                 &mut g,
@@ -210,7 +215,8 @@ fn field(
             )?;
         }
     }
-    for v in e.input.vias.iter().chain(e.copper.generated_vias()) {
+    for v in e.copper.vias() {
+        e.work.charge(1)?;
         if v.net != net && Copper::Via(v).layer_mask(e.all_layers_slice()) & (1 << l) != 0 {
             capsule(
                 &mut g,
@@ -224,6 +230,7 @@ fn field(
         }
     }
     for (i, m) in e.input.mask_apertures.iter().enumerate() {
+        e.work.charge(1)?;
         if !((m.layer == "F.Mask" && lname == "F.Cu") || (m.layer == "B.Mask" && lname == "B.Cu")) {
             continue;
         }
@@ -233,6 +240,9 @@ fn field(
         g.carve(e, bb.min.map(|x| x - r), bb.max.map(|x| x + r), |q| {
             crate::geometry::track_near_mask(q, q, width, guard, m, true)
         })?;
+    }
+    if !check {
+        return Ok(g);
     }
     for y in 0..ny {
         let mut x = 0;
@@ -392,8 +402,8 @@ pub(crate) fn solve(e: &mut Engine, net: u32, exp: &mut u64, limit: u64) -> Resu
     e.work.search_storage(area * 7)?;
     e.work.charge(area as u64 * 8)?;
     let grids = [
-        field(e, net, 0, lo, step, nx, ny)?,
-        field(e, net, 1, lo, step, nx, ny)?,
+        field(e, net, 0, lo, step, nx, ny, true)?,
+        field(e, net, 1, lo, step, nx, ny, true)?,
     ];
     let mut lanes = Vec::new();
     let mut ids = vec![usize::MAX; area * 2];
@@ -556,6 +566,392 @@ pub(crate) fn solve(e: &mut Engine, net: u32, exp: &mut u64, limit: u64) -> Resu
                     anchor: v.anchor,
                 });
                 queue.push_back(j)
+            }
+        }
+    }
+    Ok(())
+}
+
+// Searches maximal free runs on one layer. Rasterization proposes a path,
+// but every returned segment must pass the continuous clearance oracle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Planar {
+    Surface,
+    Escape,
+    Repair,
+}
+pub(crate) fn planar(
+    e: &Engine,
+    net: u32,
+    l: usize,
+    a: Point,
+    b: Point,
+    exp: &mut u64,
+    stop: u64,
+    mode: Planar,
+) -> Result<Option<Vec<PathEdge>>, Failure> {
+    if *exp >= stop || a == b {
+        return Ok(None);
+    }
+    let width = e.effective_rules.track_width_for(net, e.layer_name(l))?;
+    let clear = e.effective_rules.net(net).clearance_nm;
+    let step = ((width + clear) / if mode == Planar::Surface { 6 } else { 8 }).max(1);
+    let mut lo = e.input.bounds.min;
+    let mut hi = e.input.bounds.max;
+    if mode == Planar::Repair {
+        let extension = 6 * (width + clear);
+        for k in 0..2 {
+            lo[k] = lo[k].max(a[k].min(b[k]) - extension);
+            hi[k] = hi[k].min(a[k].max(b[k]) + extension);
+        }
+    }
+    let nx = ((hi[0] - lo[0]) / step + 1) as usize;
+    let ny = ((hi[1] - lo[1]) / step + 1) as usize;
+    let area = nx.saturating_mul(ny);
+    let cap = e.limits().max_search_entries;
+    if area > cap * 3 / 4 || ny > cap / 64 || (area as u64) * 10 > e.work.remaining() {
+        return Ok(None);
+    }
+    e.work.charge(3 * area as u64)?;
+    let mut g = field(e, net, l, lo, step, nx, ny, false)?;
+    let margin = (width + 1) / 2
+        + e.effective_rules.edge_clearance_for(
+            net,
+            crate::rules::DruItemKind::Track,
+            &e.all_layers_slice()[l..=l],
+        );
+    e.work.charge(area as u64)?;
+    for y in 0..ny {
+        for x in 0..nx {
+            let pt = g.point(x, y);
+            if (0..2).any(|k| {
+                pt[k] - margin < e.input.bounds.min[k] || pt[k] + margin > e.input.bounds.max[k]
+            }) {
+                g.free[y * nx + x] = false;
+            }
+        }
+    }
+    let (Some((ax, ay)), Some((bx, by))) = (g.snap(a), g.snap(b)) else {
+        return Ok(None);
+    };
+    if !g.free[ay * nx + ax] || !g.free[by * nx + bx] {
+        return Ok(None);
+    }
+    let mut runs = Vec::new();
+    let mut starts = Vec::new();
+    let mut root = None;
+    let mut end = None;
+    for y in 0..ny {
+        starts.push(runs.len());
+        let mut x = 0;
+        while x < nx {
+            if !g.free[y * nx + x] {
+                x += 1;
+                continue;
+            }
+            let first = x;
+            while x < nx && g.free[y * nx + x] {
+                x += 1;
+            }
+            if area + ny + 1 + 16 * (runs.len() + 1) > cap {
+                return Ok(None);
+            }
+            if y == ay && (first..x).contains(&ax) {
+                root = Some(runs.len());
+            }
+            if y == by && (first..x).contains(&bx) {
+                end = Some(runs.len());
+            }
+            runs.push(Span {
+                y,
+                lo: first,
+                hi: x - 1,
+            });
+        }
+    }
+    starts.push(runs.len());
+    e.work.search_storage(area + ny + 1 + 16 * runs.len())?;
+    e.work.charge(4 * runs.len() as u64)?;
+    let (Some(root), Some(end)) = (root, end) else {
+        return Ok(None);
+    };
+    let mut parents = vec![usize::MAX; runs.len()];
+    let mut heap = std::collections::BinaryHeap::new();
+    let log = 1 + runs.len().max(1).ilog2() as u64;
+    let rank = |i: usize, d: usize| {
+        let r = runs[i];
+        let h = r.y.abs_diff(by) + bx.abs_diff(bx.clamp(r.lo, r.hi));
+        std::cmp::Reverse((if mode != Planar::Surface { h } else { h + d }, h, d, i))
+    };
+    parents[root] = root;
+    heap.push(rank(root, 0));
+    while let Some(std::cmp::Reverse((_, _, d, i))) = heap.pop() {
+        if *exp >= stop {
+            return Ok(None);
+        }
+        *exp += 1;
+        e.work.charge(1 + log)?;
+        if i == end {
+            break;
+        }
+        let r = runs[i];
+        for y in [r.y.checked_sub(1), Some(r.y + 1).filter(|&k| k < ny)]
+            .into_iter()
+            .flatten()
+        {
+            e.work.charge((starts[y + 1] - starts[y]) as u64)?;
+            for j in starts[y]..starts[y + 1] {
+                let q = runs[j];
+                if q.lo > r.hi {
+                    break;
+                }
+                if q.hi < r.lo || parents[j] != usize::MAX {
+                    continue;
+                }
+                e.work.charge(1 + log)?;
+                parents[j] = i;
+                heap.push(rank(j, d + 1));
+            }
+        }
+    }
+    if parents[end] == usize::MAX {
+        return Ok(None);
+    }
+    let mut pts = vec![b, g.point(bx, by)];
+    let mut x = bx;
+    let mut i = end;
+    while i != root {
+        e.work.charge(3)?;
+        let j = parents[i];
+        let (u, v) = (runs[i], runs[j]);
+        x = x.clamp(v.lo.max(u.lo), u.hi.min(v.hi));
+        pts.extend([g.point(x, u.y), g.point(x, v.y)]);
+        i = j;
+    }
+    pts.extend([g.point(ax, ay), a]);
+    pts.dedup();
+    let mut path = Vec::new();
+    let mut idx = 0;
+    while idx + 1 < pts.len() {
+        e.work.charge(1)?;
+        let start = pts[idx];
+        let visible = |j: usize| -> Result<bool, Failure> {
+            if start == pts[j] {
+                return Ok(true);
+            }
+            e.legal_edge_on(net, l, start, pts[j])
+        };
+        let mut yes = idx;
+        let mut no = pts.len();
+        let mut stride = 1;
+        while idx + stride < pts.len() {
+            if !visible(idx + stride)? {
+                no = idx + stride;
+                break;
+            }
+            yes = idx + stride;
+            stride *= 2;
+        }
+        while yes + 1 < no {
+            let mid = (yes + no) / 2;
+            if visible(mid)? {
+                yes = mid;
+            } else {
+                no = mid;
+            }
+        }
+        if yes == idx {
+            return Ok(None);
+        }
+        if start != pts[yes] {
+            path.push(track(start, pts[yes], l as u8));
+        }
+        idx = yes;
+    }
+    Ok(Some(path))
+}
+
+// Group surface pads by remaining space for a trace on their own layer.
+// This screen proposes short leads, never certifies post-refill connectivity.
+fn root(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+pub(crate) fn islands(
+    e: &mut Engine,
+    net: u32,
+    l: usize,
+    exp: &mut u64,
+    stop: u64,
+) -> Result<(), Failure> {
+    let last = e.layer_count() - 1;
+    if *exp >= stop
+        || !e.layer_policy.via_allowed(net, 0, last)
+        || e.effective_rules.disallow_via_on(net, e.all_layers_slice())
+        || !super::super::allowed_track_layers(e, net)?[l]
+    {
+        return Ok(());
+    }
+    let (diam, _) = match e
+        .effective_rules
+        .via_dims_for(net, false, e.all_layers_slice())
+    {
+        Ok(dims) => dims,
+        Err(f) if f.status == Status::Unroutable => return Ok(()),
+        Err(f) => return Err(f),
+    };
+    let width = e.effective_rules.track_width_for(net, e.layer_name(l))?;
+    let clear = e.effective_rules.net(net).clearance_nm;
+    let step = ((width + clear) / 6).max(1);
+    let lo = e.input.bounds.min;
+    let hi = e.input.bounds.max;
+    let nx = ((hi[0] - lo[0]) / step + 1) as usize;
+    let ny = ((hi[1] - lo[1]) / step + 1) as usize;
+    let area = nx.saturating_mul(ny);
+    let cap = e.limits().max_search_entries;
+    if area > cap / 2 || 16 * area as u64 > e.work.remaining() {
+        return Ok(());
+    }
+    let before = e.components(net)?.len();
+    if before != 1 {
+        return Ok(());
+    }
+    e.work.charge(area as u64 * 8)?;
+    let g = field(e, net, l, lo, step, nx, ny, false)?;
+    let mut parent = Vec::new();
+    let mut tags = vec![usize::MAX; area];
+    for y in 0..ny {
+        let mut tag = usize::MAX;
+        for x in 0..nx {
+            let i = y * nx + x;
+            if !g.free[i] {
+                tag = usize::MAX;
+                continue;
+            }
+            if tag == usize::MAX {
+                tag = parent.len();
+                if 2 * area + tag + 1 + e.input.pads.len() * 4 > cap {
+                    return Ok(());
+                }
+                parent.push(tag);
+            }
+            tags[i] = tag;
+            if y > 0 && tags[i - nx] != usize::MAX {
+                let a = root(&mut parent, tag);
+                let b = root(&mut parent, tags[i - nx]);
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    e.work
+        .search_storage(2 * area + parent.len() + e.input.pads.len() * 4)?;
+    let mut group = |pt: Point| -> Option<usize> {
+        let (x, y) = g.snap(pt)?;
+        let id = tags[y * nx + x];
+        if id == usize::MAX {
+            None
+        } else {
+            Some(root(&mut parent, id))
+        }
+    };
+    let mut anchored = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for p in &e.input.pads {
+        e.work
+            .charge(1 + e.input.pads.len().max(1).ilog2() as u64)?;
+        if p.net != net {
+            continue;
+        }
+        let mask = Copper::Pad(p).layer_mask(e.all_layers_slice());
+        if mask & (1 << l) == 0 {
+            continue;
+        }
+        let center = p.copper_center();
+        let Some(i) = group(center) else {
+            continue;
+        };
+        if p.drill.is_some() && mask.count_ones() > 1 {
+            anchored.insert(i);
+        } else if p.drill.is_none() && crate::geometry::point_in_pad(center, p) {
+            candidates.push((i, center, p.copper_bounds()));
+        }
+    }
+    for v in e.copper.vias() {
+        e.work.charge(1 + anchored.len().max(1).ilog2() as u64)?;
+        if v.net == net && Copper::Via(v).layer_mask(e.all_layers_slice()) & (1 << l) != 0 {
+            if let Some(i) = group(v.at) {
+                anchored.insert(i);
+            }
+        }
+    }
+    if anchored.is_empty() {
+        return Ok(());
+    }
+    for (id, center, (a, b)) in candidates {
+        e.work.charge(1 + anchored.len().max(1).ilog2() as u64)?;
+        if anchored.contains(&id) {
+            continue;
+        }
+        'probe: for k in 0..4 {
+            for dir in [
+                [1, 0],
+                [-1, 0],
+                [0, 1],
+                [0, -1],
+                [1, 1],
+                [1, -1],
+                [-1, 1],
+                [-1, -1],
+            ] {
+                if *exp >= stop {
+                    return Ok(());
+                }
+                *exp += 1;
+                let stride = (diam + 1) / 2 + clear + (width + clear) * k;
+                let q = std::array::from_fn(|j| {
+                    if dir[j] == 0 {
+                        center[j]
+                    } else if dir[j] < 0 {
+                        a[j] - stride
+                    } else {
+                        b[j] + stride
+                    }
+                });
+                if group(q) != Some(id)
+                    || !e.legal_edge_on(net, l, center, q)?
+                    || e.legal_via(net, q, 0, last, ViaKind::Through, &[])?
+                        .is_none()
+                {
+                    continue;
+                }
+                let result = e
+                    .transaction(|tx| -> Result<(), Failure> {
+                        let mut edges = Vec::new();
+                        edges.push(track(center, q, l as u8));
+                        edges.push(PathEdge::Via(PlacedViaKey {
+                            at: q,
+                            start_layer: 0,
+                            end_layer: last as u8,
+                            kind: 0,
+                        }));
+                        tx.engine.insert_edges(net, edges)?;
+                        if tx.engine.components(net)?.len() != before {
+                            return Err(Failure::new(Status::Unroutable, "stitch is separate"));
+                        }
+                        Ok(())
+                    })
+                    .map_err(Failure::from);
+                match result {
+                    Ok(()) => {
+                        anchored.insert(id);
+                        break 'probe;
+                    }
+                    Err(f) if f.status == Status::Unroutable => {}
+                    Err(f) => return Err(f),
+                }
             }
         }
     }

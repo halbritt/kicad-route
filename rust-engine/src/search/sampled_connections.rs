@@ -141,14 +141,50 @@ fn allowed_launch_space(engine: &Engine) -> usize {
     4 * 9 * (1 + engine.layer_count())
 }
 fn terminal_groups(engine: &Engine, net: u32) -> Result<Vec<BTreeSet<(Point, u8)>>, Failure> {
+    grouped(engine, net, false)
+}
+fn grouped(
+    engine: &Engine,
+    net: u32,
+    anchored: bool,
+) -> Result<Vec<BTreeSet<(Point, u8)>>, Failure> {
     let enabled = super::allowed_track_layers(engine, net)?;
     let mut all = Vec::new();
     let pitch = engine.input.rules.grid_nm;
     let mut retained = 0usize;
-    let groups = engine.components(net)?;
+    let mut groups = engine.components(net)?;
+    if anchored {
+        for g in &groups {
+            engine.work.charge(1 + g.len() as u64)?;
+        }
+        groups.retain(|g| {
+            g.iter().any(|c| match c {
+                Copper::Track(t) => engine.copper.is_input_id(&t.id),
+                Copper::Via(v) => engine.copper.is_input_id(&v.id),
+                _ => true,
+            })
+        });
+    }
+    // A lone pad needs access to the wired component even when their copper
+    // occupies different layers. Keep the track roots on their actual layers.
+    let lone_pad_group = if groups.len() == 2 {
+        groups.iter().enumerate().find_map(|(group, items)| {
+            (items.len() == 1
+                && matches!(items.first(), Some(Copper::Pad(_)))
+                && groups[1 - group]
+                    .iter()
+                    .any(|item| matches!(item, Copper::Track(_))))
+            .then_some(group)
+        })
+    } else {
+        None
+    };
     let mut terminals = Vec::new();
-    if !engine.has_multilayer_refill {
+    if !engine.has_multilayer_refill || lone_pad_group.is_some() {
         for (g, items) in groups.iter().enumerate() {
+            if engine.has_multilayer_refill && lone_pad_group != Some(g) {
+                continue;
+            }
             for &item in items {
                 engine.work.charge(1)?;
                 let point = match item {
@@ -177,8 +213,16 @@ fn terminal_groups(engine: &Engine, net: u32) -> Result<Vec<BTreeSet<(Point, u8)
                 Copper::Via(v) => vec![v.at],
                 // Stable, long straight traces can accept a branch at interior
                 // grid points even when their ends are obstructed.
-                Copper::Track(t) if !engine.has_multilayer_refill => {
-                    let mut landings = c.anchors(engine.input.bounds.min, pitch);
+                Copper::Track(t) if !engine.has_multilayer_refill || lone_pad_group.is_some() => {
+                    let mut landings = if engine.has_multilayer_refill {
+                        vec![
+                            t.start,
+                            t.end,
+                            [(t.start[0] + t.end[0]) / 2, (t.start[1] + t.end[1]) / 2],
+                        ]
+                    } else {
+                        c.anchors(engine.input.bounds.min, pitch)
+                    };
                     let dx = t.end[0] - t.start[0];
                     let dy = t.end[1] - t.start[1];
                     let (mut n, mut rem) = (dx.abs(), dy.abs());
@@ -187,7 +231,7 @@ fn terminal_groups(engine: &Engine, net: u32) -> Result<Vec<BTreeSet<(Point, u8)
                         n = rem;
                         rem = r;
                     }
-                    if dx != 0 && dy != 0 {
+                    if !engine.has_multilayer_refill && dx != 0 && dy != 0 {
                         // Only exact integer-nanometre points on the segment are
                         // terminal roots; off-centre rounded points can miss copper.
                         let span = dx.abs().max(dy.abs());
@@ -200,9 +244,10 @@ fn terminal_groups(engine: &Engine, net: u32) -> Result<Vec<BTreeSet<(Point, u8)
                             }
                         }
                     }
-                    if n > 1 && dx.abs().max(dy.abs()) >= 4 * pitch {
-                        // An interior point nearest a terminal in a different
-                        // component provides a short T junction on existing copper.
+                    let project_lone_pad = lone_pad_group.is_some_and(|g| g != group_id);
+                    if n > 1 && (project_lone_pad || dx.abs().max(dy.abs()) >= 4 * pitch) {
+                        // An exact interior point can provide a short T junction.
+                        // The tree still checks every proposed track and via.
                         let vx = dx / n;
                         let vy = dy / n;
                         let denom =
@@ -210,7 +255,7 @@ fn terminal_groups(engine: &Engine, net: u32) -> Result<Vec<BTreeSet<(Point, u8)
                         let mut nearest = std::collections::BTreeMap::new();
                         for &(g, layers, p) in &terminals {
                             engine.work.charge(1)?;
-                            if g == group_id || layers & mask == 0 {
+                            if g == group_id || (layers & mask == 0 && lone_pad_group != Some(g)) {
                                 continue;
                             }
                             let dot = i128::from(p[0] - t.start[0]) * i128::from(vx)
@@ -551,6 +596,11 @@ fn simplify(engine: &Engine, net: u32, path: &[PathEdge]) -> Result<Vec<PathEdge
     Ok(simple)
 }
 
+// Diversify the bank-escape strategy on boards with multilayer pours.
+// This strategy reserves exit space before spending the first surface share.
+pub(crate) fn channel_search(engine: &Engine) -> bool {
+    engine.strategy().bank_skew_first && engine.has_multilayer_refill
+}
 pub(crate) fn solve(
     engine: &mut Engine,
     units: &[UnitSpec],
@@ -568,6 +618,7 @@ pub(crate) fn solve(
     // moves. The exchange's component count certifies a gain only when all
     // of the geometry used for that count stays fixed during the exchange.
     let fixed_fills = !engine.input.zones.iter().any(|zone| zone.refillable);
+    let channels = channel_search(engine);
     for round in 0..12 {
         let mut joins = 0;
         if !fixed_fills && round == 6 && *expanded < limit {
@@ -584,9 +635,15 @@ pub(crate) fn solve(
         // Include displaced traces in a joint repair after the inexpensive
         // direct joins have had a turn. Keep the remaining search allowance
         // available for nets outside the repair.
-        if fixed_fills && matches!(round, 3 | 6 | 9) && *expanded < limit {
+        if (fixed_fills || channels) && matches!(round, 3 | 6 | 9) && *expanded < limit {
             let stop = *expanded + (limit - *expanded) / 3;
             displaced::repair(engine, units, expanded, stop, round)?;
+            // Probe only the neighborhood of a still-separated terminal.
+            // This consumes a fraction of the remaining batch, not a fresh allowance.
+            if channels && round == 9 && *expanded < limit {
+                let end = *expanded + (limit - *expanded) / 2;
+                displaced::local(engine, units, expanded, end, round)?;
+            }
         }
 
         for u in units {
@@ -650,9 +707,114 @@ pub(crate) fn solve(
                 }
             }
         }
+        if channels && round == 9 && *expanded < limit.saturating_sub(share) {
+            displaced::planar_pass(engine, units, expanded, limit - share)?;
+            displaced::shove(engine, units, expanded, limit - share)?;
+            displaced::pare(engine, units, expanded, limit - share)?;
+            break;
+        }
         if *expanded >= limit || round_start == *expanded {
             break;
         }
     }
     Ok(())
+}
+
+// Temporary clearance protection for the long-axis fanout of a surface pad.
+// The protected channel is removed BEFORE the net is routed, even if no
+// allowance remains. A hard error rolls back the enclosing transaction.
+pub(crate) fn reserve(
+    engine: &mut Engine,
+    units: &[UnitSpec],
+    expanded: &mut u64,
+    limit: u64,
+) -> Result<BTreeSet<u32>, Failure> {
+    let mut held = BTreeSet::new();
+    let n = engine.input.pads.len();
+    if n > engine.limits().max_search_entries / 8 {
+        return Ok(held);
+    }
+    let log = 1 + n.max(1).ilog2() as u64;
+    engine.work.charge(n as u64 * (2 + log))?;
+    let mut bounds = std::collections::BTreeMap::new();
+    for p in &engine.input.pads {
+        let Some(id) = p.footprint_ref.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let (lo, hi) = bounds.entry(id).or_insert((p.at, p.at));
+        for a in 0..2 {
+            lo[a] = lo[a].min(p.at[a]);
+            hi[a] = hi[a].max(p.at[a]);
+        }
+    }
+    let mut proposals = Vec::new();
+    for unit in units {
+        engine.work.charge(1)?;
+        let RouteUnitId::SingleNet(net) = unit.id else {
+            continue;
+        };
+        if !unit.rippable_by_single || engine.copper.has_generated_for_net(net) {
+            continue;
+        }
+        let groups = engine.components(net)?;
+        if groups.len() < 2 {
+            continue;
+        }
+        let Ok((diameter, _)) =
+            engine
+                .effective_rules
+                .via_dims_for(net, false, engine.all_layers_slice())
+        else {
+            continue;
+        };
+        let gap = engine.effective_rules.net(net).clearance_nm;
+        let allowed = super::allowed_track_layers(engine, net)?;
+        for g in &groups {
+            engine.work.charge(1 + log)?;
+            let [Copper::Pad(p)] = g.as_slice() else {
+                continue;
+            };
+            if p.drill.is_some() {
+                continue;
+            }
+            let mask = Copper::Pad(p).layer_mask(engine.all_layers_slice());
+            if !mask.is_power_of_two() || !allowed[mask.trailing_zeros() as usize] {
+                continue;
+            }
+            let Some((lo, hi)) = p.footprint_ref.as_deref().and_then(|k| bounds.get(k)) else {
+                continue;
+            };
+            let (left, right) = p.copper_bounds();
+            let size = [right[0] - left[0], right[1] - left[1]];
+            if size[0] == size[1] {
+                continue;
+            }
+            let axis = usize::from(size[1] > size[0]);
+            let center = p.copper_center();
+            let side = 2 * center[axis] - lo[axis] - hi[axis];
+            if side == 0 || !crate::geometry::point_in_pad(center, p) {
+                continue;
+            }
+            let mut end = center;
+            let reach = (diameter + 1) / 2 + gap;
+            end[axis] = if side > 0 {
+                right[axis] + reach
+            } else {
+                left[axis] - reach
+            };
+            proposals.push((net, mask.trailing_zeros() as u8, center, end));
+        }
+    }
+    for (net, face, center, end) in proposals {
+        if *expanded >= limit {
+            break;
+        }
+        *expanded += 1;
+        engine.work.charge(1 + log)?;
+        if engine.legal_edge_on(net, face as usize, center, end)? {
+            engine.insert_edges(net, vec![track(center, end, face)])?;
+            held.insert(net);
+        }
+    }
+    Ok(held)
 }
