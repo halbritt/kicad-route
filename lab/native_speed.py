@@ -119,6 +119,7 @@ def sample(directory, engine, bridge, case, identity, python, engine_sha):
         raise ValueError(f"ineligible replay in {raw}")
     key = dict(status=status, threads=operation["threads_used"], winner=operation.get("winning_arm"),
                routing=routing, board_sha256=copper, replay_sha256=rsi_eval._sha(raw),
+               replay_status=result["status"],
                replay_states=result["expanded_states"], replay_work=result["work_used"])
     record = dict(native=native, replay=replay, identity=key)
     write(directory / "sample.json", record)
@@ -144,8 +145,25 @@ def check_pairs(samples):
 
 
 def summarize(samples):
-    """Sum per-case medians. Identical work is required across all repeats."""
+    """Grade the full panel before breaking it down by completion status."""
     check_pairs(samples)
+    cases = {}
+    completed = {}
+    for case, builds in samples.items():
+        reference = builds["baseline"][0]["identity"]
+        native = reference["status"]
+        replay = reference["replay_status"]
+        cases[case] = dict(native_status=native, replay_status=replay,
+                           repeats=len(builds["baseline"]), **_timings({case: builds}))
+        if native == replay == "complete":
+            completed[case] = builds
+    return dict(case_count=len(samples), completed_count=len(completed),
+                completed=_timings(completed) if completed else None,
+                **_timings(samples), cases=cases)
+
+
+def _timings(samples):
+    """Sum per-case medians for paired samples with identical work."""
     totals = {}
     for case, builds in samples.items():
         reference = builds["baseline"][0]["identity"]
@@ -208,7 +226,8 @@ def main(argv=None):
                              tools[str(builds[label][0])])
                 samples[name][label].append(row)
                 print(f"{n} {name} {label}  native {row['native']['wall_s']:.4f}s"
-                      f"  replay {row['replay']['wall_s']:.4f}s", flush=True)
+                      f" {row['identity']['status']}  replay {row['replay']['wall_s']:.4f}s"
+                      f" {row['identity']['replay_status']}", flush=True)
     if any(rsi_eval._sha(Path(p)) != digest for p, digest in tools.items()):
         raise ValueError("executable or bridge changed during the run")
     # Preserve diagnostics for the entire panel when native DRC produces

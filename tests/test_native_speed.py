@@ -35,7 +35,7 @@ def sample(wall, states=120):
     return dict(identity=dict(status="unroutable", threads=4, winner=None,
                               routing=dict(expanded_states=states, work_used=180,
                                            request_sha256="same"),
-                              replay_states=states, replay_work=160,
+                              replay_states=states, replay_work=160, replay_status="unroutable",
                               replay_sha256="plan", board_sha256=None),
                 native=dict(wall_s=wall, cpu_s=wall * 2, peak_rss_kib=1000),
                 replay=dict(wall_s=wall / 4, cpu_s=wall / 4, peak_rss_kib=300))
@@ -51,10 +51,36 @@ def test_median_per_case_then_sum_preserves_failed_cases_and_zero_state_runs():
     assert summary["replay_throughput_speedup"] == 2
     assert summary["totals"]["candidate"]["replay_states_per_second"] == 120
     assert summary["totals"]["baseline"]["native_cpu_s"] == 16
+    assert summary["completed_count"] == 0
+    assert summary["completed"] is None
     assert speed.summarize({"two": samples["two"]})["replay_throughput_speedup"] is None
 
 
-@pytest.mark.parametrize("field", ["status", "threads", "winner", "board_sha256", "replay_sha256",
+def test_fast_failure_does_not_inflate_the_completed_route_speedup():
+    def builds(old, new, status, replay):
+        pair = dict(baseline=[sample(old)], candidate=[sample(new)])
+        for rows in pair.values():
+            rows[0]["identity"].update(status=status, replay_status=replay)
+        return pair
+
+    samples = {"small": builds(2, 1, "complete", "complete"),
+               "large": builds(40, 1, "work_exhausted", "work_exhausted"),
+               "mixed": builds(21, 1, "complete", "budget_exhausted")}
+    summary = speed.summarize(samples)
+    assert summary["case_count"] == 3
+    assert summary["completed_count"] == 1
+    assert summary["native_wall_speedup"] == 21
+    assert summary["completed"]["native_wall_speedup"] == 2
+    assert summary["completed"]["replay_throughput_speedup"] == 2
+    assert summary["cases"]["large"]["native_status"] == "work_exhausted"
+    assert summary["cases"]["large"]["native_wall_speedup"] == 40
+    assert summary["cases"]["mixed"]["replay_status"] == "budget_exhausted"
+    samples["large"]["candidate"][0]["identity"]["replay_work"] += 1
+    with pytest.raises(ValueError, match="replay_work"):
+        speed.summarize(samples)
+
+
+@pytest.mark.parametrize("field", ["status", "replay_status", "threads", "winner", "board_sha256", "replay_sha256",
                                   "replay_work", "work_used", "request_sha256", "expanded_states"])
 @pytest.mark.parametrize("side", ["baseline", "candidate"])
 def test_different_results_and_unstable_reference_are_ineligible(field, side):

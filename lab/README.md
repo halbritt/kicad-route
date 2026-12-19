@@ -60,8 +60,12 @@ load alongside the results. Keep other CPU and GPU work steady.
   when comparing boards. Raw output hashes are retained.
 
 An exhausted or unroutable solve is eligible only if both builds reproduce
-it consistently. It contributes time but counts as a failed route. This
-comparison leaves the campaign and independent quality checks untouched.
+it consistently. It contributes time but counts as a failed route.
+`cases` reports both statuses and timings for each board. The top-level
+speedups cover the entire panel. `completed` reports the same metrics for
+boards where both the native run and the single-threaded replay completed.
+It is null if no board passed both. A mismatch anywhere prevents all scores.
+This comparison leaves the campaign and independent quality checks untouched.
 
 ### Public timing panels
 
