@@ -2082,7 +2082,7 @@ fn search_component_path(
                 if let Some(path) = octilinear_terminal::from_state(
                     engine,
                     net,
-                    root,
+                    (root.at, root.layer),
                     remaining,
                     &goal_bounds,
                     true,
@@ -2098,7 +2098,7 @@ fn search_component_path(
                     if let Some(end) = certified_straight_terminal(
                         engine,
                         net,
-                        root,
+                        (root.at, root.layer),
                         remaining,
                         bounds,
                         max_eff_width,
@@ -4114,19 +4114,78 @@ struct BwdStep {
     edge: PathEdge,
 }
 
+type ForwardRecords = Records<State, (State, PathEdge)>;
+
+// Bidirectional walks have no direction, path history or pending hole
+// restrictions in the key. Retain the ordering of the other State fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+struct ForwardKey {
+    at: Point,
+    layer: u8,
+    arrived_by_via: bool,
+    is_via_goal: bool,
+    via_only: bool,
+}
+
+// Two offset 28-bit coordinates and eight layer/arrival bits.
+const _: () = assert!(crate::model::MAX_NM < (1 << 27));
+#[inline]
+fn position_code(at: Point, layer: u8, via: bool) -> Option<u64> {
+    let x = at[0].wrapping_add(1 << 27) as u64;
+    let y = at[1].wrapping_add(1 << 27) as u64;
+    if (x | y) >= 1 << 28 || layer >= 32 {
+        return None;
+    }
+    Some(x << 36 | y << 8 | (layer as u64) << 3 | (via as u64) << 2)
+}
+
+impl records::Key for ForwardKey {
+    type Index = u64;
+    #[inline]
+    fn index(self) -> Option<Self::Index> {
+        Some(
+            position_code(self.at, self.layer, self.arrived_by_via)?
+                | (self.is_via_goal as u64) << 1
+                | self.via_only as u64,
+        )
+    }
+}
+
+impl records::Key for BiKey {
+    type Index = u64;
+    #[inline]
+    fn index(self) -> Option<Self::Index> {
+        position_code(self.at, self.layer, self.arrived_by_via)
+    }
+}
+
+impl BiKey {
+    // Only ordinary arrivals can meet a reverse walk. Both flags are
+    // significant even when an arrival coincides with an ordinary key.
+    fn forward(self) -> ForwardKey {
+        ForwardKey {
+            at: self.at,
+            layer: self.layer,
+            arrived_by_via: self.arrived_by_via,
+            is_via_goal: false,
+            via_only: false,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum MeetRecord {
     Surface(Path),
-    DirectFwd(State),
-    DirectFwdVia { prev: State, pv: PlacedViaKey },
+    DirectFwd(ForwardKey),
+    DirectFwdVia { prev: ForwardKey, pv: PlacedViaKey },
     Joined { fwd_key: BiKey, bwd_key: BiKey },
 }
 
-type ForwardRecords = Records<State, (State, PathEdge)>;
+type BiForwardRecords = Records<ForwardKey, (ForwardKey, PathEdge)>;
 type BackwardRecords = Records<BiKey, BwdStep>;
 
 fn reconstruct_bi_path(
-    best_fwd: &ForwardRecords,
+    best_fwd: &BiForwardRecords,
     best_bwd: &BackwardRecords,
     work: &WorkBudget,
     rec: &MeetRecord,
@@ -4173,18 +4232,7 @@ fn reconstruct_bi_path(
             edges.reverse();
         }
         MeetRecord::Joined { fwd_key, bwd_key } => {
-            let mut s = State {
-                at: fwd_key.at,
-                layer: fwd_key.layer,
-                direction: 4,
-                arrived_by_via: fwd_key.arrived_by_via,
-                is_via_goal: false,
-                via_only: false,
-                via_history: 0,
-                via_count: 0,
-                track_via_blocked: 0,
-                run_origin_nm: 0,
-            };
+            let mut s = fwd_key.forward();
             points.push(s.at);
             while let Some((previous, edge)) = best_fwd.parent(&s) {
                 work.charge(1)?;
@@ -4232,7 +4280,7 @@ fn seed_backward_a_star(
     net: u32,
     sources: &ReverseSources,
     targets: &[TargetBounds<'_>],
-    last_forward_state: Option<State>,
+    last_forward_state: Option<ForwardKey>,
     max_eff_width: i64,
     via_cost: u64,
     only_through_vias: bool,
@@ -4253,7 +4301,7 @@ fn seed_backward_a_star(
     mut frontier: Option<&mut crate::negotiate::BlockedFrontier>,
     q_bwd: &mut BinaryHeap<Reverse<(u64, TieG, BiKey)>>,
     best_bwd: &mut BackwardRecords,
-    best_fwd_meet: &FxHashMap<BiKey, u64>,
+    best_fwd: &BiForwardRecords,
     best_mu: &mut Option<(u64, MeetRecord)>,
 ) -> Result<(), Failure> {
     let stackup = engine.all_layers_slice();
@@ -4279,11 +4327,14 @@ fn seed_backward_a_star(
             return Ok(true);
         }
         Ok([false, true].into_iter().any(|arrived_by_via| {
-            best_fwd_meet.contains_key(&BiKey {
-                at,
-                layer,
-                arrived_by_via,
-            })
+            best_fwd.contains_key(
+                &BiKey {
+                    at,
+                    layer,
+                    arrived_by_via,
+                }
+                .forward(),
+            )
         }))
     };
     let mut record_seed = |bkey: BiKey, g_seed: u64, step: BwdStep| -> Result<(), Failure> {
@@ -4320,7 +4371,7 @@ fn seed_backward_a_star(
                 layer: bkey.layer,
                 arrived_by_via: fwd_via,
             };
-            if let Some(&g_fwd) = best_fwd_meet.get(&fkey) {
+            if let Some(&g_fwd) = best_fwd.get(&fkey.forward()) {
                 let total = add_search_cost(g_fwd, g_seed)?;
                 if best_mu.as_ref().is_none_or(|(c, _)| total < *c) {
                     *best_mu = Some((
@@ -4731,7 +4782,7 @@ fn refinement_deadline(engine: &Engine, join_start: u64, cost: u64) -> Option<u6
 fn certified_straight_terminal(
     engine: &Engine,
     net: u32,
-    state: State,
+    (position, layer_id): (Point, u8),
     remaining: u64,
     bounds: (Point, Point),
     max_width: i64,
@@ -4741,7 +4792,7 @@ fn certified_straight_terminal(
     previous: Option<PathEdge>,
     attachment: &impl Fn(usize, Point, Point, &[PlacedViaKey]) -> Result<Option<Point>, Failure>,
 ) -> Result<Option<Point>, Failure> {
-    let layer = usize::from(state.layer);
+    let layer = usize::from(layer_id);
     let rate = engine.layer_policy.step(layer, 0);
     let steps = remaining / rate;
     if steps < 2 || remaining % rate != 0 {
@@ -4751,9 +4802,9 @@ fn certified_straight_terminal(
     let radius = (max_width + 1) / 2;
     let (lo, hi) = bounds;
     let toward: Point = std::array::from_fn(|k| {
-        if state.at[k] < lo[k] - radius {
+        if position[k] < lo[k] - radius {
             1
-        } else if state.at[k] > hi[k] + radius {
+        } else if position[k] > hi[k] + radius {
             -1
         } else {
             0
@@ -4770,10 +4821,10 @@ fn certified_straight_terminal(
     let Some(distance) = i64::try_from(steps).ok().and_then(|n| n.checked_mul(grid)) else {
         return Ok(None);
     };
-    let Some(candidate) = state.at[axis].checked_add(toward[axis] * distance) else {
+    let Some(candidate) = position[axis].checked_add(toward[axis] * distance) else {
         return Ok(None);
     };
-    let mut end = state.at;
+    let mut end = position;
     end[axis] = candidate;
     let mut cell = end;
     cell[axis] -= toward[axis] * grid;
@@ -4793,7 +4844,7 @@ fn certified_straight_terminal(
             .abs_diff(value.clamp(low - radius, high + radius))
             .div_ceil(grid as u64)
     };
-    if gap(state.at[axis], lo[axis], hi[axis], (width + 1) / 2) != steps {
+    if gap(position[axis], lo[axis], hi[axis], (width + 1) / 2) != steps {
         return Ok(None);
     }
     if via_bound <= remaining {
@@ -4803,7 +4854,7 @@ fn certified_straight_terminal(
             .flatten()
             .map(|(lo, hi)| {
                 (0..2)
-                    .map(|k| gap(state.at[k], lo[k], hi[k], radius))
+                    .map(|k| gap(position[k], lo[k], hi[k], radius))
                     .sum::<u64>()
             })
             .min()
@@ -4819,7 +4870,7 @@ fn certified_straight_terminal(
     // All intermediate swept unit segments are subsets of the same checked
     // conductor. This search has no same-net hole or via-history exceptions.
     Ok(engine
-        .legal_edge_on(net, layer, state.at, end)?
+        .legal_edge_on(net, layer, position, end)?
         .then_some(end))
 }
 
@@ -4941,9 +4992,12 @@ fn walk_multilayer_bidirectional(
     let via_bound = engine.layer_policy.scale(via_cost);
     let mut reverse_sources: Option<ReverseSources> = None;
 
-    let mut q_fwd: BinaryHeap<Reverse<(u64, TieG, State)>> = BinaryHeap::new();
-    let mut best_fwd = ForwardRecords::new();
-    let mut best_fwd_meet: FxHashMap<BiKey, u64> = FxHashMap::default();
+    let mut q_fwd: BinaryHeap<Reverse<(u64, TieG, ForwardKey)>> = BinaryHeap::new();
+    let mut best_fwd = BiForwardRecords::new();
+    // An ordinary forward key has exactly one meeting cost: its best
+    // forward cost. Count this logical entry for the same storage bound
+    // without keeping a second hash map in lockstep with the first.
+    let mut meet_entries = 0usize;
 
     let mut q_bwd: BinaryHeap<Reverse<(u64, TieG, BiKey)>> = BinaryHeap::new();
     let mut best_bwd = BackwardRecords::new();
@@ -4956,17 +5010,12 @@ fn walk_multilayer_bidirectional(
             .work
             .search_storage(q_fwd.len() + best_fwd.len() + best_fwd.parents() + 2)?;
         engine.work.charge(1)?;
-        let initial = State {
+        let initial = ForwardKey {
             at,
             layer,
-            direction: 4,
             arrived_by_via: false,
             is_via_goal: false,
             via_only,
-            via_history: 0,
-            via_count: 0,
-            track_via_blocked: 0,
-            run_origin_nm: 0,
         };
         if best_fwd.contains_key(&initial) {
             continue;
@@ -4988,14 +5037,7 @@ fn walk_multilayer_bidirectional(
                 via_only_pts.push(at);
             }
         } else {
-            best_fwd_meet.insert(
-                BiKey {
-                    at,
-                    layer,
-                    arrived_by_via: false,
-                },
-                0,
-            );
+            meet_entries += 1;
         }
     }
 
@@ -5066,7 +5108,7 @@ fn walk_multilayer_bidirectional(
                     + best_bwd.len()
                     + best_bwd.parents()
                     + best_bwd.settled()
-                    + best_fwd_meet.len()
+                    + meet_entries
                     + via_cache.len()
             },
         )?;
@@ -5211,7 +5253,7 @@ fn walk_multilayer_bidirectional(
             // arrival. A via contacting the target is a different terminal.
             if only_through_vias && state.arrived_by_via && !state.is_via_goal {
                 engine.work.charge(1)?;
-                let planar = State {
+                let planar = ForwardKey {
                     arrived_by_via: false,
                     ..state
                 };
@@ -5378,7 +5420,7 @@ fn walk_multilayer_bidirectional(
                     frontier.as_deref_mut(),
                     &mut q_bwd,
                     &mut best_bwd,
-                    &best_fwd_meet,
+                    &best_fwd,
                     &mut best_mu,
                 )?;
                 if best_bwd.is_empty()
@@ -5458,7 +5500,7 @@ fn walk_multilayer_bidirectional(
                         let direct = octilinear_terminal::from_state(
                             engine,
                             net,
-                            state,
+                            (state.at, state.layer),
                             priority - cost,
                             targets,
                             previous.is_none(),
@@ -5473,7 +5515,7 @@ fn walk_multilayer_bidirectional(
                             layer_crossing::between_terminals(
                                 engine,
                                 net,
-                                state,
+                                (state.at, state.layer),
                                 (priority - cost).max(routed_crossing.unwrap_or(0)),
                                 targets,
                                 via_cost,
@@ -5486,7 +5528,7 @@ fn walk_multilayer_bidirectional(
                             monotone_trunk::from_launch(
                                 engine,
                                 net,
-                                state,
+                                (state.at, state.layer),
                                 priority - cost,
                                 targets,
                                 attachment,
@@ -5514,7 +5556,7 @@ fn walk_multilayer_bidirectional(
                         if let Some(end) = certified_straight_terminal(
                             engine,
                             net,
-                            state,
+                            (state.at, state.layer),
                             priority - cost,
                             bounds,
                             max_eff_width,
@@ -5588,17 +5630,12 @@ fn walk_multilayer_bidirectional(
                         }
                         continue;
                     };
-                    let next = State {
+                    let next = ForwardKey {
                         at,
                         layer: state.layer,
-                        direction: 4,
                         arrived_by_via: false,
                         is_via_goal: false,
                         via_only: false,
-                        via_history: 0,
-                        via_count: 0,
-                        track_via_blocked: 0,
-                        run_origin_nm: 0,
                     };
                     let step_penalty = match history {
                         Some(hist) if !hist.is_empty() => {
@@ -5632,7 +5669,7 @@ fn walk_multilayer_bidirectional(
                             + extra,
                     )?;
                     engine.work.charge(1)?;
-                    best_fwd.update(
+                    let inserted = best_fwd.update(
                         next,
                         g,
                         (
@@ -5649,26 +5686,24 @@ fn walk_multilayer_bidirectional(
                         layer: state.layer,
                         arrived_by_via: false,
                     };
-                    if best_fwd_meet.get(&fkey).is_none_or(|&old| g < old) {
-                        best_fwd_meet.insert(fkey, g);
-                        if reverse_sources.is_some() {
-                            for bwd_via in [false, true] {
-                                let bkey = BiKey {
-                                    at,
-                                    layer: state.layer,
-                                    arrived_by_via: bwd_via,
-                                };
-                                if let Some(&g_bwd) = best_bwd.get(&bkey) {
-                                    let total = add_search_cost(g, g_bwd)?;
-                                    if best_mu.as_ref().is_none_or(|(c, _)| total < *c) {
-                                        best_mu = Some((
-                                            total,
-                                            MeetRecord::Joined {
-                                                fwd_key: fkey,
-                                                bwd_key: bkey,
-                                            },
-                                        ));
-                                    }
+                    meet_entries += usize::from(inserted);
+                    if reverse_sources.is_some() {
+                        for bwd_via in [false, true] {
+                            let bkey = BiKey {
+                                at,
+                                layer: state.layer,
+                                arrived_by_via: bwd_via,
+                            };
+                            if let Some(&g_bwd) = best_bwd.get(&bkey) {
+                                let total = add_search_cost(g, g_bwd)?;
+                                if best_mu.as_ref().is_none_or(|(c, _)| total < *c) {
+                                    best_mu = Some((
+                                        total,
+                                        MeetRecord::Joined {
+                                            fwd_key: fkey,
+                                            bwd_key: bkey,
+                                        },
+                                    ));
                                 }
                             }
                         }
@@ -5724,17 +5759,12 @@ fn walk_multilayer_bidirectional(
                     engine.work.charge(1)?;
                     let is_goal =
                         finished(state.at, target_layer as usize, Some(PathEdge::Via(pv)))?;
-                    let next = State {
+                    let next = ForwardKey {
                         at: state.at,
                         layer: target_layer,
-                        direction: 4,
                         arrived_by_via: l_count > 1,
                         is_via_goal: is_goal,
                         via_only: false,
-                        via_history: 0,
-                        via_count: 0,
-                        track_via_blocked: 0,
-                        run_origin_nm: 0,
                     };
                     let v_penalty = match history {
                         Some(hist) if !hist.is_empty() => {
@@ -5767,36 +5797,34 @@ fn walk_multilayer_bidirectional(
                             + extra,
                     )?;
                     engine.work.charge(1)?;
-                    best_fwd.update(next, g, (state, PathEdge::Via(pv)));
+                    let inserted = best_fwd.update(next, g, (state, PathEdge::Via(pv)));
                     if !is_goal {
                         let fkey = BiKey {
                             at: state.at,
                             layer: target_layer,
                             arrived_by_via: l_count > 1,
                         };
-                        if best_fwd_meet.get(&fkey).is_none_or(|&old| g < old) {
-                            best_fwd_meet.insert(fkey, g);
-                            if reverse_sources.is_some() {
-                                for bwd_via in [false, true] {
-                                    if only_through_vias && fkey.arrived_by_via && bwd_via {
-                                        continue;
-                                    }
-                                    let bkey = BiKey {
-                                        at: state.at,
-                                        layer: target_layer,
-                                        arrived_by_via: bwd_via,
-                                    };
-                                    if let Some(&g_bwd) = best_bwd.get(&bkey) {
-                                        let total = add_search_cost(g, g_bwd)?;
-                                        if best_mu.as_ref().is_none_or(|(c, _)| total < *c) {
-                                            best_mu = Some((
-                                                total,
-                                                MeetRecord::Joined {
-                                                    fwd_key: fkey,
-                                                    bwd_key: bkey,
-                                                },
-                                            ));
-                                        }
+                        meet_entries += usize::from(inserted);
+                        if reverse_sources.is_some() {
+                            for bwd_via in [false, true] {
+                                if only_through_vias && fkey.arrived_by_via && bwd_via {
+                                    continue;
+                                }
+                                let bkey = BiKey {
+                                    at: state.at,
+                                    layer: target_layer,
+                                    arrived_by_via: bwd_via,
+                                };
+                                if let Some(&g_bwd) = best_bwd.get(&bkey) {
+                                    let total = add_search_cost(g, g_bwd)?;
+                                    if best_mu.as_ref().is_none_or(|(c, _)| total < *c) {
+                                        best_mu = Some((
+                                            total,
+                                            MeetRecord::Joined {
+                                                fwd_key: fkey,
+                                                bwd_key: bkey,
+                                            },
+                                        ));
                                     }
                                 }
                             }
@@ -5927,7 +5955,7 @@ fn walk_multilayer_bidirectional(
                             layer: bkey.layer,
                             arrived_by_via: fwd_via,
                         };
-                        if let Some(&g_fwd) = best_fwd_meet.get(&fkey) {
+                        if let Some(&g_fwd) = best_fwd.get(&fkey.forward()) {
                             let total = add_search_cost(g_fwd, g)?;
                             if best_mu.as_ref().is_none_or(|(c, _)| total < *c) {
                                 best_mu = Some((
@@ -6029,7 +6057,7 @@ fn walk_multilayer_bidirectional(
                             layer: prev_l,
                             arrived_by_via: fwd_via,
                         };
-                        if let Some(&g_fwd) = best_fwd_meet.get(&fkey) {
+                        if let Some(&g_fwd) = best_fwd.get(&fkey.forward()) {
                             let total = add_search_cost(g_fwd, g)?;
                             if best_mu.as_ref().is_none_or(|(c, _)| total < *c) {
                                 best_mu = Some((

@@ -7191,3 +7191,46 @@ fn target_quadrant_summary_is_admissible_across_grid_and_layers() {
         }
     }
 }
+
+#[test]
+fn position_codes_preserve_every_priority_tie_and_meeting_class() {
+    use super::records::Key;
+    let mut entries = Vec::new();
+    for x in [-MAX_NM, -1, 0, 1, MAX_NM] {
+        for y in [-MAX_NM, -1, 0, 1, MAX_NM] {
+            for layer in 0..32 {
+                for flags in 0..8 {
+                    let key = ForwardKey {
+                        at: [x, y],
+                        layer,
+                        arrived_by_via: flags & 4 != 0,
+                        is_via_goal: flags & 2 != 0,
+                        via_only: flags & 1 != 0,
+                    };
+                    let meet = BiKey {
+                        at: [x, y],
+                        layer,
+                        arrived_by_via: key.arrived_by_via,
+                    };
+                    assert_eq!(meet.forward().index(), meet.index());
+                    assert_eq!(meet.index() == key.index(), flags & 3 == 0);
+                    entries.push((key, key.index().unwrap()));
+                }
+            }
+        }
+    }
+    assert!(entries
+        .windows(2)
+        .all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1));
+    for x in [i64::MIN, -2 * MAX_NM, 2 * MAX_NM, i64::MAX] {
+        // A reverse walker can query a neighbour before testing legality.
+        let outside = BiKey {
+            at: [x, 0],
+            layer: 1,
+            arrived_by_via: true,
+        };
+        assert_eq!(outside.index(), None);
+        assert_eq!(outside.forward().index(), None);
+        assert_eq!(BackwardRecords::new().extra(&outside, 4, false), Some(3));
+    }
+}

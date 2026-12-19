@@ -13,13 +13,33 @@ struct Record {
     settled: bool,
 }
 
-pub(super) struct Records<K, P> {
-    records: FxHashMap<K, Record>,
+/// Stored roots and arrivals are on the board. A speculative probe
+/// can leave it, in which case it must miss rather than alias a key.
+pub(super) trait Key: Copy {
+    type Index: Eq + Hash;
+    fn index(self) -> Option<Self::Index>;
+}
+
+#[cfg(test)]
+impl Key for i32 {
+    type Index = Self;
+    fn index(self) -> Option<Self> {
+        Some(self)
+    }
+}
+impl Key for super::State {
+    type Index = Self;
+    fn index(self) -> Option<Self> {
+        Some(self)
+    }
+}
+pub(super) struct Records<K: Key, P> {
+    records: FxHashMap<K::Index, Record>,
     parents: Vec<P>,
     settled: usize,
 }
 
-impl<K: Eq + Hash, P> Records<K, P> {
+impl<K: Key, P> Records<K, P> {
     pub fn new() -> Self {
         Self {
             records: FxHashMap::default(),
@@ -40,17 +60,18 @@ impl<K: Eq + Hash, P> Records<K, P> {
         self.settled
     }
     pub fn contains_key(&self, key: &K) -> bool {
-        self.records.contains_key(key)
+        key.index().is_some_and(|k| self.records.contains_key(&k))
     }
     pub fn get(&self, key: &K) -> Option<&u64> {
-        self.records.get(key).map(|r| &r.cost)
+        self.records.get(&key.index()?).map(|r| &r.cost)
     }
     pub fn parent(&self, key: &K) -> Option<&P> {
-        self.parents.get(self.records.get(key)?.parent as usize)
+        self.parents
+            .get(self.records.get(&key.index()?)?.parent as usize)
     }
     pub fn add_root(&mut self, key: K) {
         self.records.insert(
-            key,
+            key.index().expect("admitted root"),
             Record {
                 cost: 0,
                 parent: ROOT,
@@ -59,12 +80,12 @@ impl<K: Eq + Hash, P> Records<K, P> {
         );
     }
     pub fn pending(&self, key: &K, cost: u64) -> bool {
-        self.records
-            .get(key)
+        key.index()
+            .and_then(|k| self.records.get(&k))
             .is_some_and(|r| !r.settled && r.cost == cost)
     }
     pub fn settle(&mut self, key: &K, cost: u64) -> bool {
-        let Some(r) = self.records.get_mut(key) else {
+        let Some(r) = key.index().and_then(|k| self.records.get_mut(&k)) else {
             return false;
         };
         if r.settled || r.cost != cost {
@@ -78,19 +99,23 @@ impl<K: Eq + Hash, P> Records<K, P> {
     /// Reverse seeds may lower an existing cost without reopening the key.
     #[inline]
     pub fn extra(&self, key: &K, cost: u64, seed: bool) -> Option<usize> {
-        match self.records.get(key) {
+        match key.index().and_then(|k| self.records.get(&k)) {
             None => Some(3),
             Some(r) if r.cost <= cost || (!seed && r.settled) => None,
             Some(r) => Some(1 + usize::from(r.parent == ROOT)),
         }
     }
     #[inline]
-    pub fn update(&mut self, key: K, cost: u64, parent: P) {
-        let r = self.records.entry(key).or_insert(Record {
-            cost,
-            parent: ROOT,
-            settled: false,
-        });
+    pub fn update(&mut self, key: K, cost: u64, parent: P) -> bool {
+        let previous = self.records.len();
+        let r = self
+            .records
+            .entry(key.index().expect("legal arrival within board bounds"))
+            .or_insert(Record {
+                cost,
+                parent: ROOT,
+                settled: false,
+            });
         r.cost = cost;
         if r.parent == ROOT {
             // The search storage ceiling is below u32::MAX.
@@ -99,6 +124,7 @@ impl<K: Eq + Hash, P> Records<K, P> {
         } else {
             self.parents[r.parent as usize] = parent;
         }
+        self.records.len() != previous
     }
 }
 
@@ -143,9 +169,9 @@ mod tests {
         index.add_root(7);
         assert_eq!(index.parent(&7), None);
         assert_eq!(index.extra(&2, 31, false), Some(3));
-        index.update(2, 31, 7);
+        assert!(index.update(2, 31, 7));
         assert_eq!(index.extra(&2, 29, false), Some(1));
-        index.update(2, 29, 3);
+        assert!(!index.update(2, 29, 3));
         assert_eq!(index.parent(&2), Some(&3));
         assert_eq!((index.len(), index.parents()), (2, 1));
         assert!(!index.settle(&2, 31));

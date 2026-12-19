@@ -1,5 +1,5 @@
 //! Shortest three-leg planar routes between a source and a certified pad landing.
-use super::{Copper, Engine, Failure, Path, PathEdge, PlacedViaKey, State, TargetBounds};
+use super::{Copper, Engine, Failure, Path, PathEdge, PlacedViaKey, TargetBounds};
 use crate::model::Point;
 
 /// Intersect the clear runs from opposite terminals. Moving the trunk within
@@ -68,12 +68,12 @@ pub(super) fn between(
 pub(super) fn from_launch(
     engine: &Engine,
     net: u32,
-    state: State,
+    (position, layer_id): (Point, u8),
     cost: u64,
     targets: &[TargetBounds<'_>],
     attachment: &impl Fn(usize, Point, Point, &[PlacedViaKey]) -> Result<Option<Point>, Failure>,
 ) -> Result<Option<Path>, Failure> {
-    let layer = usize::from(state.layer);
+    let layer = usize::from(layer_id);
     let rate = engine.layer_policy.weight(layer);
     if cost % rate != 0 {
         return Ok(None);
@@ -93,7 +93,7 @@ pub(super) fn from_launch(
         }
         // A monotone route stays inside the terminal rectangle. Prefer this
         // planar escape when a via keepout covers the entire rectangle.
-        let a = state.at;
+        let a = position;
         let on_layer = engine.layer_name(layer);
         let mut confined = false;
         for area in &engine.input.rule_areas {
@@ -147,7 +147,7 @@ pub(super) fn from_launch(
                         .map(|w| PathEdge::Track {
                             start: w[0],
                             end: w[1],
-                            layer: state.layer,
+                            layer: layer_id,
                         })
                         .collect();
                     return Ok(Some(Path {

@@ -1,18 +1,18 @@
 //! A connection can pass beneath a surface obstruction and return to its
 //! original layer. The segment lengths and both through-vias must account for
 //! the entire lower bound before this path can end the search.
-use super::{Engine, Failure, Path, PathEdge, PlacedViaKey, Point, State, TargetBounds, ViaKind};
+use super::{Engine, Failure, Path, PathEdge, PlacedViaKey, Point, TargetBounds, ViaKind};
 
 pub(super) fn between_terminals(
     engine: &Engine,
     net: u32,
-    state: State,
+    (position, layer_id): (Point, u8),
     remaining: u64,
     targets: &[TargetBounds<'_>],
     via_cost: u64,
     attachment: &impl Fn(usize, Point, Point, &[PlacedViaKey]) -> Result<Option<Point>, Failure>,
 ) -> Result<Option<Path>, Failure> {
-    let face = state.layer as usize;
+    let face = layer_id as usize;
     let rate = engine.layer_policy.weight(face);
     let grid = engine.input.rules.grid_nm;
     let Some(planar) = remaining.checked_sub(engine.layer_policy.scale(via_cost).saturating_mul(2))
@@ -35,16 +35,16 @@ pub(super) fn between_terminals(
         }
         for axis in 0..2 {
             let j = 1 - axis;
-            if state.at[j] < target.lo[j] - radius || state.at[j] > target.hi[j] + radius {
+            if position[j] < target.lo[j] - radius || position[j] > target.hi[j] + radius {
                 continue;
             }
-            let distance = state.at[axis].clamp(target.lo[axis], target.hi[axis]) - state.at[axis];
+            let distance = position[axis].clamp(target.lo[axis], target.hi[axis]) - position[axis];
             let step = distance.signum() * grid;
             if step == 0 || steps > bounds.min[axis].abs_diff(bounds.max[axis]) / grid as u64 + 1 {
                 continue;
             }
             let along = |i: u64| {
-                let mut p = state.at;
+                let mut p = position;
                 p[axis] += step * i as i64;
                 p
             };
@@ -57,11 +57,11 @@ pub(super) fn between_terminals(
             let Some(end) = attachment(face, along(steps - 1), tip, &[])? else {
                 continue;
             };
-            if state.at[axis].abs_diff(end[axis]).div_ceil(grid as u64) != steps {
+            if position[axis].abs_diff(end[axis]).div_ceil(grid as u64) != steps {
                 continue;
             }
             let half = steps.div_ceil(2);
-            let Some(first) = terminal_via(engine, net, face, state.at, half, along, &[])? else {
+            let Some(first) = terminal_via(engine, net, face, position, half, along, &[])? else {
                 continue;
             };
             let Some(second) =
@@ -69,12 +69,12 @@ pub(super) fn between_terminals(
             else {
                 continue;
             };
-            if let Some(path) = cross(engine, net, face, state.at, end, first, second, remaining)? {
+            if let Some(path) = cross(engine, net, face, position, end, first, second, remaining)? {
                 return Ok(Some(path));
             }
         }
         if let Some(path) = offset(
-            engine, net, face, state.at, target, radius, steps, remaining, attachment,
+            engine, net, face, position, target, radius, steps, remaining, attachment,
         )? {
             return Ok(Some(path));
         }

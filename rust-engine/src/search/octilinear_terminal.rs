@@ -1,7 +1,5 @@
 //! Minimum-cost planar terminal legs from the ordinary multilayer search.
-use super::{
-    push_legal_via_transitions, Copper, Engine, Failure, Path, PathEdge, State, TargetBounds,
-};
+use super::{push_legal_via_transitions, Copper, Engine, Failure, Path, PathEdge, TargetBounds};
 use crate::diff_pair::octilinear_elbow_paths;
 use crate::geometry;
 use crate::model::{Pad, Point, Shape};
@@ -12,20 +10,20 @@ use crate::model::{Pad, Point, Shape};
 pub(super) fn from_state(
     engine: &Engine,
     net: u32,
-    state: State,
+    (position, layer_id): (Point, u8),
     remaining: u64,
     targets: &[TargetBounds<'_>],
     source: bool,
     through_cost: Option<u64>,
     finished: &impl Fn(crate::model::Point, usize, Option<PathEdge>) -> Result<bool, Failure>,
 ) -> Result<Option<Path>, Failure> {
-    let layer = usize::from(state.layer);
+    let layer = usize::from(layer_id);
     let rate = engine.layer_policy.step(layer, 0);
     if remaining < rate.saturating_mul(2) || (through_cost.is_none() && remaining % rate != 0) {
         return Ok(None);
     }
     let grid = engine.input.rules.grid_nm;
-    let a = state.at;
+    let a = position;
     for target in targets {
         engine.work.charge(1)?;
         let Copper::Pad(pad) = target.copper else {
@@ -157,7 +155,7 @@ pub(super) fn from_state(
                             .map(|p| PathEdge::Track {
                                 start: p[0],
                                 end: p[1],
-                                layer: state.layer,
+                                layer: layer_id,
                             })
                             .collect();
                         if finished(end, layer, edges.last().copied())? {
