@@ -162,21 +162,41 @@ static __device__ __forceinline__ Choice least(Choice a, Choice b) {
 }
 
 static __device__ __forceinline__ Choice warp_min(Choice best) {
-    for (int d = 16; d; d >>= 1) {
-        Choice other = {
-            __shfl_down_sync(~0u, best.distance, d),
-            __shfl_down_sync(~0u, best.origin, d),
-            __shfl_down_sync(~0u, best.dest, d)
-        };
-        best = least(best, other);
+    // Ampere reduces unsigned 32-bit words in one instruction. Select
+    // the tuple in order, masking out lanes that lost an earlier tie.
+    // The all-ones distance and origin still select the first remaining
+    // destination when the forest starts a disconnected component.
+    const unsigned high = best.distance >> 32;
+    const unsigned lo = best.distance;
+    const unsigned hi_min = __reduce_min_sync(~0u, high);
+    const unsigned lo_min = __reduce_min_sync(~0u, high == hi_min ? lo : ~0u);
+    const unsigned long long dist = (static_cast<unsigned long long>(hi_min) << 32) | lo_min;
+    const unsigned source = __reduce_min_sync(~0u, best.distance == dist ? best.origin : ~0u);
+    const unsigned dest = __reduce_min_sync(~0u,
+        best.distance == dist && best.origin == source ? best.dest : ~0u);
+    return {dist, source, dest};
+}
+
+// All incoming edges to a site share its destination rank.
+static __device__ __forceinline__ Choice relax(Choice c, ForestPin pin,
+                                                ForestPin source, unsigned index) {
+    if (c.dest != ~0u && (pin.layers & source.layers)) {
+        // Coordinates are within +/- 100,000,000 nm.
+        const long long dx = pin.x - source.x, dy = pin.y - source.y;
+        const auto dist = static_cast<unsigned long long>(dx * dx + dy * dy);
+        if (dist < c.distance || (dist == c.distance && index < c.origin)) {
+            c.distance = dist;
+            c.origin = index;
+        }
     }
-    return best;
+    return c;
 }
 
 // One synchronized block per independent forest. A thread owns up to
 // N destinations and only updates them from the latest selected group.
-constexpr unsigned forest_threads = 512;
-template<unsigned N>
+constexpr unsigned forest_threads = 1024;
+static_assert(forest_threads / 32 == 32);
+template<unsigned N, bool Single>
 static __global__ void __launch_bounds__(forest_threads)
 prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups,
      unsigned steps, uint2 *order) {
@@ -196,7 +216,7 @@ prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups
     }
     if (tid == 0) {
         order[0] = make_uint2(0, ~0u);
-        range = make_uint2(0, offsets[1]);
+        range = make_uint2(0, Single ? 1u : offsets[1]);
     }
     for (unsigned step = 1; step < steps; ++step) {
         __syncthreads();
@@ -207,17 +227,13 @@ prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups
             auto c = choices[k];
             const auto p = sites[k];
             const unsigned j = tid + k * forest_threads;
-            if (j >= src.x && j < src.y) c = none;
-            if (c.dest != ~0u) {
-                for (unsigned index = src.x; index < src.y; ++index) {
-                    const auto source = pins[index];
-                    if (source.layers & p.layers) {
-                        // Coordinates are within +/- 100,000,000 nm.
-                        const long long dx = p.x - source.x, dy = p.y - source.y;
-                        Choice alt{static_cast<unsigned long long>(dx * dx + dy * dy),
-                                   index, c.dest};
-                        c = least(c, alt);
-                    }
+            if constexpr (Single) {
+                c = j == src.x ? none : relax(c, p, pins[src.x], src.x);
+            } else {
+                if (j >= src.x && j < src.y) c = none;
+                if (c.dest != ~0u) {
+                    for (unsigned index = src.x; index < src.y; ++index)
+                        c = relax(c, p, pins[index], index);
                 }
             }
             choices[k] = c;
@@ -227,11 +243,17 @@ prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups
         if (tid % 32 == 0) group[tid / 32] = best;
         __syncthreads();
         if (tid < 32) {
-            best = warp_min(tid < forest_threads / 32 ? group[tid] : none);
+            best = warp_min(group[tid]);
             if (tid == 0) {
                 order[step] = make_uint2(best.dest, best.origin);
-                const unsigned g = best.dest % groups;
-                range = make_uint2(offsets[g], offsets[g + 1]);
+                if constexpr (Single) {
+                    // Every group is nonempty. If groups == n, group,
+                    // destination rank and flat pin index coincide.
+                    range = make_uint2(best.dest, best.dest + 1);
+                } else {
+                    const unsigned g = best.dest % groups;
+                    range = make_uint2(offsets[g], offsets[g + 1]);
+                }
             }
         }
     }
@@ -259,11 +281,10 @@ extern "C" int route_forest(const ForestPin *host, const uint32_t *starts,
                 kernel<<<1, forest_threads, 0, stream>>>(pins, offsets, n, groups, steps, order);
                 return cudaGetLastError();
             };
-            if (n <= 512) status = launch(prim<1>);
-            else if (n <= 1024) status = launch(prim<2>);
-            else if (n <= 2048) status = launch(prim<4>);
-            else if (n <= 4096) status = launch(prim<8>);
-            else status = launch(prim<16>);
+            if (n <= 1024) status = groups == n ? launch(prim<1, true>) : launch(prim<1, false>);
+            else if (n <= 2048) status = groups == n ? launch(prim<2, true>) : launch(prim<2, false>);
+            else if (n <= 4096) status = groups == n ? launch(prim<4, true>) : launch(prim<4, false>);
+            else status = groups == n ? launch(prim<8, true>) : launch(prim<8, false>);
         }
         if (status == cudaSuccess)
             status = cudaMemcpyAsync(output, order, steps * sizeof(uint2), cudaMemcpyDeviceToHost, stream);

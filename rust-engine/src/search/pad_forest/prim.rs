@@ -321,6 +321,31 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires a CUDA device"]
+    fn device_single_pin_groups_preserve_lexicographic_ties_and_restarts() {
+        use super::super::device::dispatch;
+        for count in [1, 31, 32, 33, 1024, 1025, 2048, 2049, 4096, 4097, 8192] {
+            // Identical low words, different high words, duplicate sites and
+            // disconnected layers exercise all four words in the reduction.
+            let groups: Vec<Group> = (0..count)
+                .map(|j| {
+                    let x = ((j * 7 % 23) as i64 - 11) * 8_388_608;
+                    let y = ((j % 5) as i64 - 2) * 65_536 + (j % 3) as i64;
+                    vec![([x, y], 1u32 << (j % 7), ())]
+                })
+                .collect();
+            let share = if count <= 2048 { u64::MAX } else { 243 };
+            let order = dispatch(&groups, share, usize::MAX, |_, _| true).expect("GPU required");
+            let steps = prefix_len(count, share);
+            assert_eq!(order.len(), steps);
+            let expected = collect(&mut Prim::cpu(&groups), steps, 100_000_000);
+            let actual = collect(&mut Prim::with_order(&groups, order), steps, 100_000_000);
+            assert_eq!(actual, expected, "{count} single-pin groups");
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
     fn device_forest_matches_cpu_choices_and_work_boundaries() {
         use super::super::device::dispatch;
         let pins = tied_pins();

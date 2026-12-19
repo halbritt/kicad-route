@@ -264,9 +264,12 @@ justify building them. Both paths run the same exact copper tests.
 
 The warm GPU can also select branches for large pad forests. A single
 block grows a prefix of Prim's spanning forest over connected groups of
-pads, comparing squared distances and breaking ties in CPU order. The
-prefix covers the trial's expansion allowance and possible disconnected
-roots. Rust checks each proposed span and accounts for every inspection.
+pads. Each warp selects the smallest squared distance by comparing its
+high and low words in order, then breaks ties by source and destination
+in CPU order. When each group has one pin, its rank is also its index,
+so the kernel can read that pin directly. The prefix covers the trial's
+expansion allowance and possible disconnected roots. Rust checks each
+proposed span and accounts for every inspection.
 Automatic dispatch requires 2,048 to 8,192 contacts, at least 64 planned
 steps and enough unused search storage. Other forests use the CPU.
 
