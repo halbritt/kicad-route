@@ -3665,6 +3665,15 @@ fn build_refilled_copper(
     }))
 }
 
+const ALTERNATE_BATCH: usize = 3;
+
+fn copper_metric(plan: &Output) -> (usize, u128) {
+    (
+        plan.added_vias.len(),
+        crate::generated_track_length_nm(plan),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_adopt_portfolio_alternate(
     config: &OperationConfig,
@@ -3812,13 +3821,9 @@ fn try_adopt_portfolio_alternate(
     let eligible: Vec<_> = alternates
         .iter()
         .enumerate()
-        .filter(|(_, (_, out))| {
-            better_than.is_none_or(|limit| {
-                (out.added_vias.len(), crate::generated_track_length_nm(out)) < limit
-            })
-        })
+        .filter(|(_, (_, out))| better_than.is_none_or(|limit| copper_metric(out) < limit))
         .collect();
-    for batch in eligible.chunks(config.threads.clamp(1, 3)) {
+    for batch in eligible.chunks(config.threads.clamp(1, ALTERNATE_BATCH)) {
         let attempts = thread::scope(|scope| {
             let rest: Vec<_> = batch[1..]
                 .iter()
@@ -3974,6 +3979,45 @@ fn try_adopt_portfolio_alternate(
         }
     }
     Ok(None)
+}
+
+// Reserve one worker for the repair only when the eligible alternatives
+// cannot use all the requested threads. A custom rule probe must stay
+// paired with its own DRC invocation.
+fn overlap_repair(threads: usize, has_probe: bool, eligible: usize) -> bool {
+    !has_probe && eligible != 0 && threads > eligible.min(ALTERNATE_BATCH)
+}
+
+// Keep the alternate's board or error in priority order. When no alternate
+// wins, return the entire repair check (including failures) for the ordinary
+// validation path. A failed thread start leaves it to run synchronously.
+fn prefer_with_repair<T: Send>(
+    parallel: bool,
+    prefer: impl FnOnce() -> Result<Option<Vec<u8>>, (OperationStatus, String)>,
+    check: impl FnOnce(&AtomicBool) -> T + Send,
+) -> Result<(Option<Vec<u8>>, Option<T>), (OperationStatus, String)> {
+    if !parallel {
+        return prefer().map(|alt| (alt, None));
+    }
+    let abandon = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let Ok(worker) = thread::Builder::new().spawn_scoped(scope, || check(&abandon)) else {
+            return prefer().map(|alt| (alt, None));
+        };
+        let outcome = prefer();
+        if !matches!(outcome, Ok(None)) {
+            abandon.store(true, Ordering::Release);
+            let _ = worker.join();
+            return outcome.map(|alt| (alt, None));
+        }
+        let checked = worker.join().map_err(|_| {
+            (
+                OperationStatus::InternalError,
+                "repair DRC worker panicked".to_owned(),
+            )
+        })?;
+        Ok((None, Some(checked)))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4150,24 +4194,44 @@ fn run_rust_apply_validate<'scope>(
         }
     };
 
+    let stage_candidate = |dir: &Path, bytes: &[u8]| -> Result<(), (OperationStatus, String)> {
+        fs::create_dir_all(dir).map_err(|e| {
+            (
+                OperationStatus::ChildProcessError,
+                format!("cannot create apply DRC directory: {e}"),
+            )
+        })?;
+        let temporary = dir.join(dest_name);
+        write_file_create_new(&temporary, bytes, 0o644).map_err(|e| {
+            (
+                OperationStatus::ChildProcessError,
+                format!("cannot write candidate DRC board: {e}"),
+            )
+        })?;
+        let after_fp = published_table
+            .map(|table| relocated_footprint_table(table, pub_dir, Some(dir)))
+            .transpose()
+            .map_err(format_error_to_op_status)?;
+        write_drc_sidecars(
+            &temporary,
+            drc_pro_bytes.as_deref(),
+            admitted.dru_bytes.as_deref(),
+            after_fp.as_deref(),
+        )
+    };
+    let mut early_drc = None;
     let mut request_refill = has_copper_zones;
     let mut attempt = 0usize;
     loop {
-        let t_apply = Instant::now();
+        let (t_apply, early_report) = early_drc.take().map_or_else(
+            || (Instant::now(), None),
+            |(time, report)| (time, Some(report)),
+        );
         if let Err((st, msg)) = check_cancel_or_deadline(deadline) {
             return fail(result, t_apply, st, msg, None);
         }
         let attempt_dir = staging_dir.join(format!("apply-validate-{attempt}"));
         let after_dir = attempt_dir.join("after");
-        if let Err(e) = fs::create_dir_all(&after_dir) {
-            return fail(
-                result,
-                t_apply,
-                OperationStatus::ChildProcessError,
-                format!("cannot create apply DRC directory: {e}"),
-                None,
-            );
-        }
         let temporary = after_dir.join(dest_name);
         // Re-serialize the complete plan above, including every admission
         // check. Only the first, byte-identical proposal can consume an
@@ -4185,35 +4249,11 @@ fn run_rust_apply_validate<'scope>(
         });
         let reused = checked.is_some();
         let staged_bytes = checked.as_ref().map_or(&applied.bytes, |c| &c.filled);
-        if let Err(e) = write_file_create_new(&temporary, staged_bytes, 0o644) {
-            return fail(
-                result,
-                t_apply,
-                OperationStatus::ChildProcessError,
-                format!("cannot write candidate DRC board: {e}"),
-                None,
-            );
-        }
-        let after_fp = if let Some(pub_tbl) = published_table {
-            match relocated_footprint_table(pub_tbl, pub_dir, Some(&after_dir)) {
-                Ok(b) => Some(b),
-                Err(err) => {
-                    let (st, msg) = format_error_to_op_status(err);
-                    return fail(result, t_apply, st, msg, None);
-                }
+        if early_report.is_none() {
+            if let Err((st, msg)) = stage_candidate(&after_dir, staged_bytes) {
+                return fail(result, t_apply, st, msg, None);
             }
-        } else {
-            None
-        };
-        if let Err((st, msg)) = write_drc_sidecars(
-            &temporary,
-            drc_pro_bytes.as_deref(),
-            admitted.dru_bytes.as_deref(),
-            after_fp.as_deref(),
-        ) {
-            return fail(result, t_apply, st, msg, None);
         }
-
         let probe_setup = if let Some(dru) = admitted.dru_bytes.as_deref() {
             let probe =
                 match apply::generate_dru_probe(&applied.bytes, dru, &format!("{op_id}-{attempt}"))
@@ -4305,7 +4345,10 @@ fn run_rust_apply_validate<'scope>(
         let mut before_res = None;
         let mut probe_res = None;
         let mut measured_bytes = None;
-        let after_res = if let Some(c) = checked {
+        let after_res = if let Some(report) = early_report {
+            debug_assert!(attempt > 0 && !need_before && probe_setup.is_none() && !reused);
+            report
+        } else if let Some(c) = checked {
             measured_bytes = Some(c.filled);
             Ok((c.report, c.child))
         } else if run_parallel {
@@ -4594,35 +4637,68 @@ fn run_rust_apply_validate<'scope>(
                     detail: None,
                     child: None,
                 });
-                let repaired_metric = (
-                    route_output.added_vias.len(),
-                    crate::generated_track_length_nm(route_output),
+                let repaired_metric = copper_metric(route_output);
+                let prefer = || {
+                    try_adopt_portfolio_alternate(
+                        config,
+                        admitted,
+                        staging_dir,
+                        deadline,
+                        stage_lease,
+                        request_bytes,
+                        &parsed_input,
+                        &rules_input,
+                        &eff_rules,
+                        selected_names.as_ref(),
+                        has_copper_zones,
+                        needs_refill,
+                        drc_pro_bytes.as_deref(),
+                        published_table,
+                        before_ref,
+                        &mut prepared,
+                        alternates,
+                        Some(repaired_metric),
+                        route_output,
+                        staged_plan,
+                        result,
+                    )
+                };
+                // This proposal is final for the repair. Check its own
+                // bytes and sidecars once, in the next attempt's directory.
+                let parallel = overlap_repair(
+                    config.threads,
+                    admitted.dru_bytes.is_some(),
+                    alternates
+                        .iter()
+                        .filter(|(_, alt)| copper_metric(alt) < repaired_metric)
+                        .take(ALTERNATE_BATCH)
+                        .count(),
                 );
-                if let Some(alt_bytes) = try_adopt_portfolio_alternate(
-                    config,
-                    admitted,
-                    staging_dir,
-                    deadline,
-                    stage_lease,
-                    request_bytes,
-                    &parsed_input,
-                    &rules_input,
-                    &eff_rules,
-                    selected_names.as_ref(),
-                    has_copper_zones,
-                    needs_refill,
-                    drc_pro_bytes.as_deref(),
-                    published_table,
-                    before_ref,
-                    &mut prepared,
-                    alternates,
-                    Some(repaired_metric),
-                    route_output,
-                    staged_plan,
-                    result,
-                )? {
+                let after = staging_dir
+                    .join(format!("apply-validate-{}", attempt + 1))
+                    .join("after");
+                let check = |abandon: &AtomicBool| {
+                    let started = Instant::now();
+                    let report = stage_candidate(&after, &applied.bytes)
+                        .map_err(|(st, msg)| (st, msg, None))
+                        .and_then(|()| {
+                            run_kicad_cli_drc(
+                                &after.join(dest_name),
+                                &after.join("after-drc.json"),
+                                needs_refill,
+                                Some(abandon),
+                                deadline,
+                                config.max_child_output_bytes,
+                                stage_lease,
+                            )
+                        });
+                    (started, report)
+                };
+                let (alternate, checked) = prefer_with_repair(parallel, prefer, check)?;
+                if let Some(alt_bytes) = alternate {
                     return Ok(alt_bytes);
                 }
+                early_drc = checked;
                 request_refill = false;
                 attempt += 1;
                 continue;
@@ -6926,6 +7002,75 @@ elif cmd == "apply":
             }
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repair_overlap_keeps_to_idle_threads_and_respects_rule_probes() {
+        for (threads, eligible, expected) in [
+            (1, 1, false),
+            (2, 0, false),
+            (2, 1, true),
+            (2, 2, false),
+            (3, 2, true),
+            (3, 4, false),
+            (4, 7, true),
+        ] {
+            assert_eq!(overlap_repair(threads, false, eligible), expected);
+            assert!(!overlap_repair(threads, true, eligible));
+        }
+        let serial = prefer_with_repair(
+            false,
+            || Ok(None),
+            |_| -> () { panic!("unexpected speculative check") },
+        )
+        .unwrap();
+        assert_eq!(serial, (None, None));
+    }
+
+    #[test]
+    fn rejected_alternates_preserve_the_repair_result_including_errors() {
+        for check in [Ok(47), Err("DRC rejected the repaired board")] {
+            let result = prefer_with_repair(
+                true,
+                || Ok(None),
+                |stop| {
+                    assert!(!stop.load(Ordering::Acquire));
+                    check
+                },
+            )
+            .unwrap();
+            assert_eq!(result, (None, Some(check)));
+        }
+    }
+
+    #[test]
+    fn preferred_board_or_error_cancels_and_joins_only_the_repair() {
+        for preferred in [
+            Ok(Some(vec![9, 17])),
+            Err((OperationStatus::Cancelled, "stop".into())),
+        ] {
+            let (started, ready) = std::sync::mpsc::channel();
+            let observed = AtomicBool::new(false);
+            let timeout = Duration::from_secs(10);
+            let result = prefer_with_repair(
+                true,
+                || {
+                    ready.recv_timeout(timeout).unwrap();
+                    preferred.clone()
+                },
+                |stop| {
+                    started.send(()).unwrap();
+                    let deadline = Instant::now() + timeout;
+                    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                        thread::yield_now();
+                    }
+                    observed.store(stop.load(Ordering::Acquire), Ordering::Release);
+                    41
+                },
+            );
+            assert_eq!(result, preferred.map(|alt| (alt, None)));
+            assert!(observed.load(Ordering::Acquire));
+        }
     }
 
     #[cfg(unix)]

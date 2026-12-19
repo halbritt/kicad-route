@@ -60,6 +60,12 @@ during search. This requires at least two threads. The source and candidate
 still pass through KiCad. Use the operation's total elapsed time when
 comparing runs because individual phases can overlap.
 
+When a refill repair competes with cheaper portfolio routes, each board
+gets its own KiCad check in a private directory. An idle worker can check
+the repair alongside up to three alternatives. The router considers the
+alternatives in their original order and stops the repair check if one
+wins. Custom rule probes keep the sequential repair path.
+
 For KiCad 10.0 boards saved by the CLI, the private pour worker can read
 the filled polygons through KiCad's S-expression reader. It loads the
 corresponding project settings and computes the full area, connectivity and
