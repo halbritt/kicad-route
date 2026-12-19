@@ -2798,7 +2798,8 @@ class _PourTiles:
         return False
 
 
-def _extract_pour_facts(board_path: Path, board=None) -> dict:
+def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) -> dict:
+    """Measure the fills, or just the contacts consumed by pad validation."""
     if board is None:
         board = pcbnew.LoadBoard(str(board_path))
     if board is None:
@@ -2890,10 +2891,11 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
             for i, s in enumerate(pieces):
                 base_pid = f"{net}@{lname(layer)}/{z.GetZoneName() or 'zone' + str(zi)}#{i}"
                 pid = base_pid if base_pid not in polygons else f"{net}@{lname(layer)}/{z.GetZoneName() or 'zone'}#{zi}:{i}"
-                area = _twice_fill_area(s)
+                area = None if pad_checks_only else _twice_fill_area(s)
                 polygons[pid] = {
                     'net': net, 'layer': lname(layer), 'zone': z.GetZoneName(),
-                    'area_mm2': round(area / (2 * nm * nm), 4), 'bbox_mm': box(s),
+                    'area_mm2': round(area / (2 * nm * nm), 4) if area is not None else None,
+                    'bbox_mm': box(s),
                     '_shape': s, '_twice_area': area,
                     'pads': [], 'vias': 0, 'tracks': 0, '_tiles': _PourTiles(s),
                     '_bounds': _pour_bounds(s.BBox()), '_layer': layer, '_zone_idx': zi,
@@ -3034,14 +3036,24 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
         groups.setdefault(overlapping.find(pid), []).append(pid)
     comp_area = {}
     layer_area = Counter()
+    if pad_checks_only:
+        # Once all track, via and pad relays have joined the fills, a net
+        # with a single component has an unambiguous main island. Competing
+        # islands still need the exact area of each union of copper.
+        for pid, p in polygons.items():
+            comp_area.setdefault(p['net'], Counter())[uf.find(('poly', pid))] = 0
     for first, *others in groups.values():
         p = polygons[first]
+        if pad_checks_only and len(comp_area[p['net']]) == 1:
+            continue
         area = p['_twice_area']
         if others:
             copper = pcbnew.SHAPE_POLY_SET(p['_shape'])
             for other in others:
                 copper.BooleanAdd(polygons[other]['_shape'])
             area = _twice_fill_area(copper)
+        elif area is None:
+            area = _twice_fill_area(p['_shape'])
         layer_area[(p['net'], p['layer'])] += area
         root = uf.find(('poly', first))
         comp_area.setdefault(p['net'], Counter())[root] += area
@@ -3106,6 +3118,9 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
                     'tracks_on_layer': len(on_layer), 'tracks_attached': len(track_pads.get(key, [])),
                     'track_spokes': track_spokes, 'via_spokes': via_spokes,
                 }
+
+    if pad_checks_only:
+        return {'min_resolved_spokes': min_resolved_spokes, 'pads': dict(sorted(pad_records.items()))}
 
     layers = {}
     for p in polygons.values():
@@ -4027,7 +4042,7 @@ def pour_facts(before_board: Path, candidate_board: Path | None, *,
     def extract(board_path):
         data = read_bounded(board_path)
         loaded = _load_saved_pour_board(board_path, data) if worker else None
-        return _extract_pour_facts(board_path) if loaded is None else _extract_pour_facts(board_path, loaded)
+        return _extract_pour_facts(board_path, loaded, pad_checks_only=pour_area_loss is None)
 
     ref_pour = extract(before_board)
     if candidate_board is None:

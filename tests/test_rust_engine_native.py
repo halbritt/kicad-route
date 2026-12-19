@@ -3047,10 +3047,18 @@ def test_pour_contact_uses_tracks_on_layers_without_fills(tmp_path):
     path = tmp_path / 'relay.kicad_pcb'
     before = bridge._extract_pour_facts(path, b.board)
     assert before['layers']['GND@F.Cu']['islands_off_main'] == 1
+    with patch.object(bridge, '_twice_fill_area', wraps=bridge._twice_fill_area) as area:
+        islands = bridge._extract_pour_facts(path, b.board, pad_checks_only=True)
+        assert area.call_count == 2
+        assert islands['pads'] == before['pads']
     b.add_track('GND', left, right, 200000, layer=pcbnew.B_Cu)
     after = bridge._extract_pour_facts(path, b.board)
     assert after['layers']['GND@F.Cu']['islands_off_main'] == 0
     assert after['pads']['J1.1@F.Cu']['tracks_attached'] == 1
+    with patch.object(bridge, '_twice_fill_area', side_effect=AssertionError('one island')):
+        joined = bridge._extract_pour_facts(path, b.board, pad_checks_only=True)
+    assert joined['pads'] == after['pads']
+    assert bridge._compare_pour_facts(islands, joined) == bridge._compare_pour_facts(before, after)
 
 
 def test_m3_3_extract_pour_facts_unions_overlapping_unnamed_zones(tmp_path):
