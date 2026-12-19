@@ -30,7 +30,7 @@ use rayon::prelude::*;
 use rules::{DruItemKind, EffectiveRules};
 use spatial::{
     ArtworkGeom, CopperAabb, DrillGeom, EdgeGeom, KeepoutGeom, MaskGeom, PadCore,
-    SpokeCorridorGeom, StaticSpatialIndex, SweptAabb, ZoneFillGeom,
+    SpokeCorridorGeom, StaticSpatialIndex, Sweep, SweptAabb, ZoneFillGeom,
 };
 use state::CopperStore;
 use std::ops::{ControlFlow, Deref};
@@ -1682,7 +1682,7 @@ impl Engine {
             if !self.inside_outline(a, outline) || !self.inside_outline(b, outline) {
                 return Ok(false);
             }
-            let edge_swept = SweptAabb::swept(a, b, width_nm, edge_clr);
+            let edge_swept = Sweep(a, b, width_nm, edge_clr);
             let edge_flow =
                 self.outline_spatial
                     .visit_matching(edge_swept, None, &self.work, |_, edge| {
@@ -1703,7 +1703,7 @@ impl Engine {
                 return Ok(false);
             }
         }
-        let ko_swept = SweptAabb::swept(a, b, width_nm, 0);
+        let ko_swept = Sweep(a, b, width_nm, 0);
         let ko_flow = self.keepout_spatial[layer_idx].visit_matching(
             ko_swept,
             None,
@@ -1733,7 +1733,7 @@ impl Engine {
             .effective_rules
             .max_pair_clearance_nm
             .max(self.max_zone_local_clearance_nm);
-        let zone_swept = SweptAabb::swept(a, b, width_nm, max_zone_query_clr);
+        let zone_swept = Sweep(a, b, width_nm, max_zone_query_clr);
         let zone_flow = self.zone_fill_spatial[layer_idx].visit_matching(
             zone_swept,
             Some(net),
@@ -1809,7 +1809,7 @@ impl Engine {
             .max_pair_clearance_nm
             .max(self.max_pad_local_clearance_nm)
             .max(mask_pad_clr);
-        let pad_swept = SweptAabb::swept(a, b, width_nm, max_pad_query_clr);
+        let pad_swept = Sweep(a, b, width_nm, max_pad_query_clr);
         let pad_flow = self.pad_spatial[layer_idx].visit_matching(
             pad_swept,
             Some(net),
@@ -1874,7 +1874,7 @@ impl Engine {
         if pad_flow.is_break() {
             return Ok(false);
         }
-        let swept = SweptAabb::swept(a, b, width_nm, self.effective_rules.max_pair_clearance_nm);
+        let swept = Sweep(a, b, width_nm, self.effective_rules.max_pair_clearance_nm);
         let track_flow = self.copper.visit_layer_candidates_with_net_filtered(
             layer_idx,
             swept,
@@ -1919,7 +1919,7 @@ impl Engine {
         } else {
             Some(net)
         };
-        let via_swept = SweptAabb::swept(a, b, width_nm, max_via_query_clr);
+        let via_swept = Sweep(a, b, width_nm, max_via_query_clr);
         let via_flow = self.copper.visit_via_candidates_filtered(
             via_swept,
             via_net_filter,
@@ -2010,7 +2010,7 @@ impl Engine {
             .effective_rules
             .max_hole_clearance_nm
             .max(r.same_net_hole_clearance_nm);
-        let hole_swept = SweptAabb::swept(a, b, width_nm, max_hole_clr);
+        let hole_swept = Sweep(a, b, width_nm, max_hole_clr);
         let holes_len = self.input.holes.len();
         let hole_flow = self.hole_spatial.visit_matching(
             hole_swept,
@@ -2111,7 +2111,7 @@ impl Engine {
         width_nm: i64,
     ) -> Result<bool, Failure> {
         let layer_name = &self.layer_names[layer_idx];
-        let swept = SweptAabb::swept(a, b, width_nm, self.effective_rules.max_pair_clearance_nm);
+        let swept = Sweep(a, b, width_nm, self.effective_rules.max_pair_clearance_nm);
         let art_flow = self.artwork_spatial[layer_idx].visit_matching(
             swept,
             Some(net),
@@ -2362,7 +2362,7 @@ impl Engine {
             return Ok(true);
         }
         let to_cu = self.input.rules.solder_mask_to_copper_clearance_nm.max(0);
-        let mask_swept = SweptAabb::swept(a, b, width_nm, to_cu + self.max_mask_expansion);
+        let mask_swept = Sweep(a, b, width_nm, to_cu + self.max_mask_expansion);
         let mask_flow = self.mask_spatial[ms].visit_matching(
             mask_swept,
             Some(net),
@@ -2427,7 +2427,7 @@ impl Engine {
         if self.mask_aperture_idx[ms].is_empty() {
             return Ok(());
         }
-        let mask_swept = SweptAabb::swept(a, b, width_nm, self.max_mask_expansion);
+        let mask_swept = Sweep(a, b, width_nm, self.max_mask_expansion);
         let _ = self.mask_spatial[ms].visit_matching(
             mask_swept,
             None,
@@ -2617,7 +2617,7 @@ impl Engine {
             if !self.inside_outline(at, outline) {
                 return Ok(None);
             }
-            let edge_swept = SweptAabb::swept(at, at, diam, edge_clr);
+            let edge_swept = Sweep(at, at, diam, edge_clr);
             let edge_flow =
                 self.outline_spatial
                     .visit_matching(edge_swept, None, &self.work, |_, edge| {
@@ -2741,7 +2741,7 @@ impl Engine {
         for l_idx in start_idx..=end_idx {
             let layer_name = &self.layer_names[l_idx];
             let layer_slice = std::slice::from_ref(layer_name);
-            let ko_swept = SweptAabb::swept(at, at, diam, 0);
+            let ko_swept = Sweep(at, at, diam, 0);
             let ko_flow = self.keepout_spatial[l_idx].visit_matching(
                 ko_swept,
                 None,
@@ -2766,7 +2766,7 @@ impl Engine {
             if ko_flow.is_break() {
                 return Ok(None);
             }
-            let zone_swept = SweptAabb::swept(
+            let zone_swept = Sweep(
                 at,
                 at,
                 diam,
@@ -2848,7 +2848,7 @@ impl Engine {
             } else {
                 Some(net)
             };
-            let pad_swept = SweptAabb::swept(
+            let pad_swept = Sweep(
                 at,
                 at,
                 diam.max(drill),
@@ -2988,7 +2988,7 @@ impl Engine {
             } else {
                 Some(net)
             };
-            let trk_swept = SweptAabb::swept(
+            let trk_swept = Sweep(
                 at,
                 at,
                 diam.max(drill),
@@ -3154,7 +3154,7 @@ impl Engine {
             .max_hole_clearance_nm
             .max(self.effective_rules.max_hole_to_hole_nm)
             .max(r.same_net_hole_clearance_nm);
-        let hole_swept = SweptAabb::swept(at, at, diam, max_hole_clr);
+        let hole_swept = Sweep(at, at, diam, max_hole_clr);
         let holes_len = self.input.holes.len();
         let hole_flow = self.hole_spatial.visit_matching(
             hole_swept,
@@ -3244,7 +3244,7 @@ impl Engine {
             return Ok(None);
         }
 
-        let via_swept = SweptAabb::swept(at, at, diam, max_copper_query_clr.max(max_hole_clr));
+        let via_swept = Sweep(at, at, diam, max_copper_query_clr.max(max_hole_clr));
         let via_flow = self.copper.visit_via_candidates_filtered(
             via_swept,
             None,

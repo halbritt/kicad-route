@@ -532,7 +532,7 @@ impl CopperStore {
     pub(crate) fn visit_layer_candidates_with_net_filtered(
         &self,
         layer_idx: usize,
-        bounds: SweptAabb,
+        bounds: impl crate::spatial::QueryBounds,
         net_filter: Option<u32>,
         work: &WorkBudget,
         mut visitor: impl FnMut(u32, TrackGeom) -> Result<ControlFlow<()>, Failure>,
@@ -578,7 +578,7 @@ impl CopperStore {
     #[inline(always)]
     pub(crate) fn visit_via_candidates_filtered(
         &self,
-        bounds: SweptAabb,
+        bounds: impl crate::spatial::QueryBounds,
         net_filter: Option<u32>,
         work: &WorkBudget,
         mut visitor: impl FnMut(&Via, u32) -> Result<ControlFlow<()>, Failure>,

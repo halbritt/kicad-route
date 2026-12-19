@@ -57,6 +57,47 @@ pub(crate) struct SweptAabb {
     pub max: [i128; 2],
 }
 
+/// Defer clipping until a query actually encounters a nonempty index.
+pub(crate) trait QueryBounds: Copy {
+    fn clipped(self) -> Option<CopperAabb>;
+}
+
+impl QueryBounds for SweptAabb {
+    #[inline(always)]
+    fn clipped(self) -> Option<CopperAabb> {
+        self.clamp_i64()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Sweep(pub Point, pub Point, pub i64, pub i64);
+
+impl QueryBounds for Sweep {
+    #[inline(always)]
+    fn clipped(self) -> Option<CopperAabb> {
+        let Sweep(a, b, width, clearance) = self;
+        // Route coordinates are bounded by the board and clearances are
+        // normally small. Keep the general wide path for arbitrary probes.
+        if (width
+            | clearance
+            | a[0].wrapping_abs()
+            | a[1].wrapping_abs()
+            | b[0].wrapping_abs()
+            | b[1].wrapping_abs()) as u64
+            > u32::MAX as u64
+        {
+            return clip_wide(self);
+        }
+        let radius = (width + 1) / 2 + clearance;
+        Some(super::seg_aabb(a, b, radius))
+    }
+}
+
+#[cold]
+fn clip_wide(Sweep(a, b, width, clearance): Sweep) -> Option<CopperAabb> {
+    SweptAabb::swept(a, b, width, clearance).clamp_i64()
+}
+
 impl SweptAabb {
     pub fn swept(a: Point, b: Point, width: i64, clearance: i64) -> Self {
         let radius = (i128::from(width) + 1) / 2 + i128::from(clearance);
@@ -430,7 +471,7 @@ impl<P: Copy + Eq> StaticSpatialIndex<P> {
     #[inline(always)]
     pub fn visit_matching(
         &self,
-        bounds: SweptAabb,
+        bounds: impl QueryBounds,
         net_filter: Option<u32>,
         work: &WorkBudget,
         mut visitor: impl FnMut(u32, &P) -> Result<ControlFlow<()>, Failure>,
@@ -438,7 +479,7 @@ impl<P: Copy + Eq> StaticSpatialIndex<P> {
         if self.root == NONE_U32 {
             return Ok(ControlFlow::Continue(()));
         }
-        let Some(q) = bounds.clamp_i64() else {
+        let Some(q) = bounds.clipped() else {
             work.charge(1)?;
             return Ok(ControlFlow::Continue(()));
         };
@@ -1019,7 +1060,7 @@ impl<K: SpatialKey, V> SpatialIndex<K, V> {
     #[inline(always)]
     pub fn visit_matching<'a>(
         &'a self,
-        bounds: SweptAabb,
+        bounds: impl QueryBounds,
         net_filter: Option<u32>,
         work: &WorkBudget,
         mut visitor: impl FnMut(&'a K, &'a V) -> Result<ControlFlow<()>, Failure>,
@@ -1027,7 +1068,7 @@ impl<K: SpatialKey, V> SpatialIndex<K, V> {
         if self.root == NONE_U32 {
             return Ok(ControlFlow::Continue(()));
         }
-        let Some(q) = bounds.clamp_i64() else {
+        let Some(q) = bounds.clipped() else {
             work.charge(1)?;
             return Ok(ControlFlow::Continue(()));
         };
@@ -1529,6 +1570,28 @@ mod tests {
             ("alpha".to_string(), 1u32, 1u32, sa),
             ("beta".to_string(), 2u32, 2u32, sb)
         ]));
+    }
+
+    #[test]
+    fn lazy_sweep_matches_clamped_wide_envelope() {
+        let points = [
+            [0, 7],
+            [-80_000_003, 41_000_001],
+            [i64::MIN, i64::MAX],
+            [u32::MAX as i64, -1],
+        ];
+        for a in points {
+            for b in points {
+                for w in [0, 3, 4, i32::MAX as i64, i64::MAX] {
+                    for c in [-5, 0, 2, i64::MAX] {
+                        assert_eq!(
+                            Sweep(a, b, w, c).clipped(),
+                            SweptAabb::swept(a, b, w, c).clamp_i64()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
