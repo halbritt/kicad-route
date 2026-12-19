@@ -19,13 +19,14 @@ pub(super) struct Contacts {
 impl Contacts {
     pub fn build(props: &[Properties], work: &WorkBudget, geometric_only: bool) -> Self {
         let count = props.len();
-        // Preparing an index is useful only if the remaining budget can
-        // pay at least the full set of pair inspections.
+        // A partially affordable traversal can still visit thousands
+        // of rows. Binning is linear and pays for itself after a few
+        // dozen. Only submit a full device job if the full scan fits.
         let prepare = geometric_only
             && (32..=32_768).contains(&count)
-            && work.remaining() >= (count as u64).pow(2);
+            && work.remaining() >= count.min(64) as u64 * count as u64;
         #[cfg(feature = "cuda")]
-        let device = prepare
+        let device = (prepare && work.remaining() >= (count as u64).pow(2))
             .then(|| DeviceContacts::build(props, work))
             .flatten();
         #[cfg(feature = "cuda")]
@@ -196,7 +197,6 @@ impl DeviceContacts {
 #[test]
 fn binned_rows_cover_tangency_and_visit_in_input_order() {
     use crate::model::Limits;
-    let work = WorkBudget::new(Limits::default());
     for n in [72, 127, 128, 129, 511] {
         let props: Vec<_> = (0..n as i64)
             .map(|i| {
@@ -212,12 +212,20 @@ fn binned_rows_cover_tangency_and_visit_in_input_order() {
                 }
             })
             .collect();
-        let index = Contacts {
-            count: n,
-            bins: Some(Bins::build(&props, &work).unwrap()),
-            #[cfg(feature = "cuda")]
-            device: None,
+        // A budget sufficient for 64 full rows cannot pay for all n.
+        // Only fully charged rows can use the index, even in this case.
+        let budget = |rows| {
+            WorkBudget::new(Limits {
+                max_work: rows * n as u64,
+                ..Limits::default()
+            })
         };
+        assert!(Contacts::build(&props, &budget(63), true).bins.is_none());
+        assert!(Contacts::build(&props, &budget(64), false).bins.is_none());
+        let index = Contacts::build(&props, &budget(64), true);
+        assert!(index.bins.is_some());
+        #[cfg(feature = "cuda")]
+        assert!(index.device.is_none());
         for i in 0..n {
             let exact = |&j: &usize| props[i].bounds.overlaps(props[j].bounds);
             let expected: Vec<_> = (0..n).filter(exact).collect();
