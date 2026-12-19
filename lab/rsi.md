@@ -131,7 +131,15 @@ Example configuration fields follow.
    Compare its hash with `patch_sha256` in the cycle result.
 
 The proposal timeout covers both rounds together and is separate from routing
-limits. Missing or malformed replies, unavailable subscription capacity or
+limits. Preparation and proposals can use up to two thirds of the time. With
+the 900-second setting, at least 300 seconds remain for members to return to
+idle and vote. An early proposal finish gives the ballot more time. Each
+round asks for replies halfway through its remaining time and reserves up to
+ten seconds at the end to collect and verify receipts. The round's `idle.json`
+records the last observed non-idle members and remaining time at that change.
+A timeout before ballot dispatch means no member was asked to vote.
+
+Missing or malformed replies, unavailable subscription capacity or
 session drift stop the attempt. There is no model substitution. The timer
 remains armed. For a changed session verify a fresh readiness exchange and
 replace its binding between cycles under `controller.lock`. The roster and
