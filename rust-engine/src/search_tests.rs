@@ -7541,6 +7541,71 @@ fn cached_origin_probes_match_full_copper_scans_at_every_work_boundary() {
 }
 
 #[test]
+fn tiled_origin_probes_preserve_first_contact_and_partial_charges() {
+    use source_contacts::SourceContacts;
+    const TILE: i64 = 1 << 22;
+    let layers = ["F.Cu".to_owned(), "B.Cu".to_owned()];
+    let mut pads = (0..65)
+        .map(|i| {
+            let x = (i as i64 % 21 - 10) * TILE;
+            let y = (i as i64 / 21 - 1) * TILE;
+            let mut p = pad(i, 1, [x, y], Shape::Circle { radius_nm: 500_000 });
+            p.layers = vec![layers[i as usize % 2].clone()];
+            p
+        })
+        .collect::<Vec<_>>();
+    pads[59].shape = Shape::Union {
+        shapes: vec![
+            Shape::Circle { radius_nm: 100 },
+            Shape::Circle { radius_nm: 500_000 },
+        ],
+    };
+    let bar = track(72, 1, [-9 * TILE, 0], [9 * TILE, 0], 120_000);
+    let mut source: Vec<_> = pads.iter().map(Copper::Pad).collect();
+    source.insert(30, Copper::Track(&bar));
+    for layer in 0..2 {
+        for max_work in (64..540).chain([20_000]) {
+            let limits = Limits {
+                max_work,
+                max_search_entries: source.len() * 9,
+                ..Limits::default()
+            };
+            let work = WorkBudget::new(limits);
+            let reference = WorkBudget::new(limits);
+            let mut contacts = SourceContacts::new(&source, &layers, &work);
+            // Populate the whole prefix with a miss. Subsequent probes cover
+            // both sides of negative tile boundaries, a long trace before or
+            // after the closest pad, the compound suffix and a wide probe.
+            for (at, width) in [
+                ([0, 5 * TILE], 10),
+                ([0, 5 * TILE], 10),
+                ([-4 * TILE - 1, 0], 120_000),
+                ([4 * TILE + 1, 0], 120_000),
+                (pads[59].at, TILE / 4),
+                (pads[62].at, TILE / 4 + 1),
+                ([-1, -TILE - 1], TILE / 4),
+            ] {
+                let mut probe = track(73, 1, at, at, width);
+                probe.layer = layers[layer].clone();
+                for mode in [PadContact::Landing, PadContact::ClippedApproach] {
+                    let want = (|| -> Result<bool, Failure> {
+                        for &c in &source {
+                            if c.route_contact(&probe, &layers, &reference, mode)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    })()
+                    .map_err(|e| e.status);
+                    let got = contacts.track(&probe, layer, mode).map_err(|e| e.status);
+                    assert_eq!((got, work.used()), (want, reference.used()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn bidirectional_links_preserve_drill_spans_and_terminal_contacts() {
     let key = |x, layer, arrived_by_via| BiKey {
         at: [x, 0],
