@@ -3677,6 +3677,9 @@ impl EffectiveRules {
 
     pub fn track_width_for(&self, net_id: u32, layer: &str) -> Result<i64, Failure> {
         let nr = self.net(net_id);
+        if self.dru_rules.is_empty() && (1..=MAX_NM).contains(&nr.width_nm) {
+            return Ok(nr.width_nm);
+        }
         let mut width = nr.width_nm;
         let mut max_cap: Option<i64> = None;
         let layer_owned = layer.to_owned();

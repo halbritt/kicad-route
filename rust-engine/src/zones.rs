@@ -295,8 +295,25 @@ fn corridor_conflicts_with_existing_copper(
     verts: &[Point; 4],
 ) -> bool {
     let z_clr = (zone.local_clearance_nm > 0).then_some(zone.local_clearance_nm);
+    let max_clearance = rules.max_pair_clearance_nm.max(zone.local_clearance_nm);
+    let mut lo = verts[0];
+    let mut hi = verts[0];
+    for v in &verts[1..] {
+        for k in 0..2 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    }
+    let near = |(min, max): (Point, Point), gap: i64| {
+        (0..2).all(|k| min[k] <= hi[k].saturating_add(gap) && max[k] >= lo[k].saturating_sub(gap))
+    };
     for pad in &input.pads {
-        if pad.net == zone.net {
+        if pad.net == zone.net
+            || !near(
+                pad.copper_bounds(),
+                max_clearance.max(pad.local_clearance_nm.unwrap_or(0)),
+            )
+        {
             continue;
         }
         let on_layer = if pad.layers.is_empty() {
@@ -322,7 +339,10 @@ fn corridor_conflicts_with_existing_copper(
         }
     }
     for trk in &input.tracks {
-        if trk.net == zone.net || trk.layer != layer_name {
+        if trk.net == zone.net
+            || trk.layer != layer_name
+            || !near(trk.copper_bounds(), max_clearance)
+        {
             continue;
         }
         let clr = rules.pair_clearance(
@@ -339,7 +359,12 @@ fn corridor_conflicts_with_existing_copper(
         }
     }
     for via in &input.vias {
-        if via.net == zone.net {
+        if via.net == zone.net
+            || !near(
+                crate::components::Copper::Via(via).copper_bounds(),
+                max_clearance,
+            )
+        {
             continue;
         }
         let Some(s_idx) = layers.iter().position(|l| l == &via.start_layer) else {
@@ -603,6 +628,10 @@ pub(crate) fn plan_spoke_corridors(
 
     let mut out = Vec::new();
     for (l_idx, l_name) in layers.iter().enumerate() {
+        // All thermal tips and their 24 support samples query the same fill.
+        // Build the index only for zones with a thermal pad on this layer.
+        let rows: Vec<std::cell::OnceCell<Vec<geometry::PolygonRows>>> =
+            (0..input.zones.len()).map(|_| Default::default()).collect();
         for pad in &input.pads {
             if pad.net == 0 {
                 continue;
@@ -650,6 +679,13 @@ pub(crate) fn plan_spoke_corridors(
                 .thermal_spoke_angle_mdeg
                 .unwrap_or(default_spoke_angle_mdeg);
             let fill_polys = zone_fill_polys_on_layer(zone, l_name);
+            let in_fill = |p: Point| {
+                rows[z_idx]
+                    .get_or_init(|| fill_polys.iter().map(geometry::PolygonRows::new).collect())
+                    .iter()
+                    .zip(fill_polys)
+                    .any(|(index, poly)| index.contains(p, poly))
+            };
             let cx = pad_center[0] as f64;
             let cy = pad_center[1] as f64;
             let half_w = spoke_w as f64 / 2.0;
@@ -678,9 +714,7 @@ pub(crate) fn plan_spoke_corridors(
                     (cy + dy * test_dist).round() as i64,
                 ];
                 let live = if zone.filled {
-                    fill_polys
-                        .iter()
-                        .any(|p| geometry::point_in_polygon_with_holes(test_pt, &p.outer, &p.holes))
+                    in_fill(test_pt)
                 } else {
                     zone_contains_point(zone, test_pt)
                         && !input.rule_areas.iter().any(|ra| {
@@ -731,9 +765,7 @@ pub(crate) fn plan_spoke_corridors(
                     for sj in [-1.0f64, 0.0, 1.0] {
                         let sample = mk_pt(s, half_w * sj * 0.5);
                         let in_pour = if zone.filled {
-                            fill_polys.iter().any(|p| {
-                                geometry::point_in_polygon_with_holes(sample, &p.outer, &p.holes)
-                            })
+                            in_fill(sample)
                         } else {
                             zone_contains_point(zone, sample)
                         };

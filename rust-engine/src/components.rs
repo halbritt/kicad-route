@@ -131,6 +131,14 @@ impl<'a> Copper<'a> {
         if (self.layer_mask(stackup) & other.layer_mask(stackup)) == 0 {
             return false;
         }
+        self.touches_on_shared_layer(other, both_from_input)
+    }
+
+    fn touches_on_shared_layer(
+        self,
+        other: Self,
+        both_from_input: impl Fn(&str, &str) -> bool,
+    ) -> bool {
         match (self, other) {
             (Self::Pad(a), Self::Pad(b)) => geometry::pads_touch(a, b),
             (Self::Track(t), Self::Pad(p)) | (Self::Pad(p), Self::Track(t)) => {
@@ -515,6 +523,20 @@ pub(crate) fn partition<'a>(
             })
             .collect()
     };
+    // Resolve the same stackup and conservative outward envelopes once per
+    // item, including rounded pads and arcs. Keep the visitation order and
+    // the exact logical pair charges, even for disjoint boxes. Jumper links
+    // are electrical connections independent of geometry and layer.
+    let properties: Vec<_> = items
+        .iter()
+        .map(|item| {
+            (
+                item.layer_mask(stackup),
+                crate::spatial::CopperAabb::from_bounds(item.copper_bounds()),
+                item.primitive_count(),
+            )
+        })
+        .collect();
     let mut seen = vec![false; items.len()];
     let mut groups = Vec::new();
     for root in 0..items.len() {
@@ -528,15 +550,21 @@ pub(crate) fn partition<'a>(
         while let Some(i) = pending.pop() {
             work.charge(1)?;
             group.push(items[i]);
+            let (layers, bounds, parts) = properties[i];
             for j in 0..items.len() {
                 work.charge(1)?;
                 if seen[j] {
                     continue;
                 }
-                work.charge(items[i].primitive_count() * items[j].primitive_count())?;
+                let (other_layers, other_bounds, other_parts) = properties[j];
+                work.charge(parts * other_parts)?;
                 let linked =
                     !group_ids.is_empty() && group_ids[i].is_some() && group_ids[i] == group_ids[j];
-                if linked || items[i].touches(items[j], stackup, &both_from_input) {
+                if linked
+                    || (layers & other_layers != 0
+                        && bounds.overlaps(other_bounds)
+                        && items[i].touches_on_shared_layer(items[j], &both_from_input))
+                {
                     seen[j] = true;
                     pending.push(j);
                 }

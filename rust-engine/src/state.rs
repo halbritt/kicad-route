@@ -141,6 +141,7 @@ impl StaticCopper {
 /// derived only from owned copper and are maintained by the same owning store.
 #[derive(Debug)]
 pub struct CopperStore {
+    pub(crate) edge_cache: crate::edge_cache::EdgeCache,
     static_copper: Arc<StaticCopper>,
     slots: Vec<Option<Track>>,
     free_slots: Vec<u32>,
@@ -236,6 +237,7 @@ impl CopperStore {
         let generated_spatial = (0..layer_count).map(|_| SpatialIndex::new()).collect();
         Self {
             static_copper,
+            edge_cache: Default::default(),
             slots: Vec::new(),
             free_slots: Vec::new(),
             by_seq: BTreeMap::new(),
@@ -273,6 +275,7 @@ impl CopperStore {
     pub(crate) fn from_read_snapshot(snapshot: &ReadCopperSnapshot) -> Self {
         Self {
             static_copper: Arc::clone(&snapshot.static_copper),
+            edge_cache: Default::default(),
             slots: snapshot.slots.clone(),
             free_slots: snapshot.free_slots.clone(),
             by_seq: snapshot.by_seq.clone(),
@@ -730,6 +733,7 @@ impl CopperStore {
     }
 
     fn add_raw(&mut self, seq: u64, t: Track) {
+        self.edge_cache.invalidate();
         let l_idx = self.layer_idx(&t.layer);
         let slot = if let Some(slot) = self.free_slots.pop() {
             assert!(self.slots[slot as usize].is_none());
@@ -752,6 +756,7 @@ impl CopperStore {
     }
 
     fn remove_raw(&mut self, seq: u64) -> Track {
+        self.edge_cache.invalidate();
         let slot = self
             .by_seq
             .remove(&seq)
@@ -771,6 +776,7 @@ impl CopperStore {
     }
 
     fn add_via_raw(&mut self, seq: u64, v: Via) {
+        self.edge_cache.invalidate();
         let slot = if let Some(slot) = self.free_via_slots.pop() {
             assert!(self.via_slots[slot as usize].is_none());
             self.via_slots[slot as usize] = Some(v);
@@ -792,6 +798,7 @@ impl CopperStore {
     }
 
     fn remove_via_raw(&mut self, seq: u64) -> Via {
+        self.edge_cache.invalidate();
         let slot = self
             .via_by_seq
             .remove(&seq)

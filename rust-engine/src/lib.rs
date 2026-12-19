@@ -8,6 +8,7 @@ mod bus;
 mod components;
 mod corners;
 pub mod diff_pair;
+mod edge_cache;
 pub mod geometry;
 mod layer_policy;
 mod length_rules;
@@ -185,6 +186,7 @@ pub struct BoardModel {
     min_pad_span: Vec<i64>,
     hole_spatial: StaticSpatialIndex<DrillGeom>,
     outline_spatial: StaticSpatialIndex<EdgeGeom>,
+    outline_rows: Vec<geometry::PolygonRows>,
     artwork_spatial: Vec<StaticSpatialIndex<ArtworkGeom>>,
     artwork_graphic_idx: Vec<Vec<usize>>,
     keepout_spatial: Vec<StaticSpatialIndex<KeepoutGeom>>,
@@ -813,6 +815,12 @@ impl BoardModel {
             }
         }
         let outline_spatial = StaticSpatialIndex::new(outline_items);
+        let outline_rows = input
+            .board_outline
+            .iter()
+            .flat_map(|outline| &outline.polygons)
+            .map(geometry::PolygonRows::new)
+            .collect();
 
         let mut per_layer_art: Vec<Vec<(u32, u32, CopperAabb, ArtworkGeom)>> =
             vec![Vec::new(); layer_count];
@@ -1260,6 +1268,7 @@ impl BoardModel {
             min_pad_span,
             hole_spatial,
             outline_spatial,
+            outline_rows,
             artwork_spatial,
             artwork_graphic_idx,
             keepout_spatial,
@@ -1592,11 +1601,18 @@ impl Engine {
         &self.layer_names
     }
 
-    pub(crate) fn pad_layers_owned(&self, pad: &Pad) -> Vec<String> {
+    fn inside_outline(&self, p: Point, outline: &BoardOutline) -> bool {
+        self.outline_rows
+            .iter()
+            .zip(&outline.polygons)
+            .any(|(rows, poly)| rows.contains(p, poly))
+    }
+
+    pub(crate) fn pad_layers<'a>(&'a self, pad: &'a Pad) -> &'a [String] {
         if pad.layers.is_empty() {
-            vec![self.input.layer.clone()]
+            std::slice::from_ref(&self.input.layer)
         } else {
-            pad.layers.clone()
+            &pad.layers
         }
     }
 
@@ -1609,6 +1625,22 @@ impl Engine {
     ) -> Result<bool, Failure> {
         self.last_block_generated.set(false);
         let _scope = self.work.scope();
+        // Delay-matching restrictions may change independently of copper.
+        if !self.delay_profile_layers.is_empty() {
+            return self.check_edge(net, layer_idx, a, b);
+        }
+        self.copper.edge_cache.query(
+            net,
+            layer_idx,
+            a,
+            b,
+            &self.work,
+            &self.last_block_generated,
+            || self.check_edge(net, layer_idx, a, b),
+        )
+    }
+
+    fn check_edge(&self, net: u32, layer_idx: usize, a: Point, b: Point) -> Result<bool, Failure> {
         self.work.charge(1)?;
         let layer_name = &self.layer_names[layer_idx];
         if !self.layer_policy.track_allowed(net, layer_idx)
@@ -1647,9 +1679,7 @@ impl Engine {
         }
         if let Some(outline) = &self.input.board_outline {
             self.work.charge(1)?;
-            if !geometry::point_in_board_outline(a, outline)
-                || !geometry::point_in_board_outline(b, outline)
-            {
+            if !self.inside_outline(a, outline) || !self.inside_outline(b, outline) {
                 return Ok(false);
             }
             let edge_swept = SweptAabb::swept(a, b, width_nm, edge_clr);
@@ -2017,14 +2047,14 @@ impl Engine {
                     }
                     r.same_net_hole_clearance_nm
                 } else if let Some(pad) = maybe_pad {
-                    let p_layers = self.pad_layers_owned(pad);
+                    let p_layers = self.pad_layers(pad);
                     self.effective_rules.pair_hole_clearance(
                         net,
                         DruItemKind::Track,
                         layer_slice,
                         entry_net,
                         DruItemKind::Pad,
-                        &p_layers,
+                        p_layers,
                     )
                 } else {
                     self.effective_rules.pair_hole_clearance(
@@ -2497,6 +2527,30 @@ impl Engine {
         let _via = self.work.observe(crate::trace::Cost::ViaLegality);
         self.last_block_generated.set(false);
         let _scope = self.work.scope();
+        let check = || self.check_via(net, at, start_idx, end_idx, kind, prior_vias);
+        if !prior_vias.is_empty() {
+            return check();
+        }
+        self.copper.edge_cache.via(
+            net,
+            at,
+            (start_idx, end_idx),
+            kind,
+            &self.work,
+            &self.last_block_generated,
+            check,
+        )
+    }
+
+    fn check_via(
+        &self,
+        net: u32,
+        at: Point,
+        start_idx: usize,
+        end_idx: usize,
+        kind: ViaKind,
+        prior_vias: &[search::PlacedViaKey],
+    ) -> Result<Option<(i64, i64)>, Failure> {
         self.work.charge(1)?;
         let l_count = self.layer_names.len();
         if l_count < 2
@@ -2560,7 +2614,7 @@ impl Engine {
         }
         if let Some(outline) = &self.input.board_outline {
             self.work.charge(1)?;
-            if !geometry::point_in_board_outline(at, outline) {
+            if !self.inside_outline(at, outline) {
                 return Ok(None);
             }
             let edge_swept = SweptAabb::swept(at, at, diam, edge_clr);
@@ -2910,14 +2964,14 @@ impl Engine {
                             pad.local_clearance_nm,
                         )
                         .max(self.input.pad_mask_clearance(pad, layer_name));
-                    let p_layers = self.pad_layers_owned(pad);
+                    let p_layers = self.pad_layers(pad);
                     let hole_clr = self.effective_rules.pair_hole_clearance(
                         net,
                         DruItemKind::Via,
                         span_layers,
                         pad.net,
                         DruItemKind::Pad,
-                        &p_layers,
+                        p_layers,
                     );
                     if check_core(diam, pad_clr)? || (hole_clr > 0 && check_core(drill, hole_clr)?)
                     {
@@ -3117,8 +3171,8 @@ impl Engine {
                     (p.net, p.at, p.drill.as_ref().unwrap(), Some(p))
                 };
                 let (hole_kind, hole_layers) = match maybe_pad {
-                    Some(p) => (DruItemKind::Pad, self.pad_layers_owned(p)),
-                    None => (DruItemKind::Hole, self.layer_names.clone()),
+                    Some(p) => (DruItemKind::Pad, self.pad_layers(p)),
+                    None => (DruItemKind::Hole, self.layer_names.as_slice()),
                 };
                 // Physical drills (both non-plated/plated Hole and PTH Pad.drill) traverse all layers.
                 let h2h = self.effective_rules.pair_hole_to_hole(
@@ -3139,7 +3193,7 @@ impl Engine {
                         span_layers,
                         entry_net,
                         hole_kind,
-                        &hole_layers,
+                        hole_layers,
                     );
                     let via_copper = DrillShape::Circle { diameter_nm: diam };
                     if geometry::holes_near(at, &via_copper, entry_at, entry_shape, hole_clr, false)

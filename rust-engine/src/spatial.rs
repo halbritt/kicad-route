@@ -11,6 +11,9 @@ use std::{
 
 const NONE_U32: u32 = u32::MAX;
 
+#[cfg(target_arch = "x86_64")]
+mod packed;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CopperAabb {
     pub min: [i64; 2],
@@ -119,6 +122,7 @@ enum StaticKind {
     Internal {
         left: u32,
         right: u32,
+        after: u32,
         split_axis: u8,
         split_ordinal: u32,
         split_coord: i64,
@@ -269,6 +273,8 @@ pub(crate) struct StaticSpatialIndex<P> {
     payloads: Vec<P>,
     nodes: Vec<StaticNode>,
     root: u32,
+    #[cfg(target_arch = "x86_64")]
+    columns: Option<packed::Columns>,
 }
 
 impl<P: Copy + Eq> StaticSpatialIndex<P> {
@@ -292,6 +298,8 @@ impl<P: Copy + Eq> StaticSpatialIndex<P> {
                 payloads,
                 nodes: Vec::new(),
                 root: NONE_U32,
+                #[cfg(target_arch = "x86_64")]
+                columns: None,
             };
         }
         let mut order: Vec<u32> =
@@ -379,6 +387,7 @@ impl<P: Copy + Eq> StaticSpatialIndex<P> {
                 kind: StaticKind::Internal {
                     left,
                     right,
+                    after: nodes.len() as u32,
                     split_axis: axis,
                     split_ordinal: split.ordinal,
                     split_coord: split.copper.min[axis as usize],
@@ -409,6 +418,8 @@ impl<P: Copy + Eq> StaticSpatialIndex<P> {
         }
         drop(order);
         Self {
+            #[cfg(target_arch = "x86_64")]
+            columns: packed::Columns::new(&entries),
             entries,
             payloads,
             nodes,
@@ -431,14 +442,15 @@ impl<P: Copy + Eq> StaticSpatialIndex<P> {
             work.charge(1)?;
             return Ok(ControlFlow::Continue(()));
         };
-        let mut stack = [NONE_U32; 64];
-        let mut sp = 0usize;
-        let mut idx = self.root;
-        loop {
+        // Construction emits preorder. A disjoint internal node can skip
+        // its whole subtree without pushing or clearing a traversal stack.
+        let mut idx = self.root as usize;
+        while idx < self.nodes.len() {
             // One visit covers the node (internal or leaf), including pruned
             // nodes. No uncharged linear scan precedes the exact predicates.
             work.charge(1)?;
-            let node = &self.nodes[idx as usize];
+            let node = &self.nodes[idx];
+            idx += 1;
             if node.envelope.overlaps(q) {
                 match node.kind {
                     StaticKind::Leaf {
@@ -456,6 +468,30 @@ impl<P: Copy + Eq> StaticSpatialIndex<P> {
                                 }
                             }
                         } else {
+                            #[cfg(target_arch = "x86_64")]
+                            if let Some(columns) = &self.columns {
+                                let count = end - start;
+                                if work.can_batch(count as u64) {
+                                    let (mut hits, inspected) = columns.matches(start, count, q);
+                                    let mut charged = 0;
+                                    while hits != 0 {
+                                        let bit = hits.trailing_zeros() as usize;
+                                        hits &= hits - 1;
+                                        work.charge_each((bit + 1 - charged) as u64)?;
+                                        charged = bit + 1;
+                                        let entry = &self.entries[start + bit];
+                                        if net_filter
+                                            .is_none_or(|net| entry.net == 0 || entry.net != net)
+                                            && visitor(entry.ordinal, &self.payloads[start + bit])?
+                                                .is_break()
+                                        {
+                                            return Ok(ControlFlow::Break(()));
+                                        }
+                                    }
+                                    work.charge_each((inspected - charged) as u64)?;
+                                    continue;
+                                }
+                            }
                             for (entry, payload) in self.entries[start..end]
                                 .iter()
                                 .zip(&self.payloads[start..end])
@@ -476,19 +512,11 @@ impl<P: Copy + Eq> StaticSpatialIndex<P> {
                             }
                         }
                     }
-                    StaticKind::Internal { left, right, .. } => {
-                        stack[sp] = right;
-                        sp += 1;
-                        idx = left;
-                        continue;
-                    }
+                    StaticKind::Internal { .. } => {}
                 }
+            } else if let StaticKind::Internal { after, .. } = node.kind {
+                idx = after as usize;
             }
-            if sp == 0 {
-                break;
-            }
-            sp -= 1;
-            idx = stack[sp];
         }
         Ok(ControlFlow::Continue(()))
     }
@@ -550,11 +578,20 @@ impl<P: Copy + Eq> StaticSpatialIndex<P> {
                 StaticKind::Internal {
                     left,
                     right,
+                    after,
                     split_axis,
                     split_ordinal,
                     split_coord,
                 } => {
-                    if split_axis > 1 {
+                    let next = |i: u32| match nodes.get(i as usize)?.kind {
+                        StaticKind::Internal { after, .. } => Some(after),
+                        StaticKind::Leaf { .. } => Some(i + 1),
+                    };
+                    if split_axis > 1
+                        || left != idx + 1
+                        || right != next(left)?
+                        || after != next(right)?
+                    {
                         return None;
                     }
                     let axis = split_axis as usize;

@@ -67,6 +67,32 @@ impl WorkBudget {
     pub fn remaining(&self) -> u64 {
         self.limits.max_work - self.used()
     }
+    /// Reuse a completed query only when it cannot cross a budget or control
+    /// boundary. At a boundary the original sequence of charges must run,
+    /// including the exact partial charge before exhaustion or cancellation.
+    #[inline]
+    pub(crate) fn try_replay(&self, units: u64) -> bool {
+        if !self.can_batch(units) {
+            return false;
+        }
+        self.used.set(self.used() + units);
+        true
+    }
+    #[inline]
+    pub(crate) fn can_batch(&self, units: u64) -> bool {
+        units <= self.remaining() && self.used() + units < self.next_poll.get()
+    }
+    /// A sequence of one-unit inspections can be coalesced only up to
+    /// the next control poll or work limit.
+    #[inline]
+    pub(crate) fn charge_each(&self, units: u64) -> Result<(), Failure> {
+        if !self.try_replay(units) {
+            for _ in 0..units {
+                self.charge(1)?;
+            }
+        }
+        Ok(())
+    }
     #[inline(always)]
     pub fn charge(&self, units: u64) -> Result<(), Failure> {
         if units > self.remaining() {
@@ -156,6 +182,8 @@ mod tests {
         let budget = WorkBudget::with_control(Limits::default(), Some(control));
         budget.charge(1).unwrap();
         CANCEL.with(|flag| flag.set(true));
+        assert!(!budget.try_replay(CONTROL_POLL_UNITS));
+        assert_eq!(budget.used(), 1);
         budget.charge(CONTROL_POLL_UNITS - 1).unwrap();
         let error = budget.charge(1).unwrap_err();
         assert_eq!(error.status, Status::Cancelled);

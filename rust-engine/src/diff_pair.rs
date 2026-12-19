@@ -3174,14 +3174,14 @@ fn legal_edge_with_width(
                 }
                 r.same_net_hole_clearance_nm
             } else if let Some(pad) = maybe_pad {
-                let p_layers = engine.pad_layers_owned(pad);
+                let p_layers = engine.pad_layers(pad);
                 engine.effective_rules.pair_hole_clearance(
                     net,
                     DruItemKind::Track,
                     layer_slice,
                     entry_net,
                     DruItemKind::Pad,
-                    &p_layers,
+                    p_layers,
                 )
             } else {
                 engine.effective_rules.pair_hole_clearance(

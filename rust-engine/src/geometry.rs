@@ -27,11 +27,30 @@ fn compare(a: i128, b: i128, inclusive: bool) -> bool {
         a < b
     }
 }
+
+// For an axial segment (including a point) the bounding box is the
+// segment itself. The nearest points of two closed boxes can be chosen
+// independently along x and y. Keep the original doubled-distance test
+// so a half-nanometre gap and a zero-gap touch remain distinguishable.
+#[inline]
+fn boxes_near(a: Point, b: Point, lo: Point, hi: Point, gap2: i128, inclusive: bool) -> bool {
+    let delta = |i: usize| {
+        let left = a[i].min(b[i]).max(lo[i]);
+        let right = a[i].max(b[i]).min(hi[i]);
+        i128::from(left.saturating_sub(right).max(0))
+    };
+    let (x, y) = (delta(0), delta(1));
+    compare(4 * (x * x + y * y), sq(gap2), inclusive)
+}
+
 // gap2 is twice the physical distance, retaining odd-nm half widths exactly.
 #[inline]
 pub fn point_near_segment(p: Point, a: Point, b: Point, gap2: i128, inclusive: bool) -> bool {
     if gap2 < 0 {
         return false;
+    }
+    if a[0] == b[0] || a[1] == b[1] {
+        return boxes_near(a, b, p, p, gap2, inclusive);
     }
     let v = sub(b, a);
     let w = sub(p, a);
@@ -77,6 +96,22 @@ pub fn segments_near(a: Point, b: Point, c: Point, d: Point, gap2: i128, inclusi
     if gap2 < 0 {
         return false;
     }
+    if a == b {
+        return point_near_segment(a, c, d, gap2, inclusive);
+    }
+    if c == d {
+        return point_near_segment(c, a, b, gap2, inclusive);
+    }
+    if c[0] == d[0] || c[1] == d[1] {
+        let lo = [c[0].min(d[0]), c[1].min(d[1])];
+        let hi = [c[0].max(d[0]), c[1].max(d[1])];
+        return segment_near_rect(a, b, lo, hi, gap2, inclusive);
+    }
+    if a[0] == b[0] || a[1] == b[1] {
+        let lo = [a[0].min(b[0]), a[1].min(b[1])];
+        let hi = [a[0].max(b[0]), a[1].max(b[1])];
+        return segment_near_rect(c, d, lo, hi, gap2, inclusive);
+    }
     if intersects(a, b, c, d) {
         return gap2 > 0 || inclusive;
     }
@@ -97,12 +132,37 @@ pub fn segment_near_rect(
     if gap2 < 0 {
         return false;
     }
-    let inside = |p: Point| (0..2).all(|i| p[i] >= lo[i] && p[i] <= hi[i]);
-    if inside(a) || inside(b) {
-        return gap2 > 0 || inclusive;
+    let close = boxes_near(a, b, lo, hi, gap2, inclusive);
+    if !close || a[0] == b[0] || a[1] == b[1] {
+        return close;
     }
-    let corners = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
-    (0..4).any(|i| segments_near(a, b, corners[i], corners[(i + 1) % 4], gap2, inclusive))
+    // A diagonal has just one supporting corner on each side. An interior
+    // minimum must either cross the box or have its normal through the
+    // nearest supporting corner. All other minima occur at a segment end.
+    let (x0, x1) = if b[1] > a[1] {
+        (hi[0], lo[0])
+    } else {
+        (lo[0], hi[0])
+    };
+    let (y0, y1) = if b[0] > a[0] {
+        (lo[1], hi[1])
+    } else {
+        (hi[1], lo[1])
+    };
+    let min = [x0, y0];
+    let max = [x1, y1];
+    let interior = if orientation(a, b, min) > 0 {
+        point_near_segment(min, a, b, gap2, inclusive)
+    } else if orientation(a, b, max) < 0 {
+        point_near_segment(max, a, b, gap2, inclusive)
+    } else {
+        // Projections overlap on the segment normal. The only remaining
+        // separating axes are the two rectangle normals.
+        (0..2).all(|i| a[i].max(b[i]) >= lo[i] && a[i].min(b[i]) <= hi[i])
+    };
+    interior
+        || boxes_near(a, a, lo, hi, gap2, inclusive)
+        || boxes_near(b, b, lo, hi, gap2, inclusive)
 }
 #[inline]
 pub(crate) fn track_near_core(
@@ -331,37 +391,13 @@ pub(crate) fn is_ultra_large_major_arc(start: Point, mid: Point, end: Point) -> 
 }
 
 pub fn point_in_simple_polygon(p: Point, verts: &[Point]) -> bool {
-    let n = verts.len();
-    if n < 3 {
-        return false;
-    }
-    for i in 0..n {
-        let a = verts[i];
-        let b = verts[(i + 1) % n];
-        if orientation(a, b, p) == 0 && on(a, b, p) {
-            return true;
-        }
-    }
-    let mut inside = false;
-    let px = i128::from(p[0]);
-    let py = i128::from(p[1]);
-    for i in 0..n {
-        let a = verts[i];
-        let b = verts[(i + 1) % n];
-        let ax = i128::from(a[0]);
-        let ay = i128::from(a[1]);
-        let bx = i128::from(b[0]);
-        let by = i128::from(b[1]);
-        if (ay > py) != (by > py) {
-            let lhs = (px - ax) * (by - ay);
-            let rhs = (py - ay) * (bx - ax);
-            if (by > ay && lhs < rhs) || (by < ay && lhs > rhs) {
-                inside = !inside;
-            }
-        }
-    }
-    inside
+    point_in_ring::<1>(p, verts)
 }
+
+mod rows;
+use rows::point_in_ring;
+pub(crate) use rows::PolygonRows;
+
 pub fn point_in_polygon_with_holes(p: Point, outer: &[Point], holes: &[Vec<Point>]) -> bool {
     point_in_simple_polygon(p, outer) && !holes.iter().any(|h| point_in_simple_polygon(p, h))
 }
@@ -1260,9 +1296,21 @@ pub fn track_near_polygon_rings(
     if gap2 < 0 {
         return false;
     }
+    let radius = i64::try_from(gap2 / 2).unwrap_or(i64::MAX);
+    let lo: Point = std::array::from_fn(|i| a[i].min(b[i]).saturating_sub(radius));
+    let hi: Point = std::array::from_fn(|i| a[i].max(b[i]).saturating_add(radius));
     let check_ring = |ring: &[Point]| {
-        let n = ring.len();
-        (0..n).any(|i| segments_near(a, b, ring[i], ring[(i + 1) % n], gap2, inclusive))
+        let Some(&last) = ring.last() else {
+            return false;
+        };
+        let mut prev = last;
+        ring.iter().any(|&d| {
+            let c = std::mem::replace(&mut prev, d);
+            // Endpoints are integral. An integer separation exceeding the
+            // floored radius on either axis also exceeds the exact gap.
+            (0..2).all(|i| c[i].max(d[i]) >= lo[i] && c[i].min(d[i]) <= hi[i])
+                && segments_near(a, b, c, d, gap2, inclusive)
+        })
     };
     check_ring(outer) || holes.iter().any(|h| check_ring(h))
 }
@@ -1276,7 +1324,8 @@ pub fn track_near_filled_polygon(
     holes: &[Vec<Point>],
     inclusive: bool,
 ) -> bool {
-    if point_in_polygon_with_holes(a, outer, holes) || point_in_polygon_with_holes(b, outer, holes)
+    if point_in_polygon_with_holes(a, outer, holes)
+        || (a != b && point_in_polygon_with_holes(b, outer, holes))
     {
         let gap2 = i128::from(width_nm) + 2 * i128::from(clearance_nm);
         return gap2 > 0 || inclusive;
@@ -1461,6 +1510,16 @@ pub(crate) fn via_lands_on_filled_polygon(v: &Via, outer: &[Point], holes: &[Vec
         && graphic_connects_filled_polygon(&via_ring(v), outer, holes)
 }
 
+pub(crate) fn via_lands_on_indexed_fill(
+    v: &Via,
+    poly: &crate::model::OutlinePolygon,
+    rows: &PolygonRows,
+) -> bool {
+    v.diameter_nm >= 2 * CONTACT_OVERLAP_NM
+        && rows.covers_center(v.at, poly)
+        && graphic_connects_filled_polygon(&via_ring(v), &poly.outer, &poly.holes)
+}
+
 pub(crate) fn vias_land_together(a: &Via, b: &Via) -> bool {
     if !track_lands_on_via(&via_land(a), b) {
         return false;
@@ -1496,6 +1555,9 @@ fn rat_lt(a: (i128, i128), b: (i128, i128)) -> bool {
     a.0 * b.1 < b.0 * a.1
 }
 
+type Rational = (i128, i128);
+type Interval = (Rational, Rational);
+
 fn ring_slab_intervals_2x_rational(
     ring: &[Point],
     py: i128,
@@ -1519,6 +1581,10 @@ fn ring_slab_intervals_2x_rational(
             crossings.push((num / g, den / g));
         }
     }
+    crossing_intervals(&mut crossings)
+}
+
+fn crossing_intervals(crossings: &mut [Rational]) -> Vec<Interval> {
     crossings.sort_unstable_by(|&(n1, d1), &(n2, d2)| (n1 * d2).cmp(&(n2 * d1)));
     let mut out = Vec::with_capacity(crossings.len() / 2);
     for pair in crossings.chunks_exact(2) {
@@ -1535,12 +1601,22 @@ fn polygon_slab_intervals_2x_rational(
     py: i128,
     axis: usize,
 ) -> Vec<((i128, i128), (i128, i128))> {
-    let mut intervals = ring_slab_intervals_2x_rational(outer, py, axis);
-    if intervals.is_empty() || holes.is_empty() {
+    subtract_holes(
+        ring_slab_intervals_2x_rational(outer, py, axis),
+        holes
+            .iter()
+            .map(|ring| ring_slab_intervals_2x_rational(ring, py, axis)),
+    )
+}
+
+fn subtract_holes(
+    mut intervals: Vec<Interval>,
+    holes: impl Iterator<Item = Vec<Interval>>,
+) -> Vec<Interval> {
+    if intervals.is_empty() {
         return intervals;
     }
-    for hole in holes {
-        let hole_ivs = ring_slab_intervals_2x_rational(hole, py, axis);
+    for hole_ivs in holes {
         if hole_ivs.is_empty() {
             continue;
         }
@@ -1680,25 +1756,18 @@ fn intervals_overlap_rational(
     false
 }
 
-pub fn filled_polygons_overlap(
+mod overlap;
+pub use overlap::filled_polygons_overlap;
+
+#[cfg(test)]
+fn exhaustive_overlap(
     outer_a: &[Point],
     holes_a: &[Vec<Point>],
     outer_b: &[Point],
     holes_b: &[Vec<Point>],
 ) -> bool {
-    let aabb = |pts: &[Point]| -> (Point, Point) {
-        let mut lo = [i64::MAX, i64::MAX];
-        let mut hi = [i64::MIN, i64::MIN];
-        for p in pts {
-            lo[0] = lo[0].min(p[0]);
-            lo[1] = lo[1].min(p[1]);
-            hi[0] = hi[0].max(p[0]);
-            hi[1] = hi[1].max(p[1]);
-        }
-        (lo, hi)
-    };
-    let (alo, ahi) = aabb(outer_a);
-    let (blo, bhi) = aabb(outer_b);
+    let (alo, ahi) = ring_bounds(outer_a);
+    let (blo, bhi) = ring_bounds(outer_b);
     if ahi[0] <= blo[0] || bhi[0] <= alo[0] || ahi[1] <= blo[1] || bhi[1] <= alo[1] {
         return false;
     }
@@ -1883,34 +1952,7 @@ fn bounds_overlap((alo, ahi): (Point, Point), (blo, bhi): (Point, Point)) -> boo
 }
 
 fn point_in_simple_polygon_2x(p2: Point, verts: &[Point]) -> bool {
-    let n = verts.len();
-    if n < 3 {
-        return false;
-    }
-    for i in 0..n {
-        let a = [verts[i][0] * 2, verts[i][1] * 2];
-        let b = [verts[(i + 1) % n][0] * 2, verts[(i + 1) % n][1] * 2];
-        if orientation(a, b, p2) == 0 && on(a, b, p2) {
-            return true;
-        }
-    }
-    let mut inside = false;
-    let px = i128::from(p2[0]);
-    let py = i128::from(p2[1]);
-    for i in 0..n {
-        let ax = i128::from(verts[i][0]) * 2;
-        let ay = i128::from(verts[i][1]) * 2;
-        let bx = i128::from(verts[(i + 1) % n][0]) * 2;
-        let by = i128::from(verts[(i + 1) % n][1]) * 2;
-        if (ay > py) != (by > py) {
-            let lhs = (px - ax) * (by - ay);
-            let rhs = (py - ay) * (bx - ax);
-            if (by > ay && lhs < rhs) || (by < ay && lhs > rhs) {
-                inside = !inside;
-            }
-        }
-    }
-    inside
+    point_in_ring::<2>(p2, verts)
 }
 
 fn point_in_polygon_with_holes_2x(p2: Point, outer: &[Point], holes: &[Vec<Point>]) -> bool {
@@ -3102,6 +3144,164 @@ fn segment_primitive_interior_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supporting_corner_distance_matches_four_edge_oracle() {
+        let points = (-3..=3)
+            .flat_map(|x| (-3..=3).map(move |y| [x, y]))
+            .collect::<Vec<Point>>();
+        for &(lo, hi) in &[
+            ([-1, 0], [2, 2]),
+            ([0, 2], [1, 2]),
+            ([-3, -2], [-3, 2]),
+            ([1, 1], [1, 1]),
+            ([-4, -4], [4, 4]),
+        ] {
+            let inside = |p: Point| (0..2).all(|k| p[k] >= lo[k] && p[k] <= hi[k]);
+            let corners = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
+            for &a in &points {
+                for &b in &points {
+                    for gap in 0..=7 {
+                        for inc in [false, true] {
+                            let want = (gap > 0 || inc)
+                                && (inside(a)
+                                    || inside(b)
+                                    || (0..4).any(|i| {
+                                        let (c, d) = (corners[i], corners[(i + 1) % 4]);
+                                        intersects(a, b, c, d)
+                                            || point_near_segment(a, c, d, gap, inc)
+                                            || point_near_segment(b, c, d, gap, inc)
+                                            || point_near_segment(c, a, b, gap, inc)
+                                            || point_near_segment(d, a, b, gap, inc)
+                                    }));
+                            assert_eq!(
+                                segment_near_rect(a, b, lo, hi, gap, inc),
+                                want,
+                                "{a:?} {b:?}, {lo:?} {hi:?}, {gap} {inc}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ring_boundary_and_crossing_parity_match_separate_passes() {
+        fn reference(p: Point, ring: &[Point]) -> bool {
+            let edges = || ring.iter().zip(ring.iter().cycle().skip(1));
+            if edges().any(|(&a, &b)| orientation(a, b, p) == 0 && on(a, b, p)) {
+                return true;
+            }
+            edges()
+                .filter(|&(&a, &b)| {
+                    if (a[1] > p[1]) == (b[1] > p[1]) {
+                        return false;
+                    }
+                    let lhs = (p[0] - a[0]) * (b[1] - a[1]);
+                    let rhs = (p[1] - a[1]) * (b[0] - a[0]);
+                    if b[1] > a[1] {
+                        lhs < rhs
+                    } else {
+                        lhs > rhs
+                    }
+                })
+                .count()
+                % 2
+                == 1
+        }
+        for ring in [
+            vec![[-5, -5], [5, -5], [2, 0], [5, 5], [-5, 5], [-5, -5]],
+            vec![[5, 3], [5, -2], [0, -2], [0, -5], [-4, -1], [-4, -1]],
+            vec![[2, 0], [2, 0], [2, 0]],
+        ] {
+            let twice: Vec<_> = ring.iter().map(|&p| p.map(|x| x * 2)).collect();
+            for x in -11..=11 {
+                for y in -11..=11 {
+                    let p = [x, y];
+                    assert_eq!(point_in_simple_polygon(p, &ring), reference(p, &ring));
+                    assert_eq!(point_in_simple_polygon_2x(p, &ring), reference(p, &twice));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn axial_distance_matches_enumerating_integer_witnesses() {
+        // Axial segments with integer endpoints always admit nearest integer
+        // witnesses, even when their projections overlap along one axis.
+        let line = |a: Point, b: Point| {
+            (a[0].min(b[0])..=a[0].max(b[0]))
+                .flat_map(move |x| (a[1].min(b[1])..=a[1].max(b[1])).map(move |y| [x, y]))
+        };
+        let axes = |p: Point| [p, [-3, p[1]], [p[0], 4], [3, p[1]], [p[0], -2]];
+        for a in [[-2, 3], [1, 1], [0, -3]] {
+            for b in axes(a) {
+                for c in [[0, 0], [2, 3], [-3, -2]] {
+                    for d in axes(c) {
+                        let dist = line(a, b)
+                            .flat_map(|p| {
+                                line(c, d).map(move |q| {
+                                    let v = sub(p, q);
+                                    4 * dot(v, v)
+                                })
+                            })
+                            .min()
+                            .unwrap();
+                        for gap in -1..=15 {
+                            for inclusive in [false, true] {
+                                let expect = gap >= 0 && compare(dist, gap * gap, inclusive);
+                                assert_eq!(segments_near(a, b, c, d, gap, inclusive), expect);
+                                if c == d {
+                                    assert_eq!(point_near_segment(c, a, b, gap, inclusive), expect);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn polygon_sweep_matches_all_pairs_and_full_row_scans() {
+        let square = vec![[-7, -7], [7, -7], [7, 7], [-7, 7]];
+        let holes = vec![
+            vec![[-5, -5], [-2, -5], [-2, 4], [-5, 4]],
+            vec![[1, 1], [3, 5], [5, 1]],
+        ];
+        let shapes = [
+            (square.clone(), holes.clone()),
+            (square, vec![]),
+            (holes[0].clone(), vec![]),
+            (vec![[0, 0], [3, 1], [2, 3], [2, 1], [0, 4]], vec![]),
+            (
+                vec![[1, -6], [2, -5], [0, -5], [-3, 2], [-3, -5], [0, -5]],
+                vec![],
+            ),
+        ];
+        for (a, ha) in &shapes {
+            for (b, hb) in &shapes {
+                for x in -14..=14 {
+                    for y in -14..=14 {
+                        let shift = |ring: &Vec<Point>| {
+                            ring.iter()
+                                .rev()
+                                .map(|p| [p[0] + x, p[1] + y])
+                                .collect::<Vec<_>>()
+                        };
+                        let other = shift(b);
+                        let cutouts = hb.iter().map(shift).collect::<Vec<_>>();
+                        assert_eq!(
+                            filled_polygons_overlap(a, ha, &other, &cutouts),
+                            exhaustive_overlap(a, ha, &other, &cutouts),
+                            "{a:?} {ha:?} {other:?} {cutouts:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn point_near_segment_zero_gap_respects_inclusive_boundary() {
