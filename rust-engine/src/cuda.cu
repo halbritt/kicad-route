@@ -4,11 +4,11 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
-struct Terminal {
+struct alignas(16) Terminal {
     int x, y;
     unsigned group, layers;
 };
-static_assert(sizeof(Terminal) == 16);
+static_assert(sizeof(Terminal) == 16 && alignof(Terminal) == 16);
 
 static __global__ void nearest(const Terminal *points, unsigned n, unsigned grid,
                                unsigned *indices) {
@@ -37,18 +37,29 @@ static __global__ void nearest(const Terminal *points, unsigned n, unsigned grid
         // Each half warp walks outwards from i. Stop only when BOTH
         // sides are beyond the best cost. Equality can improve the tie.
         unsigned limit = ~0u;
-        for (unsigned k = 1; k < n; k += 16) {
-            const unsigned offset = k + lane % 16;
-            // Unsigned underflow on the left produces an invalid index.
-            const unsigned j = lane < 16 ? i - offset : i + offset;
-            const Terminal q = j < n ? points[j] : p;
-            const unsigned dx = abs(p.x - q.x), dy = abs(p.y - q.y);
-            if (!__any_sync(0xffffffffu, j < n && (by_y ? dy : dx) <= limit)) break;
-            if (q.group != p.group) {
-                const unsigned cost = max(dx, dy) + min(dx, dy) / 2
-                                      + ((p.layers & q.layers) == 0 ? grid : 0);
-                best = min(best, (static_cast<unsigned long long>(cost) << 32) | j);
+        // Share one warp reduction across adjacent groups of 16 offsets.
+        // The nearer group on each side bounds all farther candidates.
+        constexpr unsigned chunks = 8;
+        for (unsigned k = 1; k < n; k += 16 * chunks) {
+            bool done = false;
+            #pragma unroll
+            for (unsigned chunk = 0; chunk < chunks; ++chunk) {
+                const unsigned offset = k + chunk * 16 + lane % 16;
+                // Unsigned underflow on the left produces an invalid index.
+                const unsigned j = lane < 16 ? i - offset : i + offset;
+                const Terminal q = j < n ? points[j] : p;
+                const unsigned dx = abs(p.x - q.x), dy = abs(p.y - q.y);
+                if (chunk == 0 && !__any_sync(0xffffffffu, j < n && (by_y ? dy : dx) <= limit)) {
+                    done = true;
+                    break;
+                }
+                if (q.group != p.group) {
+                    const unsigned cost = max(dx, dy) + min(dx, dy) / 2
+                                          + ((p.layers & q.layers) == 0 ? grid : 0);
+                    best = min(best, (static_cast<unsigned long long>(cost) << 32) | j);
+                }
             }
+            if (done) break;
             limit = __reduce_min_sync(0xffffffffu, static_cast<unsigned>(best >> 32));
         }
     }

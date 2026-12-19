@@ -48,17 +48,32 @@ pub(super) fn accelerate(
     result.ok()
 }
 
+// Packed emits one sorted run per group and merges equal points within
+// each run. A stable merge by signed (x, y) therefore retains group order
+// on ties. Keep the in-place sort for mostly singleton inputs.
+fn ordered(input: &[Terminal], groups: usize) -> Vec<Terminal> {
+    let mut points = input.to_vec();
+    if groups <= input.len() / 4 {
+        // The sign bit in each word puts negative values first. The sort
+        // scratch is gone before allocating the device result indices.
+        points.sort_by_key(|p| {
+            let [x, y] = p.at();
+            ((x as u64) << 32 | y as u32 as u64) ^ 0x8000_0000_8000_0000
+        });
+    } else {
+        points.sort_unstable();
+    }
+    debug_assert!(points.is_sorted());
+    points
+}
+
 fn run(input: &[Terminal], groups: usize, grid: u64) -> Result<Vec<Option<Minimum>>, i32> {
     let n = input.len();
     if n == 0 || n > MAX_POINTS || grid > MAX_NM as u64 {
         return Err(-1);
     }
-    let mut points = input.to_vec();
-    points.sort_unstable();
+    let points = ordered(input, groups);
     let mut indices = vec![u32::MAX; n];
-    // Kernel pruning needs monotone x, then monotone y within an x column.
-    // Terminal's derived Ord also supplies the original endpoint tie order.
-    debug_assert!(points.windows(2).all(|w| w[0].at() <= w[1].at()));
     // SAFETY: both slices have n elements with the C ABI declared above.
     // The call synchronizes its own stream before returning. No pointers
     // escape and all coordinate differences and costs fit the kernel types.
@@ -90,8 +105,42 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    fn terminal_order_includes_signed_coordinates_and_equal_points_across_groups() {
+        let work = WorkBudget::new(Limits::default());
+        for n in [1, 3, 4, 9, 64] {
+            let mut groups = vec![BTreeSet::new(); 19];
+            for (i, group) in groups.iter_mut().enumerate() {
+                let points = [
+                    [-MAX_NM, MAX_NM],
+                    [-1, -MAX_NM],
+                    [0, -1],
+                    [0, 0],
+                    [0, MAX_NM],
+                    [MAX_NM, -MAX_NM],
+                    [i as i64, -7],
+                    [-7, i as i64],
+                    [i as i64 - 9, 0],
+                ];
+                for &point in points.iter().take(n) {
+                    group.insert((point, (i % 8) as u8));
+                    group.insert((point, 31));
+                }
+                if n > points.len() {
+                    for j in 0..n {
+                        group.insert(([j as i64 - 32, i as i64 - 9], 0));
+                    }
+                }
+            }
+            let mut reference = Packed::new(&groups, &work).unwrap().points;
+            let sorted = ordered(&reference, groups.len());
+            reference.sort_unstable();
+            assert!(sorted == reference);
+        }
+    }
+
+    #[test]
     #[ignore = "requires a CUDA device"]
-    fn device_keeps_ties_beyond_the_first_half_warp() {
+    fn device_keeps_ties_at_and_beyond_scan_boundaries() {
         for axis in 0..2 {
             let point = |v| {
                 let mut at = [0, 0];
@@ -99,23 +148,28 @@ mod tests {
                 at
             };
             // Only the two equidistant endpoints share the source layer.
-            // The lower one sorts past 16 intervening terminals. A warp
-            // that stops at equality would choose the upper one instead.
-            let mut groups = vec![BTreeSet::new(); 20];
-            groups[0].insert((point(0), 31));
-            groups[1].insert((point(-17), 31));
-            groups[2].insert((point(17), 31));
-            for i in 1..=16 {
-                groups[i + 2].insert((point(-(i as i64)), 0));
+            // Put the lower endpoint on either side of each scan boundary.
+            // Stopping at equality would choose the upper one instead.
+            for gap in [15, 16, 17, 31, 32, 33, 64, 65, 127, 128, 129, 256, 257] {
+                let mut groups = vec![BTreeSet::new(); gap + 2];
+                groups[0].insert((point(0), 31));
+                groups[1].insert((point(-(gap as i64)), 31));
+                groups[2].insert((point(gap as i64), 31));
+                for i in 1..gap {
+                    groups[i + 2].insert((point(-(i as i64)), 0));
+                }
+                let work = WorkBudget::new(Limits::default());
+                let points = Packed::new(&groups, &work).unwrap().points;
+                let actual = run(&points, groups.len(), 500).unwrap();
+                assert_eq!(
+                    actual[0],
+                    Some((gap as u64, point(0), point(-(gap as i64)), 0))
+                );
+                assert_eq!(
+                    actual,
+                    super::super::scalar_minima(&groups, 500, &work).unwrap()
+                );
             }
-            let work = WorkBudget::new(Limits::default());
-            let points = Packed::new(&groups, &work).unwrap().points;
-            let actual = run(&points, groups.len(), 100).unwrap();
-            assert_eq!(actual[0], Some((17, point(0), point(-17), 0)));
-            assert_eq!(
-                actual,
-                super::super::scalar_minima(&groups, 100, &work).unwrap()
-            );
         }
 
         // All points coincide. A matching layer may first occur in the

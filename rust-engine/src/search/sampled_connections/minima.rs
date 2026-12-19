@@ -7,6 +7,7 @@ use crate::{budget::WorkBudget, model::MAX_NM};
 mod tree;
 
 #[repr(C)]
+#[cfg_attr(feature = "cuda", repr(align(16)))]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) struct Terminal {
     x: i32,
@@ -15,6 +16,8 @@ pub(super) struct Terminal {
     layers: u32,
 }
 const _: () = assert!(std::mem::size_of::<Terminal>() == 16);
+#[cfg(feature = "cuda")]
+const _: () = assert!(std::mem::align_of::<Terminal>() == 16);
 const _: () = assert!(MAX_NM <= i32::MAX as i64 / 4);
 
 impl Terminal {
