@@ -220,6 +220,50 @@ fn sidecars_framing_dup_json_drc_exclusions_and_fp_lib_table() {
 }
 
 #[test]
+fn explicit_unfilled_rectangle_keeps_kicad_outline_and_falls_back_for_mixed_cuts() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    let rect = r#"(gr_rect (start 1 2) (end 21 32) (stroke (width 0.05) (type default))
+        (fill no) (layer "Edge.Cuts") (uuid "20000000-0000-4000-8000-000000000002"))"#;
+    let export = |body: &str| {
+        export_snapshot_from_bytes(
+            format!("{header}{body})").as_bytes(),
+            None,
+            None,
+            ExportOptions::default(),
+        )
+    };
+    let result = export(rect).unwrap();
+    assert_eq!(result.input.bounds.min, [1_000_000, 2_000_000]);
+    assert_eq!(result.input.bounds.max, [21_000_000, 32_000_000]);
+    let outline = result.input.board_outline.unwrap();
+    assert_eq!(outline.polygons.len(), 1);
+    assert_eq!(
+        outline.polygons[0].outer,
+        [
+            [21_000_000, 32_000_000],
+            [1_000_000, 32_000_000],
+            [1_000_000, 2_000_000],
+            [21_000_000, 2_000_000],
+        ]
+    );
+    for other in [
+        format!("{rect} (gr_line (start 0 0) (end 3 7) (layer \"Edge.Cuts\"))"),
+        format!("{rect} {rect}"),
+        rect.replace("(fill no)", "(fill solid)"),
+        rect.replace("(fill no)", "(fill no) (radius 1)"),
+        rect.replace("(end 21 32)", "(end 21 2)"),
+    ] {
+        assert!(matches!(
+            export(&other),
+            Err(FormatError::Fallback(
+                FallbackReason::EdgeCutsGraphicPrimitive,
+                _
+            ))
+        ));
+    }
+}
+
+#[test]
 fn validate_native_pad_scalars_and_fallback_triggers() {
     assert!(validate_native_pad_scalars(
         br#"(kicad_pcb (property "note" "(pad x (size 0 1) (roundrect_rratio 9))"))"#

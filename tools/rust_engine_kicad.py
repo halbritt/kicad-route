@@ -749,7 +749,7 @@ def _decode_effective_pad_shape(pad, radius_hint=None, *, layer_id=pcbnew.F_Cu):
         poly = pcbnew.Cast_to_SHAPE_SIMPLE(subs[0])
         if poly is None:
             raise UnsupportedBoard('native pad effective polygon is unavailable')
-        raw_pts = [[int(poly.CPoint(j).x), int(poly.CPoint(j).y)] for j in range(poly.PointCount())]
+        raw_pts = [point(poly.CPoint(j)) for j in range(poly.PointCount())]
         pts = _simplify_ring(raw_pts)
         if len(pts) == 1:
             c = pts[0]
@@ -1380,7 +1380,7 @@ def _check_arc_points(start, mid, end, *, context_label='arc graphic'):
 
 
 def _extract_poly_ring(poly):
-    pts = [[int(poly.CPoint(j).x), int(poly.CPoint(j).y)] for j in range(poly.PointCount())]
+    pts = [point(poly.CPoint(j)) for j in range(poly.PointCount())]
     return _simplify_ring(pts)
 
 
@@ -1909,7 +1909,7 @@ def _unescape_sexpr_str(s: str) -> str:
     return ''.join(out)
 
 
-def _sexpr_root(text: str):
+def _sexpr_root(text: str, *, through_child: str | None = None):
     tokens = re.finditer(r'\(|\)|"(?:\\.|[^"\\])*"|[^\s()"]+', text)
     stack: list[list] = []
     root = None
@@ -1923,6 +1923,8 @@ def _sexpr_root(text: str):
             node = stack.pop()
             if stack:
                 stack[-1].append(node)
+                if through_child is not None and len(stack) == 1 and node and node[0] == through_child:
+                    return stack[0]
             else:
                 root = node
                 break
@@ -1936,7 +1938,9 @@ def _sexpr_root(text: str):
 
 def _parse_pcb_stackup(body: bytes) -> list[dict]:
     """Extract (setup (stackup (layer ...))) entries from a .kicad_pcb S-expression."""
-    root = _sexpr_root(body.decode('utf-8'))
+    # Export already validated the source and loaded it in KiCad. Stop at the
+    # first top-level setup, before the (potentially huge) pad and fill trees.
+    root = _sexpr_root(body.decode('utf-8'), through_child='setup')
     if not isinstance(root, list):
         return []
     setup = next((c for c in root if isinstance(c, list) and c and c[0] == 'setup'), None)
@@ -2713,11 +2717,12 @@ def _twice_fill_area(poly_set):
         points = ring.CPoints()
         if len(points) < 3:
             return 0
-        previous = points[-1]
+        px, py = points[-1].x, points[-1].y
         value = 0
         for point in points:
-            value += previous.x * point.y - previous.y * point.x
-            previous = point
+            x, y = point.x, point.y
+            value += px * y - py * x
+            px, py = x, y
         return abs(value)
 
     return sum(ring_area(poly_set.COutline(i))
@@ -3923,7 +3928,7 @@ def measure_layer_policy(source, candidate, area_loss, reference):
         return result
 
 
-def pour_facts(before_board: Path, candidate_board: Path, *,
+def pour_facts(before_board: Path, candidate_board: Path | None, *,
                pour_area_loss: float | None = None,
                pour_min_spokes: int | None = None) -> dict:
     """Compare pour area and thermal spoke integrity across two already-refilled boards."""
@@ -3931,16 +3936,19 @@ def pour_facts(before_board: Path, candidate_board: Path, *,
         raise ValueError('pour area loss percentage must be finite and in 0..=100')
     if pour_min_spokes is not None and (type(pour_min_spokes) is not int or not 0 <= pour_min_spokes <= 16):
         raise ValueError('pour min spokes must be an integer in 0..=16')
+    if candidate_board is None and sys.stdin.buffer.read(1) != b'R':
+        raise NativeValidationError('missing refilled reference signal')
     read_bounded(before_board)
+    ref_pour = _extract_pour_facts(before_board)
+    if candidate_board is None:
+        # The Rust parent releases the selected saved candidate after DRC.
+        # It sends a path only, never precomputed validation or facts.
+        raw_path = sys.stdin.buffer.read(65537)
+        if not raw_path or len(raw_path) > 65536 or b'\0' in raw_path:
+            raise NativeValidationError('missing or invalid refilled candidate path')
+        candidate_board = Path(os.fsdecode(raw_path))
     read_bounded(candidate_board)
-    before = pcbnew.LoadBoard(str(before_board))
-    if before is None:
-        raise NativeValidationError(f'KiCad could not reload board for pour facts: {before_board}')
-    after = pcbnew.LoadBoard(str(candidate_board))
-    if after is None:
-        raise NativeValidationError(f'KiCad could not reload board for pour facts: {candidate_board}')
-    ref_pour = _extract_pour_facts(before_board, before)
-    cand_pour = _extract_pour_facts(candidate_board, after)
+    cand_pour = _extract_pour_facts(candidate_board)
     pour_ok, pour_failures = _compare_pour_facts(
         ref_pour, cand_pour, area_loss_pct=pour_area_loss, min_spokes=pour_min_spokes
     )
@@ -3992,6 +4000,7 @@ def main():
     pour.add_argument('before', type=Path)
     pour.add_argument('candidate', type=Path)
     pour.add_argument('output', type=Path)
+    pour.add_argument('--wait-for-boards', action='store_true', help=argparse.SUPPRESS)
     pour.add_argument('--pour-area-loss', type=float, default=None,
                       help='fail pour_integrity if any net/layer loses more than PCT percent fill area')
     pour.add_argument('--pour-min-spokes', type=int, default=None,
@@ -4011,7 +4020,7 @@ def main():
         elif args.command == 'pour-facts':
             if os.path.lexists(args.output):
                 raise FileExistsError(f'pour-facts output already exists: {args.output}')
-            facts = pour_facts(args.before, args.candidate,
+            facts = pour_facts(args.before, None if args.wait_for_boards else args.candidate,
                                pour_area_loss=args.pour_area_loss,
                                pour_min_spokes=args.pour_min_spokes)
             write_request(facts, args.output)

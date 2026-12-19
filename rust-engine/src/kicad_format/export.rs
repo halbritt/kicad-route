@@ -844,10 +844,7 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                 }
             }
             "gr_rect" if node_layer_name(child) == Some("Edge.Cuts") => {
-                return Err(FormatError::fallback(
-                    FallbackReason::EdgeCutsGraphicPrimitive,
-                    "(gr_rect) on Edge.Cuts requires Python/pcbnew export",
-                ));
+                rectangular_primitive(root, child)?;
             }
             "gr_arc" | "gr_circle" | "gr_poly" | "gr_bezier" | "gr_curve"
                 if node_layer_name(child) == Some("Edge.Cuts") =>
@@ -1168,9 +1165,78 @@ fn try_rectangular_edge_cuts(edges: &[(Point, Point)]) -> Option<Bounds> {
     }
 }
 
+// KiCad emits an explicit polygon for a rectangle primitive. Unlike the
+// equivalent four line segments it is retained in the exported request,
+// including KiCad's corner order, so edge tests and work charges agree.
+fn rectangular_primitive(
+    root: &SexprNode<'_>,
+    rect: &SexprNode<'_>,
+) -> Result<Bounds, FormatError> {
+    let fallback = || {
+        FormatError::fallback(
+            FallbackReason::EdgeCutsGraphicPrimitive,
+            "complex or mixed Edge.Cuts rectangle requires Python/pcbnew export",
+        )
+    };
+    if root
+        .children()
+        .iter()
+        .filter(|n| node_layer_name(n) == Some("Edge.Cuts"))
+        .count()
+        != 1
+    {
+        return Err(fallback());
+    }
+    let mut seen = BTreeSet::new();
+    for field in rect.children() {
+        let tag = field.head().ok_or_else(fallback)?;
+        if !matches!(
+            tag,
+            "start" | "end" | "layer" | "stroke" | "width" | "fill" | "uuid" | "tstamp" | "locked"
+        ) || !seen.insert(tag)
+        {
+            return Err(fallback());
+        }
+    }
+    if !matches!(rect.find_child("fill").map(|f| f.children()), Some([v]) if matches!(v.as_str(), Some("no" | "none")))
+    {
+        return Err(fallback());
+    }
+    let corner = |tag| {
+        let n = rect
+            .find_child(tag)
+            .filter(|n| n.children().len() == 2)
+            .ok_or_else(fallback)?;
+        parse_xy_pair(n)
+    };
+    let min = corner("start")?;
+    let max = corner("end")?;
+    if min[0] >= max[0] || min[1] >= max[1] {
+        return Err(fallback());
+    }
+    Ok(Bounds { min, max })
+}
+
 fn parse_board_bounds_and_outline(
     root: &SexprNode<'_>,
 ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
+    if let Some(rect) = root
+        .find_children("gr_rect")
+        .find(|n| node_layer_name(n) == Some("Edge.Cuts"))
+    {
+        let bounds = rectangular_primitive(root, rect)?;
+        let (min, max) = (bounds.min, bounds.max);
+        let poly = OutlinePolygon {
+            outer: vec![max, [min[0], max[1]], min, [max[0], min[1]]],
+            holes: Vec::new(),
+        };
+        return Ok((
+            bounds,
+            Some(BoardOutline {
+                polygons: vec![poly],
+            }),
+        ));
+    }
     let mut edges: Vec<(Point, Point)> = Vec::new();
     for gr in root.find_children("gr_line") {
         if node_layer_name(gr) != Some("Edge.Cuts") {
@@ -3422,12 +3488,12 @@ pub fn detect_board_has_copper_zones(board_bytes: &[u8]) -> Result<bool, FormatE
     let text = std::str::from_utf8(board_bytes)
         .map_err(|e| FormatError::invalid(format!("board is not valid UTF-8: {e}")))?;
     let root = parse_single_root(text, false)?;
-    for z in root.find_children("zone") {
-        if z.find_child("keepout").is_none() && !is_teardrop_zone(z) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(has_copper_zones(&root))
+}
+
+pub(crate) fn has_copper_zones(root: &SexprNode<'_>) -> bool {
+    root.find_children("zone")
+        .any(|z| z.find_child("keepout").is_none() && !is_teardrop_zone(z))
 }
 
 fn extract_footprint_jumper_groups(fp: &SexprNode<'_>, fp_pads: &[Pad]) -> Vec<(u32, Vec<String>)> {
@@ -3672,6 +3738,19 @@ pub fn export_snapshot_from_bytes(
     dru_bytes: Option<&[u8]>,
     options: ExportOptions,
 ) -> Result<ExportResult, FormatError> {
+    export_with_original(source_bytes, pro_bytes, dru_bytes, options, None)
+}
+
+/// The native caller already parsed the input before deciding whether to run
+/// KiCad. Retain that tree for the original stackup and net identities even
+/// when a saved refill is the source of the copper geometry.
+pub(crate) fn export_with_original(
+    source_bytes: &[u8],
+    pro_bytes: Option<&[u8]>,
+    dru_bytes: Option<&[u8]>,
+    options: ExportOptions,
+    original: Option<&SexprNode<'_>>,
+) -> Result<ExportResult, FormatError> {
     if let Some(pro) = pro_bytes {
         super::sidecars::check_pro_framing(pro)?;
     }
@@ -3679,20 +3758,39 @@ pub fn export_snapshot_from_bytes(
         super::sidecars::check_dru_framing(dru)?;
     }
     validate_native_pad_scalars(source_bytes)?;
-    let text = std::str::from_utf8(source_bytes)
-        .map_err(|e| FormatError::invalid(format!("native board is not valid UTF-8: {e}")))?;
-    let root = parse_single_root(text, false)?;
-    precheck_board(&root, options)?;
+    let parsed;
+    let root = if let Some(source) = original.filter(|_| !options.zones_refilled) {
+        source
+    } else {
+        let text = std::str::from_utf8(source_bytes)
+            .map_err(|e| FormatError::invalid(format!("native board is not valid UTF-8: {e}")))?;
+        parsed = parse_single_root(text, false)?;
+        &parsed
+    };
+    precheck_board(root, options)?;
 
-    let layers = parse_layers(&root)?;
-    let stackup = parse_stackup(&root)?;
+    let layers = parse_layers(root)?;
+    let stackup = parse_stackup(original.unwrap_or(root))?;
     let (mut bds, tent_front, tent_back, _allow_bridges_in_fp, setup_mask) =
-        parse_setup_settings(&root, &layers)?;
+        parse_setup_settings(root, &layers)?;
     let pro_text_vars = apply_pro_to_bds(&mut bds, pro_bytes, setup_mask)?;
-    check_pcb_text_variables(&root, Some(&pro_text_vars))?;
+    check_pcb_text_variables(root, Some(&pro_text_vars))?;
 
-    let (bounds, board_outline) = parse_board_bounds_and_outline(&root)?;
-    let mut net_table = NetTable::new(&root)?;
+    let (bounds, board_outline) = parse_board_bounds_and_outline(root)?;
+    let mut net_table = NetTable::new(root)?;
+    // A rectangle primitive previously went through pcbnew, which keeps
+    // explicit source codes. KiCad 10 saves older boards with name-only net
+    // references. Recover the original codes without interpreting numeric
+    // names as codes, keeping the established line-outline export unchanged.
+    if let Some(source) = original.filter(|s| {
+        options.zones_refilled
+            && !net_table.legacy_explicit_nets
+            && s.find_children("gr_rect")
+                .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
+    }) {
+        net_table = NetTable::new(source)?;
+        net_table.legacy_explicit_nets = false;
+    }
 
     // Detect copper zones up front (needed for custom pad convex-hull check & pad thermal fields).
     let mut has_copper_zones = false;

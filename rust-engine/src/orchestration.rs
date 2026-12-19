@@ -1206,7 +1206,15 @@ fn run_bounded_child(
     max_output_bytes: usize,
     stage_lease: Option<&std::process::ChildStdin>,
 ) -> ChildRunOutcome {
-    run_bounded_child_with_env(program, args, deadline, max_output_bytes, stage_lease, &[])
+    run_bounded_child_with_env(
+        program,
+        args,
+        deadline,
+        max_output_bytes,
+        stage_lease,
+        &[],
+        Stdio::null(),
+    )
 }
 
 fn run_bounded_child_with_env(
@@ -1216,6 +1224,7 @@ fn run_bounded_child_with_env(
     max_output_bytes: usize,
     _stage_lease: Option<&std::process::ChildStdin>,
     extra_env: &[(&str, &Path)],
+    stdin: Stdio,
 ) -> ChildRunOutcome {
     let argv: Vec<String> = args
         .iter()
@@ -1223,7 +1232,7 @@ fn run_bounded_child_with_env(
         .collect();
     let mut cmd = Command::new(program);
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (k, v) in extra_env {
@@ -2478,6 +2487,7 @@ struct NativeRouteStage<'a> {
         &'a Path,
         usize,
         Option<&'a std::process::ChildStdin>,
+        &'a mut Option<SavedBeforeDrc>,
     )>,
 }
 
@@ -2517,7 +2527,7 @@ fn phase_rust_route_with_hook<'a>(
     }
     let t_route = Instant::now();
     let measured = match measure {
-        Some((admitted, python, limit, lease)) if admitted.footprint_table.is_none() => {
+        Some((admitted, python, limit, lease, before)) if admitted.footprint_table.is_none() => {
             measured_refill::initial(
                 request_bytes,
                 staging_dir,
@@ -2526,6 +2536,7 @@ fn phase_rust_route_with_hook<'a>(
                 deadline,
                 limit,
                 lease,
+                before,
                 result,
             )?
         }
@@ -3164,6 +3175,7 @@ fn run_kicad_cli_drc(
         max_child_output_bytes,
         stage_lease,
         &extra_env,
+        Stdio::null(),
     );
     if outcome.spawn_error.is_some()
         || outcome.record.timed_out
@@ -3372,11 +3384,7 @@ fn run_rust_export(
         None
     };
 
-    let has_copper_zones =
-        export::detect_board_has_copper_zones(&admitted.source_bytes).map_err(|e| {
-            let (st, msg) = format_error_to_op_status(e);
-            (st, msg, None)
-        })?;
+    let has_copper_zones = export::has_copper_zones(&root);
     let mut export_child = None;
     let export_board_bytes: &[u8] = if has_copper_zones {
         let drc_pro_bytes = prepare_drc_pro_bytes(admitted.project_bytes.as_deref())
@@ -3402,7 +3410,7 @@ fn run_rust_export(
         &admitted.source_bytes
     };
 
-    let mut exp = match export::export_snapshot_from_bytes(
+    let mut exp = match export::export_with_original(
         export_board_bytes,
         admitted.project_bytes.as_deref(),
         admitted.dru_bytes.as_deref(),
@@ -3410,6 +3418,7 @@ fn run_rust_export(
             max_expansions: config.max_expansions,
             zones_refilled: has_copper_zones,
         },
+        Some(&root),
     ) {
         Ok(res) => res,
         Err(FormatError::Fallback(reason, detail)) => {
@@ -3421,13 +3430,6 @@ fn run_rust_export(
         }
     };
     exp.input.source_id = admitted.source_sha256.clone();
-    if has_copper_zones {
-        exp.input.stackup =
-            export::parse_stackup_from_bytes(&admitted.source_bytes).map_err(|e| {
-                let (st, msg) = format_error_to_op_status(e);
-                (st, msg, export_child.clone())
-            })?;
-    }
     apply_rules_and_limits_to_input(
         &mut exp.input,
         admitted.rules_bytes.as_deref(),
@@ -3498,6 +3500,8 @@ struct PourFactsReport {
     failures: Vec<PourFactsFailure>,
 }
 
+mod pour;
+
 fn run_pour_facts_check(
     config: &OperationConfig,
     bridge_path: &Path,
@@ -3506,30 +3510,27 @@ fn run_pour_facts_check(
     output_path: &Path,
     deadline: Instant,
     stage_lease: Option<&std::process::ChildStdin>,
+    prepared: &mut Option<pour::Prepared<'_>>,
 ) -> Result<ChildProcessRecord, (OperationStatus, String, Option<ChildProcessRecord>)> {
-    let mut args: Vec<OsString> = vec![
-        "-B".into(),
-        bridge_path.as_os_str().to_os_string(),
-        "pour-facts".into(),
-        before_board.as_os_str().to_os_string(),
-        candidate_board.as_os_str().to_os_string(),
-        output_path.as_os_str().to_os_string(),
-    ];
-    if let Some(pct) = config.pour_area_loss {
-        args.push("--pour-area-loss".into());
-        args.push(format!("{pct}").into());
-    }
-    if let Some(min_spokes) = config.pour_min_spokes {
-        args.push("--pour-min-spokes".into());
-        args.push(min_spokes.to_string().into());
-    }
-    let outcome = run_bounded_child(
-        &config.python,
-        &args,
-        deadline,
-        config.max_child_output_bytes,
-        stage_lease,
-    );
+    let (outcome, output_path) = if let Some(worker) = prepared.take() {
+        worker.finish(before_board, candidate_board)?
+    } else {
+        let args = pour::args(
+            config,
+            bridge_path,
+            before_board,
+            candidate_board,
+            output_path,
+        );
+        let outcome = run_bounded_child(
+            &config.python,
+            &args,
+            deadline,
+            config.max_child_output_bytes,
+            stage_lease,
+        );
+        (outcome, output_path.to_path_buf())
+    };
     if outcome.spawn_error.is_some()
         || outcome.record.timed_out
         || outcome.record.cancelled
@@ -3540,8 +3541,8 @@ fn run_pour_facts_check(
         let (st, msg) = parse_child_failure(&outcome, "pour_integrity");
         return Err((st, msg, Some(outcome.record)));
     }
-    let bytes =
-        read_bounded_regular(output_path, MAX_REQUEST_BYTES, "pour-facts report").map_err(|e| {
+    let bytes = read_bounded_regular(&output_path, MAX_REQUEST_BYTES, "pour-facts report")
+        .map_err(|e| {
             (
                 OperationStatus::ChildProcessError,
                 e.into_status().1,
@@ -3661,6 +3662,7 @@ fn try_adopt_portfolio_alternate(
     drc_pro_bytes: Option<&[u8]>,
     published_table: Option<&[u8]>,
     before_ref: &SavedBeforeDrc,
+    prepared: &mut Option<pour::Prepared<'_>>,
     alternates: &[(String, Output)],
     better_than: Option<(usize, u128)>,
     route_output: &mut Output,
@@ -3679,221 +3681,290 @@ fn try_adopt_portfolio_alternate(
     let pub_dir = parent_dir_or_dot(&config.output);
     let partial_net_filter = !config.routing_options.net_filters.is_empty();
 
-    for (alt_idx, (alt_name, alt_out)) in alternates.iter().enumerate() {
-        if let Some(limit) = better_than {
-            let alt_metric = (
-                alt_out.added_vias.len(),
-                crate::generated_track_length_nm(alt_out),
-            );
-            if alt_metric >= limit {
-                continue;
-            }
+    struct Checked {
+        started: Instant,
+        alt_dir: PathBuf,
+        temporary: PathBuf,
+        centering_shift: [i64; 2],
+        saved_candidate_bytes: Vec<u8>,
+        after_report: apply::DrcReport,
+        after_child: ChildProcessRecord,
+    }
+    let check = |alt_idx: usize,
+                 sub_attempt: usize,
+                 cand_out: &Output|
+     -> Result<Option<Checked>, (OperationStatus, String)> {
+        check_cancel_or_deadline(deadline)?;
+        let t_alt = Instant::now();
+        if export::verify_added_copper_sizes(
+            rules_input,
+            eff_rules,
+            &cand_out.added_tracks,
+            &cand_out.added_vias,
+            &cand_out.diff_pairs,
+        )
+        .is_err()
+        {
+            return Ok(None);
         }
-        let mut cand_out = alt_out.clone();
-        let mut request_alt_refill = better_than.is_none() && has_copper_zones;
-        for sub_attempt in 0..2usize {
-            check_cancel_or_deadline(deadline)?;
-            let t_alt = Instant::now();
-            if export::verify_added_copper_sizes(
-                rules_input,
-                eff_rules,
-                &cand_out.added_tracks,
-                &cand_out.added_vias,
-                &cand_out.diff_pairs,
-            )
-            .is_err()
-            {
-                break;
-            }
-            let Ok(applied) =
-                apply::apply_edits_to_pcb_bytes(&admitted.source_bytes, &cand_out, request_bytes)
+        let Ok(applied) =
+            apply::apply_edits_to_pcb_bytes(&admitted.source_bytes, cand_out, request_bytes)
+        else {
+            return Ok(None);
+        };
+        let alt_dir = staging_dir.join(format!("apply-validate-alt-{alt_idx}-{sub_attempt}"));
+        let after_dir = alt_dir.join("after");
+        if fs::create_dir_all(&after_dir).is_err() {
+            return Ok(None);
+        }
+        let temporary = after_dir.join(dest_name);
+        if write_file_create_new(&temporary, &applied.bytes, 0o644).is_err() {
+            return Ok(None);
+        }
+        let after_fp = match published_table {
+            Some(pub_tbl) => match relocated_footprint_table(pub_tbl, pub_dir, Some(&after_dir)) {
+                Ok(b) => Some(b),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
+        if write_drc_sidecars(
+            &temporary,
+            drc_pro_bytes,
+            admitted.dru_bytes.as_deref(),
+            after_fp.as_deref(),
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let (after_report, after_child) = match run_kicad_cli_drc(
+            &temporary,
+            &after_dir.join("after-drc.json"),
+            needs_refill,
+            needs_refill,
+            deadline,
+            config.max_child_output_bytes,
+            stage_lease,
+        ) {
+            Ok(r) => r,
+            Err((
+                st @ (OperationStatus::Cancelled | OperationStatus::OperationTimeout),
+                msg,
+                _,
+            )) => return Err((st, msg)),
+            Err(_) => return Ok(None),
+        };
+        let saved_candidate_bytes = if needs_refill {
+            let Ok(b) =
+                read_bounded_regular(&temporary, MAX_CANDIDATE_BYTES, "refilled alternate board")
             else {
-                break;
+                return Ok(None);
             };
-            let alt_dir = staging_dir.join(format!("apply-validate-alt-{alt_idx}-{sub_attempt}"));
-            let after_dir = alt_dir.join("after");
-            if fs::create_dir_all(&after_dir).is_err() {
-                break;
+            if let Some(sel_names) = selected_names {
+                if !matches!(
+                    detect_unselected_teardrop_nets(&b, sel_names),
+                    Ok(ref outside) if outside.is_empty()
+                ) {
+                    return Ok(None);
+                }
             }
-            let temporary = after_dir.join(dest_name);
-            if write_file_create_new(&temporary, &applied.bytes, 0o644).is_err() {
-                break;
+            b
+        } else {
+            applied.bytes
+        };
+
+        Ok(Some(Checked {
+            started: t_alt,
+            alt_dir,
+            temporary,
+            centering_shift: applied.centering_shift,
+            saved_candidate_bytes,
+            after_report,
+            after_child,
+        }))
+    };
+
+    // Independent first attempts use disjoint directories and the same
+    // immutable reference. Bound the number of simultaneous KiCad processes
+    // and consume results in portfolio order, regardless of completion order.
+    // Repairs and publication remain ordered, including any pour comparison.
+    let eligible: Vec<_> = alternates
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, out))| {
+            better_than.is_none_or(|limit| {
+                (out.added_vias.len(), crate::generated_track_length_nm(out)) < limit
+            })
+        })
+        .collect();
+    for batch in eligible.chunks(config.threads.clamp(1, 3)) {
+        let attempts = thread::scope(|scope| {
+            let rest: Vec<_> = batch[1..]
+                .iter()
+                .map(|&(i, (_, out))| {
+                    let run = &check;
+                    thread::Builder::new().spawn_scoped(scope, move || run(i, 0, out))
+                })
+                .collect();
+            let (i, (_, out)) = batch[0];
+            let mut results = vec![check(i, 0, out)];
+            for (child, &(i, (_, out))) in rest.into_iter().zip(&batch[1..]) {
+                results.push(match child {
+                    Ok(h) => h.join().unwrap_or_else(|_| {
+                        Err((
+                            OperationStatus::InternalError,
+                            "alternate DRC worker panicked".into(),
+                        ))
+                    }),
+                    Err(_) => check(i, 0, out),
+                });
             }
-            let after_fp = match published_table {
-                Some(pub_tbl) => {
-                    match relocated_footprint_table(pub_tbl, pub_dir, Some(&after_dir)) {
-                        Ok(b) => Some(b),
+            results
+        });
+        for (&(alt_idx, (alt_name, alt_out)), first) in batch.iter().zip(attempts) {
+            let mut cand_out = alt_out.clone();
+            let mut request_alt_refill = better_than.is_none() && has_copper_zones;
+            let mut first = Some(first);
+            for sub_attempt in 0..2usize {
+                check_cancel_or_deadline(deadline)?;
+                let attempt = first
+                    .take()
+                    .unwrap_or_else(|| check(alt_idx, sub_attempt, &cand_out))?;
+                let Some(Checked {
+                    started: t_alt,
+                    alt_dir,
+                    temporary,
+                    centering_shift,
+                    saved_candidate_bytes,
+                    after_report,
+                    after_child,
+                }) = attempt
+                else {
+                    break;
+                };
+                let introduced = apply::diff_violations(&before_ref.report, &after_report);
+                let Ok(after_opens) = apply::extract_unconnected_pairs(&after_report) else {
+                    break;
+                };
+                let conn_res = export::verify_saved_connectivity(
+                    &before_ref.board_bytes,
+                    &saved_candidate_bytes,
+                    &before_opens,
+                    &after_opens,
+                    selected_names,
+                );
+                let is_selected_open = matches!(
+                    &conn_res,
+                    Err(FormatError::NativeValidation(m))
+                        if m.contains("still has ") || m.contains("still reports open connections on selected nets")
+                );
+                // A rejected alternate has its own native grade. Preserve the
+                // evidence before cleanup, including attempts that enter repair.
+                if !introduced.is_empty() || conn_res.is_err() {
+                    push_failed_phase(
+                        result,
+                        "native_alternate_drc",
+                        t_alt.elapsed(),
+                        format!(
+                            "{alt_name} attempt {sub_attempt}, {}",
+                            refill::diagnostic(&introduced, after_report.unconnected_items.len())
+                        ),
+                        None,
+                    );
+                }
+                if request_alt_refill
+                    && ((is_selected_open && !after_report.unconnected_items.is_empty())
+                        || (conn_res.is_ok() && !introduced.is_empty()))
+                {
+                    if let Ok(Some(measured)) = build_refilled_copper(
+                        &saved_candidate_bytes,
+                        centering_shift,
+                        &introduced,
+                        &after_report.unconnected_items,
+                    ) {
+                        let t_rep = Instant::now();
+                        if refill::repair_with_threads(
+                            parsed_input.clone(),
+                            measured,
+                            &mut cand_out,
+                            route_control(deadline),
+                            config.threads,
+                        )
+                        .is_ok()
+                        {
+                            result.phases.push(PhaseRecord {
+                                phase: "rust_refill_repair".into(),
+                                status: "ok".into(),
+                                elapsed_ms: t_rep.elapsed().as_millis() as u64,
+                                detail: Some(format!("repaired portfolio alternate {alt_name}")),
+                                child: None,
+                            });
+                            request_alt_refill = false;
+                            continue;
+                        }
+                    }
+                }
+                if !introduced.is_empty() || conn_res.is_err() {
+                    break;
+                }
+                let unconnected_bad = if partial_net_filter {
+                    after_report.unconnected_items.len() > before_ref.report.unconnected_items.len()
+                } else {
+                    !after_report.unconnected_items.is_empty()
+                };
+                if unconnected_bad {
+                    break;
+                }
+                if has_copper_zones {
+                    match run_pour_facts_check(
+                        config,
+                        &admitted.bridge_path,
+                        &before_ref.board_path,
+                        &temporary,
+                        &alt_dir.join("pour-facts.json"),
+                        deadline,
+                        stage_lease,
+                        prepared,
+                    ) {
+                        Ok(_) => {}
+                        Err((
+                            st @ (OperationStatus::Cancelled | OperationStatus::OperationTimeout),
+                            msg,
+                            _,
+                        )) => return Err((st, msg)),
                         Err(_) => break,
                     }
                 }
-                None => None,
-            };
-            if write_drc_sidecars(
-                &temporary,
-                drc_pro_bytes,
-                admitted.dru_bytes.as_deref(),
-                after_fp.as_deref(),
-            )
-            .is_err()
-            {
-                break;
-            }
-            let (after_report, after_child) = match run_kicad_cli_drc(
-                &temporary,
-                &after_dir.join("after-drc.json"),
-                needs_refill,
-                needs_refill,
-                deadline,
-                config.max_child_output_bytes,
-                stage_lease,
-            ) {
-                Ok(r) => r,
-                Err((
-                    st @ (OperationStatus::Cancelled | OperationStatus::OperationTimeout),
-                    msg,
-                    _,
-                )) => return Err((st, msg)),
-                Err(_) => break,
-            };
-            let saved_candidate_bytes = if needs_refill {
-                let Ok(b) = read_bounded_regular(
-                    &temporary,
-                    MAX_CANDIDATE_BYTES,
-                    "refilled alternate board",
-                ) else {
-                    break;
-                };
-                if let Some(sel_names) = selected_names {
-                    if !matches!(
-                        detect_unselected_teardrop_nets(&b, sel_names),
-                        Ok(ref outside) if outside.is_empty()
-                    ) {
-                        break;
-                    }
+                *route_output = cand_out;
+                result.winning_arm = Some(alt_name.clone());
+                result.routing = Some(summarize_routing(route_output));
+                if let Ok(plan_bytes) = serde_json::to_vec(route_output) {
+                    let _ = fs::write(staged_plan, plan_bytes);
                 }
-                b
-            } else {
-                applied.bytes
-            };
-            let introduced = apply::diff_violations(&before_ref.report, &after_report);
-            let Ok(after_opens) = apply::extract_unconnected_pairs(&after_report) else {
-                break;
-            };
-            let conn_res = export::verify_saved_connectivity(
-                &before_ref.board_bytes,
-                &saved_candidate_bytes,
-                &before_opens,
-                &after_opens,
-                selected_names,
-            );
-            let is_selected_open = matches!(
-                &conn_res,
-                Err(FormatError::NativeValidation(m))
-                    if m.contains("still has ") || m.contains("still reports open connections on selected nets")
-            );
-            // A rejected alternate has its own native grade. Preserve the
-            // evidence before cleanup, including attempts that enter repair.
-            if !introduced.is_empty() || conn_res.is_err() {
-                push_failed_phase(
-                    result,
-                    "native_alternate_drc",
-                    t_alt.elapsed(),
-                    format!(
-                        "{alt_name} attempt {sub_attempt}, {}",
-                        refill::diagnostic(&introduced, after_report.unconnected_items.len())
-                    ),
-                    None,
-                );
+                result.phases.push(PhaseRecord {
+                    phase: "native_apply_validate".to_owned(),
+                    status: "ok".to_owned(),
+                    elapsed_ms: t_alt.elapsed().as_millis() as u64,
+                    detail: Some(format!("selected portfolio alternate {alt_name}")),
+                    child: Some(after_child),
+                });
+                return Ok(Some(saved_candidate_bytes));
             }
-            if request_alt_refill
-                && ((is_selected_open && !after_report.unconnected_items.is_empty())
-                    || (conn_res.is_ok() && !introduced.is_empty()))
-            {
-                if let Ok(Some(measured)) = build_refilled_copper(
-                    &saved_candidate_bytes,
-                    applied.centering_shift,
-                    &introduced,
-                    &after_report.unconnected_items,
-                ) {
-                    let t_rep = Instant::now();
-                    if refill::repair_with_threads(
-                        parsed_input.clone(),
-                        measured,
-                        &mut cand_out,
-                        route_control(deadline),
-                        config.threads,
-                    )
-                    .is_ok()
-                    {
-                        result.phases.push(PhaseRecord {
-                            phase: "rust_refill_repair".into(),
-                            status: "ok".into(),
-                            elapsed_ms: t_rep.elapsed().as_millis() as u64,
-                            detail: Some(format!("repaired portfolio alternate {alt_name}")),
-                            child: None,
-                        });
-                        request_alt_refill = false;
-                        continue;
-                    }
-                }
-            }
-            if !introduced.is_empty() || conn_res.is_err() {
-                break;
-            }
-            let unconnected_bad = if partial_net_filter {
-                after_report.unconnected_items.len() > before_ref.report.unconnected_items.len()
-            } else {
-                !after_report.unconnected_items.is_empty()
-            };
-            if unconnected_bad {
-                break;
-            }
-            if has_copper_zones {
-                match run_pour_facts_check(
-                    config,
-                    &admitted.bridge_path,
-                    &before_ref.board_path,
-                    &temporary,
-                    &alt_dir.join("pour-facts.json"),
-                    deadline,
-                    stage_lease,
-                ) {
-                    Ok(_) => {}
-                    Err((
-                        st @ (OperationStatus::Cancelled | OperationStatus::OperationTimeout),
-                        msg,
-                        _,
-                    )) => return Err((st, msg)),
-                    Err(_) => break,
-                }
-            }
-            *route_output = cand_out;
-            result.winning_arm = Some(alt_name.clone());
-            result.routing = Some(summarize_routing(route_output));
-            if let Ok(plan_bytes) = serde_json::to_vec(route_output) {
-                let _ = fs::write(staged_plan, plan_bytes);
-            }
-            result.phases.push(PhaseRecord {
-                phase: "native_apply_validate".to_owned(),
-                status: "ok".to_owned(),
-                elapsed_ms: t_alt.elapsed().as_millis() as u64,
-                detail: Some(format!("selected portfolio alternate {alt_name}")),
-                child: Some(after_child),
-            });
-            return Ok(Some(saved_candidate_bytes));
         }
     }
     Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_rust_apply_validate(
+fn run_rust_apply_validate<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
     config: &OperationConfig,
     op_id: &str,
     admitted: &AdmittedInputs,
     staging_dir: &Path,
     deadline: Instant,
-    stage_lease: Option<&std::process::ChildStdin>,
+    stage_lease: Option<&'scope std::process::ChildStdin>,
     request_bytes: &[u8],
     req_sha: &str,
     published_table: Option<&[u8]>,
@@ -4059,6 +4130,7 @@ fn run_rust_apply_validate(
 
     let mut request_refill = has_copper_zones;
     let mut attempt = 0usize;
+    let mut prepared = None;
     loop {
         let t_apply = Instant::now();
         if let Err((st, msg)) = check_cancel_or_deadline(deadline) {
@@ -4163,6 +4235,33 @@ fn run_rust_apply_validate(
         let after_report_path = after_dir.join("after-drc.json");
         let need_before = saved_before_drc.is_none();
         let before_dir = attempt_dir.join("before");
+        if attempt == 0 && has_copper_zones && config.threads >= 2 {
+            let before_path = saved_before_drc.as_ref().map_or_else(
+                || {
+                    before_dir.join(
+                        admitted
+                            .source_path
+                            .file_name()
+                            .unwrap_or_else(|| OsStr::new("source.kicad_pcb")),
+                    )
+                },
+                |saved| saved.board_path.clone(),
+            );
+            prepared = pour::Prepared::start(
+                scope,
+                config,
+                &admitted.bridge_path,
+                before_path,
+                staging_dir,
+                deadline,
+                stage_lease,
+            );
+            if !need_before {
+                if let Some(worker) = &mut prepared {
+                    worker.ready();
+                }
+            }
+        }
         let run_parallel = config.threads >= 2
             && (u8::from(need_before) + 1 + u8::from(probe_setup.is_some())) >= 2;
 
@@ -4265,7 +4364,12 @@ fn run_rust_apply_validate(
 
         if let Some(res) = before_res {
             match res {
-                Ok(saved) => *saved_before_drc = Some(saved),
+                Ok(saved) => {
+                    *saved_before_drc = Some(saved);
+                    if let Some(worker) = &mut prepared {
+                        worker.ready();
+                    }
+                }
                 Err((st, msg, child)) => return fail(result, t_apply, st, msg, child),
             }
         }
@@ -4410,6 +4514,7 @@ fn run_rust_apply_validate(
                         drc_pro_bytes.as_deref(),
                         published_table,
                         before_ref,
+                        &mut prepared,
                         alternates,
                         None,
                         route_output,
@@ -4465,6 +4570,7 @@ fn run_rust_apply_validate(
                     drc_pro_bytes.as_deref(),
                     published_table,
                     before_ref,
+                    &mut prepared,
                     alternates,
                     Some(repaired_metric),
                     route_output,
@@ -4513,6 +4619,7 @@ fn run_rust_apply_validate(
                         &pour_report_path,
                         deadline,
                         stage_lease,
+                        &mut prepared,
                     )
                     .err()
                     .map(|(st, msg, child)| (st, msg, child.or_else(|| Some(after_child.clone()))))
@@ -4549,6 +4656,7 @@ fn run_rust_apply_validate(
                     drc_pro_bytes.as_deref(),
                     published_table,
                     before_ref,
+                    &mut prepared,
                     alternates,
                     None,
                     route_output,
@@ -4866,6 +4974,7 @@ fn execute_staged_phases(
                     &config.python,
                     config.max_child_output_bytes,
                     stage_lease,
+                    &mut saved_before_drc,
                 )),
             },
             deadline,
@@ -4914,6 +5023,7 @@ fn execute_staged_phases(
                 &config.python,
                 config.max_child_output_bytes,
                 stage_lease,
+                &mut saved_before_drc,
             )),
         },
         deadline,
@@ -4995,22 +5105,25 @@ fn execute_phase5_and_publish(
     }
     let candidate_bytes = if use_rust_apply {
         result.apply_backend = Some("rust".to_owned());
-        run_rust_apply_validate(
-            config,
-            op_id,
-            admitted,
-            staging_dir,
-            deadline,
-            stage_lease,
-            request_bytes,
-            req_sha,
-            published_table.as_deref(),
-            route_output,
-            alternates,
-            &staged_plan,
-            saved_before_drc,
-            result,
-        )?
+        thread::scope(|scope| {
+            run_rust_apply_validate(
+                scope,
+                config,
+                op_id,
+                admitted,
+                staging_dir,
+                deadline,
+                stage_lease,
+                request_bytes,
+                req_sha,
+                published_table.as_deref(),
+                route_output,
+                alternates,
+                &staged_plan,
+                saved_before_drc,
+                result,
+            )
+        })?
     } else {
         result.apply_backend = Some("python".to_owned());
         let drc_timeout_secs = ((remaining_ms as f64) / 1000.0).max(0.05);

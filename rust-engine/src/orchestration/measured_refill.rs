@@ -35,6 +35,7 @@ pub(super) fn initial(
     deadline: Instant,
     output_limit: usize,
     lease: Option<&std::process::ChildStdin>,
+    before: &mut Option<SavedBeforeDrc>,
     result: &mut OperationResult,
 ) -> Result<Option<Measured>, OpError> {
     let Ok(original) = serde_json::from_slice::<Input>(bytes) else {
@@ -65,17 +66,25 @@ pub(super) fn initial(
     request.max_expansions = request.max_expansions.min(DEFAULT_MAX_EXPANSIONS);
     request.limits.max_work = request.limits.max_work.min(Limits::default().max_work);
     let mut tried = BTreeSet::new();
-    let baseline = prepare_before_drc_in_dir(
-        &stage.join("measured-original"),
-        admitted,
-        project.as_deref(),
-        true,
-        false,
-        deadline,
-        output_limit,
-        lease,
-    )
-    .map_err(|(s, m, _)| (s, m))?;
+    // Export, measured routing and publication use the same admitted source,
+    // cleared DRC exclusions and native refill. Retain this operation's saved
+    // reference only. Every new copper proposal still gets its own report.
+    if before.is_none() {
+        *before = Some(
+            prepare_before_drc_in_dir(
+                &stage.join("measured-original"),
+                admitted,
+                project.as_deref(),
+                true,
+                true,
+                deadline,
+                output_limit,
+                lease,
+            )
+            .map_err(|(s, m, _)| (s, m))?,
+        );
+    }
+    let baseline = before.as_ref().expect("measured reference was prepared");
     let mut best = None;
     let mut previous = BTreeMap::<u32, usize>::new();
     let mut selected = None;
