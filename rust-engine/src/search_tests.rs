@@ -6176,13 +6176,14 @@ fn cross_layer_branches_use_only_terminated_tracks_and_exact_intersections() {
                 source.push(Copper::Pad(&second));
             }
             let mut taps = Vec::new();
+            let work = WorkBudget::new(Limits::default());
             trace_taps(
                 &trunk,
-                &source,
+                &mut source_contacts::SourceContacts::new(&source, &stack, &work),
                 &groups,
                 &stack,
                 2,
-                &WorkBudget::new(Limits::default()),
+                &work,
                 &mut None,
                 &mut taps,
             )
@@ -7534,6 +7535,88 @@ fn cached_origin_probes_match_full_copper_scans_at_every_work_boundary() {
                         let got = contacts.via(&v, layer).map_err(|e| e.status);
                         assert_eq!((got, work.used()), (want, reference.used()));
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_endpoints_preserve_identity_and_partial_work_across_probes() {
+    use source_contacts::SourceContacts;
+    const TILE: i64 = 1 << 22;
+    let layers = ["F.Cu".to_owned(), "B.Cu".to_owned()];
+    let mut pads: Vec<_> = (0..65)
+        .map(|i| {
+            pad(
+                i,
+                1,
+                [i as i64 * TILE, 3 * TILE],
+                Shape::Circle { radius_nm: 200_000 },
+            )
+        })
+        .collect();
+    let start = [-TILE, 0];
+    let end = [TILE * 9, 0];
+    pads[2].at = end;
+    pads[2].layers = vec![layers[1].clone()];
+    pads[52].at = start;
+    pads[60].at = end;
+    pads[60].shape = Shape::Union {
+        shapes: vec![
+            Shape::Circle { radius_nm: 100 },
+            Shape::Circle { radius_nm: 200_000 },
+        ],
+    };
+    for (width, layer, attach, overlap) in [
+        (120_000, "F.Cu", true, false),
+        (120_000, "F.Cu", false, false),
+        (120_000, "F.Cu", false, true),
+        (TILE / 4 + 1, "F.Cu", true, false),
+        (120_000, "Missing", true, false),
+    ] {
+        let mut original = track(80, 1, start, end, width);
+        original.layer = layer.to_owned();
+        let copy = original.clone();
+        let mut source: Vec<_> = pads.iter().map(Copper::Pad).collect();
+        if !attach {
+            source.remove(60);
+        }
+        source.insert(7, Copper::Track(&original));
+        source.insert(37, Copper::Track(&original));
+        if overlap {
+            source.insert(51, Copper::Track(&copy));
+        }
+        for max_search_entries in [source.len() - 1, source.len(), 9 * source.len()] {
+            for max_work in 0..=600 {
+                let limits = Limits {
+                    max_work,
+                    max_search_entries,
+                    ..Limits::default()
+                };
+                let work = WorkBudget::new(limits);
+                let reference = WorkBudget::new(limits);
+                let mut contacts = SourceContacts::new(&source, &layers, &work);
+                for _ in 0..2 {
+                    let want = trace_ends_connected(&original, &source, &layers, &reference)
+                        .map_err(|e| e.status);
+                    let got = contacts.ends_connected(&original).map_err(|e| e.status);
+                    assert_eq!((got, work.used()), (want, reference.used()));
+                    // A normal origin probe must still see the excluded trace.
+                    let probe = track(81, 1, [0, 0], [0, 0], 10);
+                    let want = (|| -> Result<bool, Failure> {
+                        for &c in &source {
+                            if c.touches_route(&probe, &layers, &reference)? {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    })()
+                    .map_err(|e| e.status);
+                    let got = contacts
+                        .track(&probe, 0, PadContact::Landing)
+                        .map_err(|e| e.status);
+                    assert_eq!((got, work.used()), (want, reference.used()));
                 }
             }
         }

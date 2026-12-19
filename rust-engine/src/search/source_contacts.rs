@@ -118,9 +118,45 @@ impl<'a> SourceContacts<'a> {
         &self.items[i]
     }
     pub fn track(&mut self, t: &Track, layer: usize, mode: PadContact) -> Result<bool, Failure> {
+        self.probe(t, layer, mode, None)
+    }
+
+    /// Branching from the middle of a track whose far end is open
+    /// can leave a native dangling stub. Test each end against the
+    /// other copper, in the same order as the ordinary scan.
+    pub fn ends_connected(&mut self, track: &Track) -> Result<bool, Failure> {
+        let Some(layer) = self
+            .stackup
+            .iter()
+            .position(|name| name == &track.layer)
+            .filter(|_| self.indexed)
+        else {
+            return super::trace_ends_connected(track, self.source, self.stackup, self.work);
+        };
+        let mut probe = track.clone();
+        for end in [track.start, track.end] {
+            probe.start = end;
+            probe.end = end;
+            if !self.probe(&probe, layer, PadContact::Landing, Some(track))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    #[inline]
+    fn probe(
+        &mut self,
+        t: &Track,
+        layer: usize,
+        mode: PadContact,
+        exclude: Option<&Track>,
+    ) -> Result<bool, Failure> {
         debug_assert_eq!(t.start, t.end);
         debug_assert_eq!(self.stackup[layer], t.layer);
+        let same = |s: Copper| matches!((exclude, s), (Some(original), Copper::Track(track)) if std::ptr::eq(track, original));
         if !self.indexed {
+            debug_assert!(exclude.is_none());
             for &s in self.source {
                 if s.route_contact(t, self.stackup, self.work, mode)? {
                     return Ok(true);
@@ -131,17 +167,31 @@ impl<'a> SourceContacts<'a> {
         let r = (t.width_nm + 1) / 2;
         let mut start = 0;
         if let Some(grid) = self.grid.as_ref().filter(|_| r <= HALO) {
+            // Endpoint checks charge once to inspect identity and once
+            // per primitive. The original track contains the endpoint,
+            // so every occurrence is in the tile or the wide list.
+            let units = 1 + u64::from(exclude.is_some());
             for i in grid.candidates(t.start) {
-                self.work.charge_each((i + 1 - start) as u64)?;
+                let skip = same(self.source[i]);
+                self.work
+                    .charge_each((i + 1 - start) as u64 * units - u64::from(skip))?;
                 start = i + 1;
-                if self.items[i].track(self.source[i], t, layer, r, mode) {
+                if !skip && self.items[i].track(self.source[i], t, layer, r, mode) {
                     return Ok(true);
                 }
             }
-            self.work.charge_each((grid.indexed - start) as u64)?;
+            self.work
+                .charge_each((grid.indexed - start) as u64 * units)?;
             start = grid.indexed;
         }
         for (i, &s) in self.source.iter().enumerate().skip(start) {
+            if exclude.is_some() {
+                self.work.charge(1)?;
+                if same(s) {
+                    self.entry(i);
+                    continue;
+                }
+            }
             self.work.charge(s.primitive_count())?;
             if self.entry(i).track(s, t, layer, r, mode) {
                 return Ok(true);

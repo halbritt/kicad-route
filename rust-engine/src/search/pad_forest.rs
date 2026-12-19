@@ -95,12 +95,14 @@ pub(super) fn between(
     for group in groups {
         preconnected |= group.len() > 1;
         work.charge(group.len() as u64)?;
+        let mut contacts =
+            super::source_contacts::SourceContacts::new(group, engine.all_layers_slice(), work);
         for item in group {
             match item {
                 Copper::Pad(_) => pad_count += 1,
                 Copper::Via(_) => {}
                 Copper::Track(t) => {
-                    if !super::trace_ends_connected(t, group, engine.all_layers_slice(), work)? {
+                    if !contacts.ends_connected(t)? {
                         return Ok(None);
                     }
                 }

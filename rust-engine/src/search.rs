@@ -1051,7 +1051,7 @@ fn path_lands_on<'a>(
 #[allow(clippy::too_many_arguments)]
 fn trace_taps(
     track: &Track,
-    source: &[Copper<'_>],
+    contacts: &mut source_contacts::SourceContacts<'_>,
     targets: &[Vec<Copper<'_>>],
     stackup: &[String],
     mask: u32,
@@ -1071,7 +1071,7 @@ fn trace_taps(
                 if a.min(b) < at
                     && at < a.max(b)
                     && (terminal.layer_mask(stackup) & mask != 0
-                        || trace_ends_connected(track, source, stackup, work)?)
+                        || contacts.ends_connected(track)?)
                 {
                     let mut point = track.start;
                     point[axis] = at;
@@ -1104,7 +1104,7 @@ fn trace_taps(
                 continue;
             }
             if !connected {
-                if !trace_ends_connected(track, source, stackup, work)? {
+                if !contacts.ends_connected(track)? {
                     return Ok(());
                 }
                 connected = true;
@@ -1227,7 +1227,7 @@ fn component_starts(
             if let Copper::Track(t) = c {
                 trace_taps(
                     t,
-                    source,
+                    &mut contacts,
                     targets,
                     stackup,
                     c_mask,
