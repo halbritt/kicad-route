@@ -121,16 +121,27 @@ IDs, geometry or routing costs. Under `--bridge-mode auto` (the default on
 bridge (`kicad_format`) for `export` and `apply` directly, running `before`,
 `after`, and `.kicad_dru` probe `kicad-cli pcb drc` checks concurrently when
 `--threads` is 2 or more (`--threads <N|auto>`, or `AGENT_EE_ROUTER_THREADS`).
-Boards with C++-only export constructs (visible copper/mask text, legacy
-`(module ...)` footprints, graphic/footprint/complex `Edge.Cuts`) fall back to
+The Rust exporter recognizes rectangular outlines with four tangent
+quarter-circle corners when it can reproduce KiCad's center grid and
+tessellation. Boards with C++-only export constructs (visible copper/mask text,
+legacy `(module ...)` footprints, or unsupported `Edge.Cuts`) fall back to
 `tools/rust_engine_kicad.py export` only (`export_backend: "python"`), while
 `apply` still executes in Rust (`apply_backend: "rust"`). `--bridge-mode rust`
 rejects fallback-only exports with exit 2 (`unsupported`), and
 `--bridge-mode python` (or non-stock `--native-bridge` scripts) delegates to the
-Python bridge. When a board contains copper zones, Rust `apply` runs a single
-bounded `tools/rust_engine_kicad.py pour-facts` check across the refilled before
-and candidate boards; boards without copper zones run zero Python calls during
-`apply`. Applying a plan independently validates the saved native board before
+Python bridge.
+
+For copper zones, the Rust path keeps the source DRC and refilled board from
+export. If the stock bridge needs Python before that check, a second thread
+can run the source check in a separate staging directory during Python export.
+The operation reports this overlapping check as `native_reference_drc`. An
+export error cancels the concurrent check. A failed check prevents publication.
+With two or more threads the bounded `pour-facts` worker can begin reading the
+source refill during routing. It compares the source and candidate only after
+KiCad refills the candidate. Boards without copper zones need no Python
+pour check. Overlapping phase times can sum to more than elapsed wall time.
+
+Applying a plan independently validates the saved native board before
 publishing it. New tracks and vias must belong to the nets selected by the
 retained request, and any reported pair or bus must stay inside that selection.
 For a partial route, each selected net must have all its terminal pads

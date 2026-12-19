@@ -5767,6 +5767,95 @@ def test_route_native_decoupled_python_export_rust_apply_on_copper_text(native_b
     assert out.exists()
 
 
+@pytest.fixture
+def zoned_text_source(native_board, tmp_path):
+    board = pcbnew.LoadBoard(str(native_board))
+    zone = pcbnew.ZONE(board)
+    zone.SetLayer(pcbnew.F_Cu)
+    zone.SetNet(next(n for n in board.GetNetsByNetcode().values() if n.GetNetname() == 'SIGNAL'))
+    _add_rect_outline(zone.Outline(), 16_000_000, 14_000_000, 19_000_000, 17_000_000)
+    board.Add(zone)
+    source = tmp_path / 'text-zone.kicad_pcb'
+    assert pcbnew.SaveBoard(str(source), board)
+    prefix, end = source.read_text().rsplit(')', 1)
+    # KiCad derives the individual glyph stroke IDs from the text UUID.
+    # An omitted UUID would get a different random value on every load.
+    source.write_text(prefix + '(gr_text "ABC" (at 10 2 0) (layer "F.Cu") '
+                      '(uuid "10000000-0000-4000-8000-000000000123") '
+                      '(effects (font (size 1 1) (thickness 0.15)))))' + end)
+    rules = tmp_path / 'rules.json'
+    rules.write_text(json.dumps(RULES))
+    return source, rules
+
+
+def test_zoned_fallback_reuses_a_separate_source_check(zoned_text_source, guarded_cli, tmp_path):
+    run, _ = guarded_cli
+    engine = _built_rust_engine(run)
+    source, rules = zoned_text_source
+    original = source.read_bytes()
+    hashes = set()
+    for threads in (1, 2):
+        destination = tmp_path / f'out-{threads}.kicad_pcb'
+        res = run([str(engine), 'route-native', str(source), str(destination),
+                   '--threads', str(threads), '--rules', str(rules)])
+        op = json.loads(res.stdout)
+        assert op['export_backend'] == 'python'
+        assert op['export_fallback_reason'] == 'copper_or_mask_text'
+        assert op['apply_backend'] == 'rust'
+        reference = [phase for phase in op['phases'] if phase['phase'] == 'native_reference_drc']
+        assert len(reference) == (1 if threads == 2 else 0)
+        if reference:
+            child = reference[0]['child']
+            assert child['exit_code'] == 0
+            assert {'--refill-zones', '--save-board', '--severity-all'} <= set(child['argv'])
+        assert destination.exists() and source.read_bytes() == original
+        hashes.add(op['request']['request_sha256'])
+    assert len(hashes) == 1
+
+
+@pytest.mark.parametrize('fail_export', [False, True])
+def test_zoned_fallback_child_failure_blocks_publication(
+        zoned_text_source, guarded_cli, tmp_path, fail_export):
+    run, _ = guarded_cli
+    engine = _built_rust_engine(run)
+    source, rules = zoned_text_source
+    destination = tmp_path / 'out.kicad_pcb'
+    # Only this child sees the failure fixture. In the exporter-failure
+    # case a rendezvous ensures the reference child is already running.
+    marker = tmp_path / 'reference.pid'
+    cli = tmp_path / 'kicad-cli'
+    cli.write_text(f'''#!/usr/bin/python3
+import os, pathlib, time
+pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))
+if {fail_export}:
+    time.sleep(60)
+raise SystemExit(73)
+''')
+    cli.chmod(0o700)
+    cmd = [str(engine), 'route-native', str(source), str(destination),
+           '--threads', '2', '--rules', str(rules), '--timeout-ms', '20000']
+    if fail_export:
+        exporter = tmp_path / 'export-failure'
+        exporter.write_text(f'''#!/usr/bin/python3
+import pathlib, time
+while not pathlib.Path({str(marker)!r}).exists():
+    time.sleep(0.01)
+raise SystemExit(75)
+''')
+        exporter.chmod(0o700)
+        cmd.extend(['--python', str(exporter)])
+    res = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}"),
+                         capture_output=True, text=True, timeout=35)
+    op = json.loads(res.stdout)
+    assert res.returncode != 0 and not destination.exists()
+    assert op['status'] == ('child_process_error' if fail_export else 'native_validation_failed')
+    failure = next(p for p in op['phases'] if p['status'] == 'failed')
+    assert failure['phase'] == ('native_export' if fail_export else 'native_reference_drc')
+    assert failure['child']['exit_code'] == (75 if fail_export else 73)
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)
+
+
 @pytest.mark.parametrize('payload', [b'', b'X', b'R', b'Rbad\0path', b'R' + b'x' * 65537],
                          ids=['eof', 'wrong-signal', 'no-candidate', 'nul', 'oversized'])
 def test_pour_worker_rejects_incomplete_parent_input(tmp_path, monkeypatch, payload):

@@ -48,6 +48,12 @@ board that was published. Read both the process exit code and the result. Run
 `route-native --help` on the executable for options covering rules, limits, pair
 routing and length matching.
 
+On boards with copper zones, the automatic bridge can overlap the source
+refill and DRC with Python export and begin extracting source pour contacts
+during search. This requires at least two threads. The source and candidate
+still pass through KiCad. Use the operation's total elapsed time when
+comparing runs because individual phases can overlap.
+
 If the source has a KiCad project or custom rule file, the router publishes
 each one beside the PCB under the output basename. For example,
 `routed.kicad_pcb` uses `routed.kicad_pro` and `routed.kicad_dru`.

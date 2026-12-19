@@ -1199,6 +1199,17 @@ struct ChildRunOutcome {
     console_tail: Option<String>,
 }
 
+impl ChildRunOutcome {
+    fn succeeded(&self) -> bool {
+        self.spawn_error.is_none()
+            && !self.record.timed_out
+            && !self.record.cancelled
+            && !self.output_exceeded
+            && self.record.signal.is_none()
+            && self.record.exit_code == Some(0)
+    }
+}
+
 fn run_bounded_child(
     program: &Path,
     args: &[OsString],
@@ -3100,8 +3111,8 @@ fn seed_kicad_config_dir(dst_root: &Path) {
 fn run_kicad_cli_drc(
     board_path: &Path,
     report_path: &Path,
-    refill_zones: bool,
-    save_board: bool,
+    refill_and_save: bool,
+    abandoned: Option<&AtomicBool>,
     deadline: Instant,
     max_child_output_bytes: usize,
     stage_lease: Option<&std::process::ChildStdin>,
@@ -3151,10 +3162,8 @@ fn run_kicad_cli_drc(
         "--units".into(),
         "mm".into(),
     ];
-    if refill_zones {
+    if refill_and_save {
         args.push("--refill-zones".into());
-    }
-    if save_board {
         args.push("--save-board".into());
     }
     args.push("--output".into());
@@ -3180,15 +3189,9 @@ fn run_kicad_cli_drc(
         stage_lease,
         &extra_env,
         Stdio::null(),
-        None,
+        abandoned,
     );
-    if outcome.spawn_error.is_some()
-        || outcome.record.timed_out
-        || outcome.record.cancelled
-        || outcome.output_exceeded
-        || outcome.record.signal.is_some()
-        || outcome.record.exit_code != Some(0)
-    {
+    if !outcome.succeeded() {
         let (st, msg) = parse_child_failure(&outcome, "native DRC");
         let mapped = match st {
             OperationStatus::Cancelled
@@ -3248,6 +3251,7 @@ enum RustExportOutcome {
     Fallback {
         reason: kicad_format::FallbackReason,
         detail: String,
+        has_copper_zones: bool,
     },
 }
 
@@ -3266,8 +3270,8 @@ fn prepare_before_drc_in_dir(
     before_dir: &Path,
     admitted: &AdmittedInputs,
     drc_pro_bytes: Option<&[u8]>,
-    refill_zones: bool,
-    save_board: bool,
+    refill_and_save: bool,
+    abandoned: Option<&AtomicBool>,
     deadline: Instant,
     max_child_output_bytes: usize,
     stage_lease: Option<&std::process::ChildStdin>,
@@ -3312,13 +3316,13 @@ fn prepare_before_drc_in_dir(
     let (report, child) = run_kicad_cli_drc(
         &before_board,
         &report_path,
-        refill_zones,
-        save_board,
+        refill_and_save,
+        abandoned,
         deadline,
         max_child_output_bytes,
         stage_lease,
     )?;
-    let board_bytes = if save_board {
+    let board_bytes = if refill_and_save {
         read_bounded_regular(&before_board, MAX_CANDIDATE_BYTES, "refilled source board").map_err(
             |e| {
                 let (st, msg) = e.into_status();
@@ -3363,9 +3367,11 @@ fn run_rust_export(
         },
     ) {
         return match err {
-            FormatError::Fallback(reason, detail) => {
-                Ok(RustExportOutcome::Fallback { reason, detail })
-            }
+            FormatError::Fallback(reason, detail) => Ok(RustExportOutcome::Fallback {
+                reason,
+                detail,
+                has_copper_zones: export::has_copper_zones(&root),
+            }),
             other => {
                 let (st, msg) = format_error_to_op_status(other);
                 Err((st, msg, None))
@@ -3400,7 +3406,7 @@ fn run_rust_export(
             admitted,
             drc_pro_bytes.as_deref(),
             true,
-            true,
+            None,
             deadline,
             config.max_child_output_bytes,
             stage_lease,
@@ -3427,7 +3433,11 @@ fn run_rust_export(
     ) {
         Ok(res) => res,
         Err(FormatError::Fallback(reason, detail)) => {
-            return Ok(RustExportOutcome::Fallback { reason, detail });
+            return Ok(RustExportOutcome::Fallback {
+                reason,
+                detail,
+                has_copper_zones,
+            });
         }
         Err(other) => {
             let (st, msg) = format_error_to_op_status(other);
@@ -3536,13 +3546,7 @@ fn run_pour_facts_check(
         );
         (outcome, output_path.to_path_buf())
     };
-    if outcome.spawn_error.is_some()
-        || outcome.record.timed_out
-        || outcome.record.cancelled
-        || outcome.output_exceeded
-        || outcome.record.signal.is_some()
-        || outcome.record.exit_code != Some(0)
-    {
+    if !outcome.succeeded() {
         let (st, msg) = parse_child_failure(&outcome, "pour_integrity");
         return Err((st, msg, Some(outcome.record)));
     }
@@ -3747,7 +3751,7 @@ fn try_adopt_portfolio_alternate(
             &temporary,
             &after_dir.join("after-drc.json"),
             needs_refill,
-            needs_refill,
+            None,
             deadline,
             config.max_child_output_bytes,
             stage_lease,
@@ -4281,7 +4285,7 @@ fn run_rust_apply_validate<'scope>(
                             admitted,
                             drc_pro_bytes.as_deref(),
                             needs_refill,
-                            needs_refill,
+                            None,
                             deadline,
                             config.max_child_output_bytes,
                             stage_lease,
@@ -4300,7 +4304,7 @@ fn run_rust_apply_validate<'scope>(
                             p_board,
                             p_rep,
                             false,
-                            false,
+                            None,
                             deadline,
                             config.max_child_output_bytes,
                             stage_lease,
@@ -4311,7 +4315,7 @@ fn run_rust_apply_validate<'scope>(
                     &temporary,
                     &after_report_path,
                     needs_refill,
-                    needs_refill,
+                    None,
                     deadline,
                     config.max_child_output_bytes,
                     stage_lease,
@@ -4343,7 +4347,7 @@ fn run_rust_apply_validate<'scope>(
                     admitted,
                     drc_pro_bytes.as_deref(),
                     needs_refill,
-                    needs_refill,
+                    None,
                     deadline,
                     config.max_child_output_bytes,
                     stage_lease,
@@ -4354,7 +4358,7 @@ fn run_rust_apply_validate<'scope>(
                     p_board,
                     p_rep,
                     false,
-                    false,
+                    None,
                     deadline,
                     config.max_child_output_bytes,
                     stage_lease,
@@ -4364,7 +4368,7 @@ fn run_rust_apply_validate<'scope>(
                 &temporary,
                 &after_report_path,
                 needs_refill,
-                needs_refill,
+                None,
                 deadline,
                 config.max_child_output_bytes,
                 stage_lease,
@@ -4727,6 +4731,7 @@ fn execute_staged_phases(
     let use_rust_bridge = admitted.bridge_is_stock && config.bridge_mode != BridgeMode::Python;
     let mut saved_before_drc: Option<SavedBeforeDrc> = None;
     let mut run_python_export = !use_rust_bridge;
+    let mut prepare_reference = false;
 
     let (mut staged_request, mut request_bytes, mut published_table, mut input_has_zones) =
         if use_rust_bridge {
@@ -4756,7 +4761,11 @@ fn execute_staged_phases(
                         step.input_has_zones,
                     )
                 }
-                Ok(RustExportOutcome::Fallback { reason, detail }) => {
+                Ok(RustExportOutcome::Fallback {
+                    reason,
+                    detail,
+                    has_copper_zones,
+                }) => {
                     if config.bridge_mode == BridgeMode::Rust {
                         push_failed_phase(
                             result,
@@ -4769,6 +4778,8 @@ fn execute_staged_phases(
                     }
                     result.export_fallback_reason = Some(reason.as_str().to_owned());
                     run_python_export = true;
+                    prepare_reference =
+                        has_copper_zones && saved_before_drc.is_none() && config.threads >= 2;
                     (PathBuf::new(), Vec::new(), None, false)
                 }
                 Err((st, msg, child)) => {
@@ -4810,25 +4821,67 @@ fn execute_staged_phases(
             export_args.push(lp.as_os_str().to_os_string());
         }
         let t_exp = Instant::now();
-        let exp_outcome = run_bounded_child(
-            &config.python,
-            &export_args,
-            deadline,
-            config.max_child_output_bytes,
-            stage_lease,
-        );
-        let exp_ok = exp_outcome.spawn_error.is_none()
-            && !exp_outcome.record.timed_out
-            && !exp_outcome.record.cancelled
-            && !exp_outcome.output_exceeded
-            && exp_outcome.record.signal.is_none()
-            && exp_outcome.record.exit_code == Some(0);
-        if !exp_ok {
+        // A stock fallback reads the original snapshot. Its separate source
+        // DRC can run in a private directory while pcbnew imports that same
+        // snapshot. A failed exporter cancels only the speculative child.
+        let abandoned = AtomicBool::new(false);
+        let check_reference = || {
+            let start = Instant::now();
+            let saved = prepare_drc_pro_bytes(admitted.project_bytes.as_deref())
+                .map_err(|(st, msg)| (st, msg, None))
+                .and_then(|pro| {
+                    prepare_before_drc_in_dir(
+                        &staging_dir.join("before-drc"),
+                        admitted,
+                        pro.as_deref(),
+                        true,
+                        Some(&abandoned),
+                        deadline,
+                        config.max_child_output_bytes,
+                        stage_lease,
+                    )
+                });
+            (start.elapsed(), saved)
+        };
+        let (exp_outcome, export_time, reference) = thread::scope(|s| {
+            // If thread creation fails, the normal validation phase still
+            // needs the reference and will prepare it synchronously.
+            let handle = if prepare_reference {
+                thread::Builder::new().spawn_scoped(s, check_reference).ok()
+            } else {
+                None
+            };
+            let outcome = run_bounded_child(
+                &config.python,
+                &export_args,
+                deadline,
+                config.max_child_output_bytes,
+                stage_lease,
+            );
+            let export_time = t_exp.elapsed();
+            if !outcome.succeeded() {
+                abandoned.store(true, Ordering::Release);
+            }
+            let reference = handle.map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    (
+                        t_exp.elapsed(),
+                        Err((
+                            OperationStatus::InternalError,
+                            "source DRC worker panicked".to_owned(),
+                            None,
+                        )),
+                    )
+                })
+            });
+            (outcome, export_time, reference)
+        });
+        if !exp_outcome.succeeded() {
             let (st, msg) = parse_child_failure(&exp_outcome, "native_export");
             result.phases.push(PhaseRecord {
                 phase: "native_export".to_owned(),
                 status: "failed".to_owned(),
-                elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                elapsed_ms: export_time.as_millis() as u64,
                 detail: Some(msg.clone()),
                 child: Some(exp_outcome.record),
             });
@@ -4839,7 +4892,7 @@ fn execute_staged_phases(
             result.phases.push(PhaseRecord {
                 phase: "native_export".to_owned(),
                 status: "failed".to_owned(),
-                elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                elapsed_ms: export_time.as_millis() as u64,
                 detail: Some(m.clone()),
                 child: Some(exp_outcome.record),
             });
@@ -4868,7 +4921,7 @@ fn execute_staged_phases(
                     push_failed_phase(
                         result,
                         "native_export",
-                        t_exp.elapsed(),
+                        export_time,
                         reason.clone(),
                         Some(exp_outcome.record),
                     );
@@ -4888,7 +4941,7 @@ fn execute_staged_phases(
                     result.phases.push(PhaseRecord {
                         phase: "native_export".to_owned(),
                         status: "failed".to_owned(),
-                        elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                        elapsed_ms: export_time.as_millis() as u64,
                         detail: Some(msg.clone()),
                         child: Some(exp_outcome.record),
                     });
@@ -4905,7 +4958,7 @@ fn execute_staged_phases(
                     result.phases.push(PhaseRecord {
                         phase: "native_export".to_owned(),
                         status: "failed".to_owned(),
-                        elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                        elapsed_ms: export_time.as_millis() as u64,
                         detail: Some(msg.clone()),
                         child: Some(exp_outcome.record),
                     });
@@ -4919,7 +4972,7 @@ fn execute_staged_phases(
                         result.phases.push(PhaseRecord {
                             phase: "native_export".to_owned(),
                             status: "failed".to_owned(),
-                            elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                            elapsed_ms: export_time.as_millis() as u64,
                             detail: Some(msg.clone()),
                             child: Some(exp_outcome.record.clone()),
                         });
@@ -4931,7 +4984,7 @@ fn execute_staged_phases(
                         result.phases.push(PhaseRecord {
                             phase: "native_export".to_owned(),
                             status: "failed".to_owned(),
-                            elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                            elapsed_ms: export_time.as_millis() as u64,
                             detail: Some(msg.clone()),
                             child: Some(exp_outcome.record.clone()),
                         });
@@ -4946,7 +4999,7 @@ fn execute_staged_phases(
                 result.phases.push(PhaseRecord {
                     phase: "native_export".to_owned(),
                     status: "failed".to_owned(),
-                    elapsed_ms: t_exp.elapsed().as_millis() as u64,
+                    elapsed_ms: export_time.as_millis() as u64,
                     detail: Some(msg.clone()),
                     child: Some(exp_outcome.record),
                 });
@@ -4957,11 +5010,29 @@ fn execute_staged_phases(
         result.phases.push(PhaseRecord {
             phase: "native_export".to_owned(),
             status: "ok".to_owned(),
-            elapsed_ms: t_exp.elapsed().as_millis() as u64,
+            elapsed_ms: export_time.as_millis() as u64,
             detail: result.export_fallback_reason.clone(),
             child: Some(exp_outcome.record),
         });
         published_table = py_pub_table;
+        if let Some((elapsed, reference)) = reference {
+            match reference {
+                Ok(saved) => {
+                    result.phases.push(PhaseRecord {
+                        phase: "native_reference_drc".to_owned(),
+                        status: "ok".to_owned(),
+                        elapsed_ms: elapsed.as_millis() as u64,
+                        detail: None,
+                        child: saved.child.clone(),
+                    });
+                    saved_before_drc = Some(saved);
+                }
+                Err((st, msg, child)) => {
+                    push_failed_phase(result, "native_reference_drc", elapsed, msg.clone(), child);
+                    return Err((st, msg));
+                }
+            }
+        }
     }
 
     let req_sha = sha256_hex(&request_bytes);
