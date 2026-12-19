@@ -63,6 +63,34 @@ An exhausted or unroutable solve is eligible only if both builds reproduce
 it consistently. It contributes time but counts as a failed route. This
 comparison leaves the campaign and independent quality checks untouched.
 
+### Host-specific profile builds
+
+To try profile-guided optimization (PGO), select saved JSON requests from
+development routes. Keep the evaluation cases separate and leave holdouts
+out of both sets. Use a Rust toolchain with its matching `llvm-tools-preview`
+component or pass `--llvm-profdata PATH` to the matching executable.
+
+```sh
+mise run host:exec -- --weight 2 --timeout 40m -- /usr/bin/python3 -B -m lab.native_pgo \
+  --output "$HOME/.cache/kicad-route/profile-1" train-a/request.json train-b/request.json
+```
+
+The command needs a fresh directory. It runs two locked, offline release
+builds with `-Ctarget-cpu=native` and its own profile flags. Pass `--cuda` to
+enable [CUDA kernels](../rust-engine/README.md#optional-cuda-build) in both.
+Each training request runs at one and eight threads. The script verifies
+the request hash, status and exit code, then compares the complete result
+bytes before and after optimization. Only a successful run produces
+`build.json`, which identifies the sources, flags, compiler, profile,
+requests, outputs and binaries. Keep this directory private because it
+contains copies of the requests.
+
+Use the resulting `kicad-route-engine` and `rust_engine_kicad.py` together
+as the candidate in the paired timing command above. These builds depend
+on the build CPU's instruction set. Rebuild when the hardware, source,
+toolchain or workload changes. Training parity alone cannot establish
+a speedup or independent routing quality.
+
 ## What a board is
 
 A designer's board with its own rule files. `add` keeps two copies under

@@ -160,6 +160,32 @@ tolerance and accepts `--meander-amplitude`. AC chains use
 `--ac-meander-amplitude`. The router rejects a pair tolerance or amplitude
 when the request has no matching operation that uses it.
 
+### Optional CUDA build
+
+The default build needs no GPU. On Linux with the CUDA toolkit and an
+RTX 3090, the following builds the routing kernels for SM 8.6 and embeds
+PTX for compatible devices. Set `CUDA_HOME` for a toolkit outside
+`/usr/local/cuda` and `NVCC` to override the compiler path.
+
+```sh
+cargo build --manifest-path rust-engine/Cargo.toml --locked --offline --release --features cuda
+cargo test --manifest-path rust-engine/Cargo.toml --locked --offline --release \
+  --features cuda --lib device_matches_scalar -- --ignored --nocapture
+```
+
+Large sampled component searches can compute nearest terminal pairs on
+the GPU. The kernel uses integer coordinates and deterministic tie breaks.
+Rust retains the work accounting, exact contact checks and route selection.
+Small batches, unsupported inputs and device failures use the CPU. The
+first dispatch has to cover the cost of initializing a CUDA context, so
+even a large board can take the CPU path throughout.
+
+Use `KICAD_ROUTE_CUDA_TRACE=1` to log actual dispatches and status codes to
+stderr. `KICAD_ROUTE_CUDA=off` disables dispatch. For device testing,
+`KICAD_ROUTE_CUDA=force` also tries small eligible batches and can slow
+routing. Compare complete process times and fixed-request throughput with
+the [paired benchmark](../lab/README.md#timing-the-native-rust-router).
+
 ### Coupled centerline search
 
 For a fixed pair of terminal fanouts, a search label stores its grid point,
