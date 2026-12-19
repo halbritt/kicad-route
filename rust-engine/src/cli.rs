@@ -6,7 +6,7 @@ use kicad_route_engine::{
 use std::{
     ffi::OsString,
     fs,
-    io::{ErrorKind, Read, Write},
+    io::{BufWriter, ErrorKind, Read, Write},
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -71,8 +71,14 @@ fn write_output(path: &Path, output: &Output) -> std::io::Result<()> {
         })?
     };
     let result = (|| {
-        serde_json::to_writer_pretty(&mut f, output)?;
-        f.write_all(b"\n")?;
+        // Serde emits many short tokens. Surface any buffered I/O error
+        // before syncing the file and publishing it under its final name.
+        {
+            let mut writer = BufWriter::new(&mut f);
+            serde_json::to_writer_pretty(&mut writer, output)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+        }
         f.sync_all()?;
         fs::rename(&temporary, path)
     })();
