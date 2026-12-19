@@ -4128,12 +4128,6 @@ struct BiKey {
     arrived_by_via: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct BwdStep {
-    next: Option<BiKey>,
-    edge: PathEdge,
-}
-
 type ForwardRecords = Records<State, (State, PathEdge)>;
 
 // Bidirectional walks have no direction, path history or pending hole
@@ -4147,35 +4141,71 @@ struct ForwardKey {
     via_only: bool,
 }
 
-// Two offset 28-bit coordinates and eight layer/arrival bits.
-const _: () = assert!(crate::model::MAX_NM < (1 << 27));
-#[inline]
-fn position_code(at: Point, layer: u8, via: bool) -> Option<u64> {
-    let x = at[0].wrapping_add(1 << 27) as u64;
-    let y = at[1].wrapping_add(1 << 27) as u64;
-    if (x | y) >= 1 << 28 || layer >= 32 {
-        return None;
+// The packed position has the same sort order as the corresponding
+// key. Keep it packed through heap sifts and predecessor storage too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Position(u64);
+
+impl Position {
+    // Two offset 28-bit coordinates and eight layer/arrival bits.
+    #[inline]
+    fn encode(key: ForwardKey) -> Option<Self> {
+        const _: () = assert!(crate::model::MAX_NM < (1 << 27));
+        let x = key.at[0].wrapping_add(1 << 27) as u64;
+        let y = key.at[1].wrapping_add(1 << 27) as u64;
+        if (x | y) >= 1 << 28 || key.layer >= 32 {
+            return None;
+        }
+        Some(Self(
+            x << 36
+                | y << 8
+                | (key.layer as u64) << 3
+                | (key.arrived_by_via as u64) << 2
+                | (key.is_via_goal as u64) << 1
+                | key.via_only as u64,
+        ))
     }
-    Some(x << 36 | y << 8 | (layer as u64) << 3 | (via as u64) << 2)
+
+    #[inline]
+    fn known(key: impl records::Key<Index = Self>) -> Self {
+        key.index().expect("admitted position")
+    }
+
+    #[inline]
+    fn backward(self) -> BiKey {
+        BiKey {
+            at: [
+                (self.0 >> 36) as i64 - (1 << 27),
+                ((self.0 >> 8) & ((1 << 28) - 1)) as i64 - (1 << 27),
+            ],
+            layer: (self.0 as u8) >> 3,
+            arrived_by_via: self.0 & 4 != 0,
+        }
+    }
+
+    #[inline]
+    fn forward(self) -> ForwardKey {
+        ForwardKey {
+            is_via_goal: self.0 & 2 != 0,
+            via_only: self.0 & 1 != 0,
+            ..self.backward().forward()
+        }
+    }
 }
 
 impl records::Key for ForwardKey {
-    type Index = u64;
+    type Index = Position;
     #[inline]
     fn index(self) -> Option<Self::Index> {
-        Some(
-            position_code(self.at, self.layer, self.arrived_by_via)?
-                | (self.is_via_goal as u64) << 1
-                | self.via_only as u64,
-        )
+        Position::encode(self)
     }
 }
 
 impl records::Key for BiKey {
-    type Index = u64;
+    type Index = Position;
     #[inline]
     fn index(self) -> Option<Self::Index> {
-        position_code(self.at, self.layer, self.arrived_by_via)
+        Position::encode(self.forward())
     }
 }
 
@@ -4201,8 +4231,63 @@ enum MeetRecord {
     Joined { fwd_key: BiKey, bwd_key: BiKey },
 }
 
-type BiForwardRecords = Records<ForwardKey, (ForwardKey, PathEdge)>;
-type BackwardRecords = Records<BiKey, BwdStep>;
+// Neighboring states already give both endpoints of a track and the
+// location of a via. Preserve the actual drill span (which may extend
+// past both layers) and whether a reverse seed ends the chain.
+#[derive(Clone, Copy)]
+struct BiStep {
+    neighbor: Position,
+    via: Option<[u8; 3]>,
+    terminal: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<BiStep>() <= 16);
+
+impl BiStep {
+    fn track(key: impl records::Key<Index = Position>) -> Self {
+        Self {
+            neighbor: Position::known(key),
+            via: None,
+            terminal: false,
+        }
+    }
+
+    fn via(key: impl records::Key<Index = Position>, pv: PlacedViaKey) -> Self {
+        Self {
+            via: Some([pv.start_layer, pv.end_layer, pv.kind]),
+            ..Self::track(key)
+        }
+    }
+
+    fn terminal(self) -> Self {
+        Self {
+            terminal: true,
+            ..self
+        }
+    }
+
+    fn edge(&self, start: Point, end: Point, layer: u8) -> PathEdge {
+        match self.via {
+            None => PathEdge::Track { start, end, layer },
+            Some([start_layer, end_layer, kind]) => PathEdge::Via(PlacedViaKey {
+                at: start,
+                start_layer,
+                end_layer,
+                kind,
+            }),
+        }
+    }
+}
+
+type BiForwardRecords = Records<ForwardKey, BiStep>;
+impl BiForwardRecords {
+    fn predecessor(&self, state: ForwardKey) -> Option<(ForwardKey, PathEdge)> {
+        let step = self.parent(&state)?;
+        let prev = step.neighbor.forward();
+        Some((prev, step.edge(prev.at, state.at, prev.layer)))
+    }
+}
+type BackwardRecords = Records<BiKey, BiStep>;
 
 fn reconstruct_bi_path(
     best_fwd: &BiForwardRecords,
@@ -4226,10 +4311,10 @@ fn reconstruct_bi_path(
         MeetRecord::DirectFwd(goal_state) => {
             points.push(goal_state.at);
             let mut s = goal_state;
-            while let Some((previous, edge)) = best_fwd.parent(&s) {
+            while let Some((previous, edge)) = best_fwd.predecessor(s) {
                 work.charge(1)?;
-                edges.push(*edge);
-                s = *previous;
+                edges.push(edge);
+                s = previous;
                 points.push(s.at);
             }
             work.charge((points.len() + edges.len()) as u64)?;
@@ -4241,10 +4326,10 @@ fn reconstruct_bi_path(
             edges.push(PathEdge::Via(pv));
             points.push(prev.at);
             let mut s = prev;
-            while let Some((previous, edge)) = best_fwd.parent(&s) {
+            while let Some((previous, edge)) = best_fwd.predecessor(s) {
                 work.charge(1)?;
-                edges.push(*edge);
-                s = *previous;
+                edges.push(edge);
+                s = previous;
                 points.push(s.at);
             }
             work.charge((points.len() + edges.len()) as u64)?;
@@ -4254,10 +4339,10 @@ fn reconstruct_bi_path(
         MeetRecord::Joined { fwd_key, bwd_key } => {
             let mut s = fwd_key.forward();
             points.push(s.at);
-            while let Some((previous, edge)) = best_fwd.parent(&s) {
+            while let Some((previous, edge)) = best_fwd.predecessor(s) {
                 work.charge(1)?;
-                edges.push(*edge);
-                s = *previous;
+                edges.push(edge);
+                s = previous;
                 points.push(s.at);
             }
             points.reverse();
@@ -4266,13 +4351,10 @@ fn reconstruct_bi_path(
             while let Some(k) = cur {
                 work.charge(1)?;
                 let step = best_bwd.parent(&k).expect("backward parent step exists");
-                edges.push(step.edge);
-                let next_pt = match step.edge {
-                    PathEdge::Track { end, .. } => end,
-                    PathEdge::Via(pv) => pv.at,
-                };
-                points.push(next_pt);
-                cur = step.next;
+                let next = step.neighbor.backward();
+                edges.push(step.edge(k.at, next.at, k.layer));
+                points.push(next.at);
+                cur = (!step.terminal).then_some(next);
             }
             work.charge((points.len() + edges.len()) as u64)?;
         }
@@ -4319,7 +4401,7 @@ fn seed_backward_a_star(
     ) -> Result<(), Failure>,
     via_cache: &mut ViaCache,
     mut frontier: Option<&mut crate::negotiate::BlockedFrontier>,
-    q_bwd: &mut BinaryHeap<Reverse<(u64, TieG, BiKey)>>,
+    q_bwd: &mut BinaryHeap<Reverse<(u64, TieG, Position)>>,
     best_bwd: &mut BackwardRecords,
     best_fwd: &BiForwardRecords,
     best_mu: &mut Option<(u64, MeetRecord)>,
@@ -4356,7 +4438,7 @@ fn seed_backward_a_star(
             )
         }))
     };
-    let mut record_seed = |bkey: BiKey, g_seed: u64, step: BwdStep| -> Result<(), Failure> {
+    let mut record_seed = |bkey: BiKey, g_seed: u64, step: BiStep| -> Result<(), Failure> {
         let Some(extra) = best_bwd.extra(&bkey, g_seed, true) else {
             return Ok(());
         };
@@ -4367,10 +4449,7 @@ fn seed_backward_a_star(
         best_bwd.update(bkey, g_seed, step);
         if last_forward_state.is_none() {
             let h = sources.estimate(bkey.at, bkey.layer, min_step, via_bound, &engine.work)?;
-            let (a, b) = match step.edge {
-                PathEdge::Track { start, end, .. } => (start, end),
-                PathEdge::Via(v) => (v.at, v.at),
-            };
+            let (a, b) = (bkey.at, step.neighbor.backward().at);
             q_bwd.push(Reverse((
                 add_search_cost(g_seed, h)?,
                 TieG {
@@ -4378,7 +4457,7 @@ fn seed_backward_a_star(
                     lane_rank: engine.bus_lane_rank(net, a, b)?,
                     prefer_higher: prefer_higher_g,
                 },
-                bkey,
+                Position::known(bkey),
             )));
         }
         for fwd_via in [false, true] {
@@ -4460,14 +4539,11 @@ fn seed_backward_a_star(
                                             layer: l_idx as u8,
                                             arrived_by_via: false,
                                         };
-                                        let step = BwdStep {
-                                            next: None,
-                                            edge: PathEdge::Track {
-                                                start: p,
-                                                end: p_attach,
-                                                layer: l_idx as u8,
-                                            },
-                                        };
+                                        let step = BiStep::track(BiKey {
+                                            at: p_attach,
+                                            ..bkey
+                                        })
+                                        .terminal();
                                         record_seed(bkey, g_seed, step)?;
                                         // Each legal final track reaches this same reverse
                                         // state in one step. A zero congestion charge is
@@ -4548,10 +4624,7 @@ fn seed_backward_a_star(
                                                 layer: l_from as u8,
                                                 arrived_by_via: true,
                                             };
-                                            let step = BwdStep {
-                                                next: None,
-                                                edge: PathEdge::Via(pv),
-                                            };
+                                            let step = BiStep::via(bkey, pv).terminal();
                                             record_seed(bkey, g_seed, step)?;
                                         }
                                     }
@@ -4990,14 +5063,14 @@ fn walk_multilayer_bidirectional(
     let via_bound = engine.layer_policy.scale(via_cost);
     let mut reverse_sources: Option<ReverseSources> = None;
 
-    let mut q_fwd: BinaryHeap<Reverse<(u64, TieG, ForwardKey)>> = BinaryHeap::new();
+    let mut q_fwd: BinaryHeap<Reverse<(u64, TieG, Position)>> = BinaryHeap::new();
     let mut best_fwd = BiForwardRecords::new();
     // An ordinary forward key has exactly one meeting cost: its best
     // forward cost. Count this logical entry for the same storage bound
     // without keeping a second hash map in lockstep with the first.
     let mut meet_entries = 0usize;
 
-    let mut q_bwd: BinaryHeap<Reverse<(u64, TieG, BiKey)>> = BinaryHeap::new();
+    let mut q_bwd: BinaryHeap<Reverse<(u64, TieG, Position)>> = BinaryHeap::new();
     let mut best_bwd = BackwardRecords::new();
 
     let mut via_cache = ViaCache::new(only_through_vias);
@@ -5026,7 +5099,7 @@ fn walk_multilayer_bidirectional(
                 lane_rank: engine.bus_lane_rank(net, at, at)?,
                 prefer_higher: prefer_higher_g,
             },
-            initial,
+            Position::known(initial),
         )));
         best_fwd.add_root(initial);
         if via_only {
@@ -5119,13 +5192,13 @@ fn walk_multilayer_bidirectional(
         }
         if reverse_sources.is_some() {
             while let Some(Reverse((_, tie_g, st))) = q_fwd.peek() {
-                if best_fwd.pending(st, tie_g.g) {
+                if best_fwd.pending(&st.forward(), tie_g.g) {
                     break;
                 }
                 q_fwd.pop();
             }
             while let Some(Reverse((_, tie_g, bk))) = q_bwd.peek() {
-                if best_bwd.pending(bk, tie_g.g) {
+                if best_bwd.pending(&bk.backward(), tie_g.g) {
                     break;
                 }
                 q_bwd.pop();
@@ -5218,7 +5291,8 @@ fn walk_multilayer_bidirectional(
             || (!q_fwd.is_empty() && q_fwd.len() <= q_bwd.len());
         if expand_fwd {
             engine.work.charge(1)?;
-            let Reverse((priority, tie_g, state)) = q_fwd.pop().unwrap();
+            let Reverse((priority, tie_g, position)) = q_fwd.pop().unwrap();
+            let state = position.forward();
             let cost = tie_g.g;
             // A via-only source participates in meetings after its first via.
             if via_only_unpopped == 0 && !state.is_via_goal {
@@ -5456,7 +5530,7 @@ fn walk_multilayer_bidirectional(
                     && finished(
                         state.at,
                         state.layer as usize,
-                        best_fwd.parent(&state).map(|(_, e)| *e),
+                        best_fwd.predecessor(state).map(|(_, e)| e),
                     )?)
             {
                 if reverse_sources.is_none() {
@@ -5478,12 +5552,12 @@ fn walk_multilayer_bidirectional(
             if !state.via_only && track_ok_on_layer[state.layer as usize] {
                 let l_idx = state.layer as usize;
                 if try_terminal_segments && reverse_sources.is_none() {
-                    let previous = best_fwd.parent(&state);
+                    let previous = best_fwd.predecessor(state);
                     let changed_heading = match previous {
                         None | Some((_, PathEdge::Via(_))) => true,
                         Some((parent, PathEdge::Track { start, end, .. })) => {
                             engine.work.charge(1)?;
-                            match best_fwd.parent(parent) {
+                            match best_fwd.predecessor(parent) {
                                 Some((
                                     _,
                                     PathEdge::Track {
@@ -5561,7 +5635,7 @@ fn walk_multilayer_bidirectional(
                             layer_target_bounds,
                             min_step,
                             via_bound,
-                            previous.map(|(_, e)| *e),
+                            previous.map(|(_, e)| e),
                             attachment,
                         )? {
                             let edge = PathEdge::Track {
@@ -5591,7 +5665,7 @@ fn walk_multilayer_bidirectional(
                         net,
                         l_idx,
                         state.at,
-                        best_fwd.parent(&state).map(|(_, edge)| *edge),
+                        best_fwd.predecessor(state).map(|(_, edge)| edge),
                         targets,
                     )?
                 } else {
@@ -5667,18 +5741,7 @@ fn walk_multilayer_bidirectional(
                             + extra,
                     )?;
                     engine.work.charge(1)?;
-                    let inserted = best_fwd.update(
-                        next,
-                        g,
-                        (
-                            state,
-                            PathEdge::Track {
-                                start: state.at,
-                                end: at,
-                                layer: state.layer,
-                            },
-                        ),
-                    );
+                    let inserted = best_fwd.update(next, g, BiStep::track(state));
                     let fkey = BiKey {
                         at,
                         layer: state.layer,
@@ -5714,7 +5777,7 @@ fn walk_multilayer_bidirectional(
                             lane_rank: engine.bus_lane_rank(net, state.at, at)?,
                             prefer_higher: prefer_higher_g,
                         },
-                        next,
+                        Position::known(next),
                     )));
                 }
             }
@@ -5795,7 +5858,7 @@ fn walk_multilayer_bidirectional(
                             + extra,
                     )?;
                     engine.work.charge(1)?;
-                    let inserted = best_fwd.update(next, g, (state, PathEdge::Via(pv)));
+                    let inserted = best_fwd.update(next, g, BiStep::via(state, pv));
                     if !is_goal {
                         let fkey = BiKey {
                             at: state.at,
@@ -5840,13 +5903,14 @@ fn walk_multilayer_bidirectional(
                             lane_rank: engine.bus_lane_rank(net, next.at, next.at)?,
                             prefer_higher: prefer_higher_g,
                         },
-                        next,
+                        Position::known(next),
                     )));
                 }
             }
         } else {
             engine.work.charge(1)?;
-            let Reverse((_f, tie_g, bkey)) = q_bwd.pop().unwrap();
+            let Reverse((_f, tie_g, position)) = q_bwd.pop().unwrap();
+            let bkey = position.backward();
             let cost = tie_g.g;
             if via_only_unpopped == 0 {
                 if let (Some((mu, _)), Some(Reverse((f, _, _)))) = (&best_mu, q_fwd.peek()) {
@@ -5935,18 +5999,7 @@ fn walk_multilayer_bidirectional(
                             + extra,
                     )?;
                     engine.work.charge(1)?;
-                    best_bwd.update(
-                        next_key,
-                        g,
-                        BwdStep {
-                            next: Some(bkey),
-                            edge: PathEdge::Track {
-                                start: q,
-                                end: bkey.at,
-                                layer: bkey.layer,
-                            },
-                        },
-                    );
+                    best_bwd.update(next_key, g, BiStep::track(bkey));
                     for fwd_via in [false, true] {
                         let fkey = BiKey {
                             at: q,
@@ -5977,7 +6030,7 @@ fn walk_multilayer_bidirectional(
                             lane_rank: engine.bus_lane_rank(net, q, bkey.at)?,
                             prefer_higher: prefer_higher_g,
                         },
-                        next_key,
+                        Position::known(next_key),
                     )));
                 }
             }
@@ -6038,14 +6091,7 @@ fn walk_multilayer_bidirectional(
                             + extra,
                     )?;
                     engine.work.charge(1)?;
-                    best_bwd.update(
-                        next_key,
-                        g,
-                        BwdStep {
-                            next: Some(bkey),
-                            edge: PathEdge::Via(pv),
-                        },
-                    );
+                    best_bwd.update(next_key, g, BiStep::via(bkey, pv));
                     for fwd_via in [false, true] {
                         if only_through_vias && fwd_via && next_key.arrived_by_via {
                             continue;
@@ -6079,7 +6125,7 @@ fn walk_multilayer_bidirectional(
                             lane_rank: engine.bus_lane_rank(net, next_key.at, next_key.at)?,
                             prefer_higher: prefer_higher_g,
                         },
-                        next_key,
+                        Position::known(next_key),
                     )));
                 }
             }

@@ -7233,6 +7233,8 @@ fn position_codes_preserve_every_priority_tie_and_meeting_class() {
                         layer,
                         arrived_by_via: key.arrived_by_via,
                     };
+                    assert_eq!(Position::known(key).forward(), key);
+                    assert_eq!(Position::known(meet).backward(), meet);
                     assert_eq!(meet.forward().index(), meet.index());
                     assert_eq!(meet.index() == key.index(), flags & 3 == 0);
                     entries.push((key, key.index().unwrap()));
@@ -7536,4 +7538,90 @@ fn cached_origin_probes_match_full_copper_scans_at_every_work_boundary() {
             }
         }
     }
+}
+
+#[test]
+fn bidirectional_links_preserve_drill_spans_and_terminal_contacts() {
+    let key = |x, layer, arrived_by_via| BiKey {
+        at: [x, 0],
+        layer,
+        arrived_by_via,
+    };
+    let start = key(-9, 0, false);
+    let via_entry = key(-1, 0, false);
+    let forward = key(-1, 2, true);
+    let reverse = key(-1, 2, false);
+    let second_via = key(5, 2, true);
+    let landing = key(5, 3, false);
+    let clipped = key(7, 3, false);
+    let through = PlacedViaKey {
+        at: via_entry.at,
+        start_layer: 0,
+        end_layer: 3,
+        kind: 0,
+    };
+    let micro = PlacedViaKey {
+        at: second_via.at,
+        start_layer: 2,
+        end_layer: 3,
+        kind: 2,
+    };
+    let mut fwd = BiForwardRecords::new();
+    fwd.add_root(start.forward());
+    fwd.update(via_entry.forward(), 1, BiStep::track(start.forward()));
+    fwd.update(
+        forward.forward(),
+        2,
+        BiStep::via(via_entry.forward(), through),
+    );
+    let mut bwd = BackwardRecords::new();
+    bwd.update(reverse, 3, BiStep::track(second_via));
+    bwd.update(second_via, 2, BiStep::via(landing, micro));
+    bwd.update(landing, 1, BiStep::track(clipped).terminal());
+    let meet = MeetRecord::Joined {
+        fwd_key: forward,
+        bwd_key: reverse,
+    };
+    let work = WorkBudget::new(Limits::default());
+    let path = reconstruct_bi_path(&fwd, &bwd, &work, &meet, 5).unwrap();
+    assert_eq!(work.used(), 17);
+    assert_eq!(path.steps, 5);
+    assert_eq!(
+        path.points,
+        [
+            start.at,
+            via_entry.at,
+            forward.at,
+            second_via.at,
+            landing.at,
+            clipped.at
+        ]
+    );
+    assert_eq!(
+        path.edges,
+        [
+            PathEdge::Track {
+                start: start.at,
+                end: via_entry.at,
+                layer: 0
+            },
+            PathEdge::Via(through),
+            PathEdge::Track {
+                start: reverse.at,
+                end: second_via.at,
+                layer: 2
+            },
+            PathEdge::Via(micro),
+            PathEdge::Track {
+                start: landing.at,
+                end: clipped.at,
+                layer: 3
+            },
+        ]
+    );
+    // A via seed has no next record, even though its endpoints coincide.
+    bwd.update(second_via, 1, BiStep::via(second_via, micro).terminal());
+    let shorter = reconstruct_bi_path(&fwd, &bwd, &work, &meet, 4).unwrap();
+    assert_eq!(shorter.edges, &path.edges[..4]);
+    assert_eq!(shorter.points, &path.points[..5]);
 }
