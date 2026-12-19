@@ -68,10 +68,14 @@ wins. Custom rule probes keep the sequential repair path.
 
 For KiCad 10.0 boards saved by the CLI, the private pour worker can read
 the filled polygons through KiCad's S-expression reader. It loads the
-corresponding project settings and computes the full area, connectivity and
-spoke comparison on both boards. Custom rules, an absent or already loaded
-project, and any pad or via that may lose an unused annulus select the
-general board loader. Both modes use the original KiCad CLI DRC reports.
+corresponding project settings and checks connectivity and spoke geometry
+on both boards. When no pour area limit applies, a net with one connected
+island needs no area calculation to identify its main island. For multiple
+islands the worker measures their copper unions to choose the largest.
+An area limit always triggers the full comparison. Custom rules, an absent
+or already loaded project, and any pad or via that may lose an unused
+annulus select the general board loader. Both modes use the original
+KiCad CLI DRC reports.
 
 When measured routing finishes with a verified refill, Rust can reuse
 that KiCad report and saved board for the first publication attempt.
