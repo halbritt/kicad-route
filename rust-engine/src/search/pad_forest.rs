@@ -37,6 +37,33 @@ fn projections(a: Point, b: Point, terminal: Point) -> impl Iterator<Item = Poin
         .chain(interior_projections(a, b, terminal))
 }
 
+// The original contact bounds the best possible cost by |dx| + |dy|.
+// A segment outside that square cannot improve it, even at a corner.
+// Keep the exact work of both endpoints and all integral projections,
+// including duplicates on coincident axes.
+#[inline]
+fn distant_visits(a: Point, b: Point, p: Point, reach: i64) -> Option<u64> {
+    if (0..2).all(|i| a[i].min(b[i]) < p[i] + reach && a[i].max(b[i]) > p[i] - reach) {
+        return None;
+    }
+    let dx = a[0].abs_diff(b[0]);
+    let dy = a[1].abs_diff(b[1]);
+    let diagonal = dx != 0 && dy != 0;
+    if diagonal && dx != dy {
+        return None;
+    }
+    let interior = |u: i64, v: i64, t: i64| u.min(v) < t && t < u.max(v);
+    let mut count =
+        2 + u64::from(interior(a[0], b[0], p[0])) + u64::from(interior(a[1], b[1], p[1]));
+    // A 45 degree trace advances by two along one rotated axis and
+    // zero along the other. Odd offsets fall between integer positions.
+    if !diagonal || (a[0] ^ a[1] ^ p[0] ^ p[1]) & 1 == 0 {
+        count += u64::from(interior(a[0] + a[1], b[0] + b[1], p[0] + p[1]));
+        count += u64::from(interior(a[0] - a[1], b[0] - b[1], p[0] - p[1]));
+    }
+    Some(count)
+}
+
 /// Keep the endpoint inside a surface pad, one track radius back along
 /// the arm from its exit. A plated connection keeps the barrel center.
 pub(super) fn pad_landing(
@@ -177,6 +204,7 @@ pub(super) fn between(
                 }
                 let mut nearest_contact = b;
                 let mut shortest = Length::between(a, b);
+                let reach = (a[0] - b[0]).abs() + (a[1] - b[1]).abs();
                 for &(tree, edge) in &edges {
                     work.charge(1)?;
                     let PathEdge::Track {
@@ -188,6 +216,10 @@ pub(super) fn between(
                         continue;
                     };
                     if tree != cluster[origin] || usize::from(face) != layer {
+                        continue;
+                    }
+                    if let Some(visits) = distant_visits(start, end, a, reach) {
+                        work.charge_each(visits)?;
                         continue;
                     }
                     for q in projections(start, end, a) {
@@ -328,6 +360,34 @@ pub(crate) fn route_shared_footprint_branches(
 mod tests {
     use super::*;
     use crate::model::{DrillShape, Input};
+
+    #[test]
+    fn skipped_projections_preserve_visits_and_cannot_improve_the_contact() {
+        let points: Vec<_> = (-3..=3)
+            .flat_map(|x| (-3..=3).map(move |y| [x, y]))
+            .collect();
+        let mut skipped = 0;
+        for &a in &points {
+            for &b in &points {
+                for &p in &points {
+                    for reach in 0..=6 {
+                        let Some(n) = distant_visits(a, b, p, reach) else {
+                            continue;
+                        };
+                        skipped += 1;
+                        let upper = Length::between(p, [p[0] + reach, p[1]]);
+                        let mut seen = 0;
+                        for contact in projections(a, b, p) {
+                            assert!(!Length::between(p, contact).compare(upper).is_lt());
+                            seen += 1;
+                        }
+                        assert_eq!(n, seen, "{a:?} {b:?} {p:?} reach {reach}");
+                    }
+                }
+            }
+        }
+        assert!(skipped > 10_000);
+    }
 
     #[test]
     fn projections_use_integral_positions_on_the_actual_segment() {
