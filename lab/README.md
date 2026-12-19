@@ -55,9 +55,12 @@ load alongside the results. Keep other CPU and GPU work steady.
 * `summary.json` sums per-case medians and reports process CPU time and the
   largest individual RSS high-water mark in KiB. An unmatched status, request,
   work count, expansion count, winner, board or replay prevents grading.
-  `differences.json` lists inconsistent samples, including variation within
-  one build. Only fresh UUIDs of hidden footprint properties are normalized
-  when comparing boards. Raw output hashes are retained.
+  `differences.json` lists each inconsistent sample and the fields that
+  changed, including variation within one build. For example,
+  `routing.work_used` identifies a native work mismatch and `replay_work`
+  identifies a replay mismatch. Only fresh UUIDs of hidden footprint
+  properties are normalized when comparing boards.
+  Raw output hashes are retained.
 
 An exhausted or unroutable solve is eligible only if both builds reproduce
 it consistently. It contributes time but counts as a failed route.

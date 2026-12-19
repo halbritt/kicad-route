@@ -89,8 +89,23 @@ def test_different_results_and_unstable_reference_are_ineligible(field, side):
     if field not in record:
         record = record["routing"]
     record[field] = "changed"
-    with pytest.raises(ValueError, match=f"board: {side} repeat 1 changed"):
+    with pytest.raises(ValueError) as exc:
         speed.summarize({"board": pairs})
+    name = field if field in pairs[side][0]["identity"] else f"routing.{field}"
+    assert str(exc.value) == f"board: {side} repeat 1 changed ['{name}']"
+
+
+def test_nested_identity_drift_lists_missing_and_new_fields_in_order():
+    pairs = {k: [sample(2)] for k in ("baseline", "candidate")}
+    candidate = pairs["candidate"][0]["identity"]
+    del candidate["routing"]["work_used"]
+    candidate["routing"]["extra"] = None
+    candidate["winner"] = "different"
+    with pytest.raises(ValueError) as exc:
+        speed.summarize({"board": pairs})
+    assert str(exc.value) == (
+        "board: candidate repeat 0 changed ['routing.extra', 'routing.work_used', 'winner']"
+    )
 
 
 def test_only_new_hidden_property_uuids_may_differ():

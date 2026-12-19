@@ -144,6 +144,17 @@ def sample(directory, engine, bridge, case, identity, python, engine_sha, cuda=N
     return record
 
 
+def _changed_fields(reference, current, prefix=""):
+    for key in sorted(reference.keys() | current.keys()):
+        path = prefix + key
+        if key not in reference or key not in current:
+            yield path
+        elif isinstance(reference[key], dict) and isinstance(current[key], dict):
+            yield from _changed_fields(reference[key], current[key], path + ".")
+        elif reference[key] != current[key]:
+            yield path
+
+
 def check_pairs(samples):
     differences = []
     for case, builds in samples.items():
@@ -154,9 +165,7 @@ def check_pairs(samples):
             for i, row in enumerate(rows):
                 current = row["identity"]
                 if current != reference:
-                    keys = sorted(set(current) | set(reference))
-                    changes = [k for k in keys if k not in current or k not in reference
-                               or current[k] != reference[k]]
+                    changes = list(_changed_fields(reference, current))
                     differences.append(f"{case}: {label} repeat {i} changed {changes}")
     if differences:
         raise ValueError("\n".join(differences))
