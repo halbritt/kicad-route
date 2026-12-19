@@ -21,6 +21,8 @@ mod prewired_trees;
 mod terminal_forest;
 pub(crate) mod thermal_stitch;
 pub(crate) use pad_forest::route_shared_footprint_branches;
+mod via_cache;
+use via_cache::ViaCache;
 mod records;
 use records::Records;
 mod reverse_sources;
@@ -3515,8 +3517,7 @@ fn walk_multilayer(
     let can_cache_vias = frontier.is_some() && l_count >= 2;
     let only_through_vias =
         !engine.effective_rules.allow_blind_buried_vias && !engine.effective_rules.allow_microvias;
-    let mut via_cache: FxHashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)> =
-        FxHashMap::default();
+    let mut via_cache = ViaCache::new(only_through_vias);
     for &(at, layer, via_only) in starts {
         engine.work.search_storage(
             queue.len() + best.len() + parent.len() + via_arena.total_len + tv_arena.total_len + 2,
@@ -3969,39 +3970,16 @@ fn walk_multilayer(
                 && state.via_count == 0
                 && prior_vias_slice.is_empty()
             {
-                let cache_key = (state.at, if only_through_vias { 0 } else { state.layer });
-                if let Some((cached_vias, cached_blocked)) = via_cache.get(&cache_key) {
-                    engine.work.charge(1)?;
-                    if only_through_vias {
-                        if let Some(&(_, pv, v_cost)) = cached_vias.first() {
-                            for tl in 0..l_count {
-                                if tl as u8 != state.layer {
-                                    via_buf.push((tl as u8, pv, v_cost));
-                                }
-                            }
-                        }
-                    } else {
-                        via_buf.extend_from_slice(cached_vias);
-                    }
-                    if want_via_frontier {
-                        blocked_via_spans.extend_from_slice(cached_blocked);
-                    }
-                } else {
-                    via_transitions(
-                        state.at,
-                        state.layer as usize,
-                        prior_vias_slice,
-                        0,
-                        false,
-                        &mut via_buf,
-                        Some(&mut blocked_via_spans),
-                    )?;
-                    engine.work.search_storage(via_cache.len() + 1)?;
-                    via_cache.insert(cache_key, (via_buf.clone(), blocked_via_spans.clone()));
-                    if !want_via_frontier {
-                        blocked_via_spans.clear();
-                    }
-                }
+                via_cache.transitions(
+                    &engine.work,
+                    state.at,
+                    state.layer,
+                    l_count,
+                    want_via_frontier,
+                    &mut via_buf,
+                    &mut blocked_via_spans,
+                    &via_transitions,
+                )?;
             } else {
                 via_transitions(
                     state.at,
@@ -4269,7 +4247,7 @@ fn seed_backward_a_star(
         &mut Vec<(u8, PlacedViaKey, u64)>,
         Option<&mut Vec<(u8, u8, bool)>>,
     ) -> Result<(), Failure>,
-    via_cache: &mut FxHashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)>,
+    via_cache: &mut ViaCache,
     mut frontier: Option<&mut crate::negotiate::BlockedFrontier>,
     q_bwd: &mut BinaryHeap<Reverse<(u64, TieG, BiKey)>>,
     best_bwd: &mut BackwardRecords,
@@ -4445,40 +4423,16 @@ fn seed_backward_a_star(
                                 }
                                 via_buf.clear();
                                 blocked_buf.clear();
-                                let cache_key =
-                                    (p, if only_through_vias { 0 } else { l_from as u8 });
-                                if let Some((cached_vias, cached_blocked)) =
-                                    via_cache.get(&cache_key)
-                                {
-                                    engine.work.charge(1)?;
-                                    if only_through_vias {
-                                        if let Some(&(_, pv, v_cost)) = cached_vias.first() {
-                                            for tl in 0..l_count {
-                                                if tl != l_from {
-                                                    via_buf.push((tl as u8, pv, v_cost));
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        via_buf.extend_from_slice(cached_vias);
-                                    }
-                                    if engine.strategy().smallest_island_first {
-                                        blocked_buf.extend_from_slice(cached_blocked);
-                                    }
-                                } else {
-                                    via_transitions(
-                                        p,
-                                        l_from,
-                                        &[],
-                                        0,
-                                        false,
-                                        &mut via_buf,
-                                        Some(&mut blocked_buf),
-                                    )?;
-                                    engine.work.search_storage(via_cache.len() + 1)?;
-                                    via_cache
-                                        .insert(cache_key, (via_buf.clone(), blocked_buf.clone()));
-                                }
+                                via_cache.transitions(
+                                    &engine.work,
+                                    p,
+                                    l_from as u8,
+                                    l_count,
+                                    engine.strategy().smallest_island_first,
+                                    &mut via_buf,
+                                    &mut blocked_buf,
+                                    via_transitions,
+                                )?;
                                 if engine.strategy().smallest_island_first {
                                     if let Some(f) = frontier.as_deref_mut() {
                                         for &(s_lo, s_hi, via_gen) in &blocked_buf {
@@ -4992,8 +4946,7 @@ fn walk_multilayer_bidirectional(
     let mut q_bwd: BinaryHeap<Reverse<(u64, TieG, BiKey)>> = BinaryHeap::new();
     let mut best_bwd = BackwardRecords::new();
 
-    let mut via_cache: FxHashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)> =
-        FxHashMap::default();
+    let mut via_cache = ViaCache::new(only_through_vias);
     let mut via_only_unpopped = 0usize;
     let mut via_only_pts: Vec<Point> = Vec::new();
     for &(at, layer, via_only) in starts {
@@ -5737,39 +5690,16 @@ fn walk_multilayer_bidirectional(
                 let want_via_frontier =
                     l_count >= 2 && frontier.is_some() && (state.via_only || any_track_blocked);
                 if l_count >= 2 && !state.via_only {
-                    let cache_key = (state.at, if only_through_vias { 0 } else { state.layer });
-                    if let Some((cached_vias, cached_blocked)) = via_cache.get(&cache_key) {
-                        engine.work.charge(1)?;
-                        if only_through_vias {
-                            if let Some(&(_, pv, v_cost)) = cached_vias.first() {
-                                for tl in 0..l_count {
-                                    if tl as u8 != state.layer {
-                                        via_buf.push((tl as u8, pv, v_cost));
-                                    }
-                                }
-                            }
-                        } else {
-                            via_buf.extend_from_slice(cached_vias);
-                        }
-                        if want_via_frontier {
-                            blocked_via_spans.extend_from_slice(cached_blocked);
-                        }
-                    } else {
-                        via_transitions(
-                            state.at,
-                            state.layer as usize,
-                            &[],
-                            0,
-                            false,
-                            &mut via_buf,
-                            Some(&mut blocked_via_spans),
-                        )?;
-                        engine.work.search_storage(via_cache.len() + 1)?;
-                        via_cache.insert(cache_key, (via_buf.clone(), blocked_via_spans.clone()));
-                        if !want_via_frontier {
-                            blocked_via_spans.clear();
-                        }
-                    }
+                    via_cache.transitions(
+                        &engine.work,
+                        state.at,
+                        state.layer,
+                        l_count,
+                        want_via_frontier,
+                        &mut via_buf,
+                        &mut blocked_via_spans,
+                        &via_transitions,
+                    )?;
                 } else {
                     via_transitions(
                         state.at,
@@ -6028,39 +5958,16 @@ fn walk_multilayer_bidirectional(
                 via_buf.clear();
                 blocked_via_spans.clear();
                 let want_via_frontier = l_count >= 2 && frontier.is_some() && any_track_blocked;
-                let cache_key = (bkey.at, if only_through_vias { 0 } else { bkey.layer });
-                if let Some((cached_vias, cached_blocked)) = via_cache.get(&cache_key) {
-                    engine.work.charge(1)?;
-                    if only_through_vias {
-                        if let Some(&(_, pv, v_cost)) = cached_vias.first() {
-                            for tl in 0..l_count {
-                                if tl as u8 != bkey.layer {
-                                    via_buf.push((tl as u8, pv, v_cost));
-                                }
-                            }
-                        }
-                    } else {
-                        via_buf.extend_from_slice(cached_vias);
-                    }
-                    if want_via_frontier {
-                        blocked_via_spans.extend_from_slice(cached_blocked);
-                    }
-                } else {
-                    via_transitions(
-                        bkey.at,
-                        l_idx,
-                        &[],
-                        0,
-                        false,
-                        &mut via_buf,
-                        Some(&mut blocked_via_spans),
-                    )?;
-                    engine.work.search_storage(via_cache.len() + 1)?;
-                    via_cache.insert(cache_key, (via_buf.clone(), blocked_via_spans.clone()));
-                    if !want_via_frontier {
-                        blocked_via_spans.clear();
-                    }
-                }
+                via_cache.transitions(
+                    &engine.work,
+                    bkey.at,
+                    bkey.layer,
+                    l_count,
+                    want_via_frontier,
+                    &mut via_buf,
+                    &mut blocked_via_spans,
+                    &via_transitions,
+                )?;
                 if want_via_frontier {
                     if let Some(f) = frontier.as_deref_mut() {
                         for &(s_lo, s_hi, via_gen) in &blocked_via_spans {
