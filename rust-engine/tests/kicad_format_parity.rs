@@ -220,6 +220,50 @@ fn sidecars_framing_dup_json_drc_exclusions_and_fp_lib_table() {
 }
 
 #[test]
+fn export_convex_outline_starts_after_the_last_top_vertex() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    for (t, expected) in [
+        (1, [[40, 1], [40, 30], [0, 30], [0, 0]]),
+        (-1, [[40, 30], [0, 30], [0, 0], [40, -1]]),
+    ] {
+        // The edges are deliberately out of order, with mixed directions.
+        let board = format!(
+            r#"{header}
+            (gr_line (start 0 30) (end 40 30) (layer "Edge.Cuts"))
+            (gr_line (start 0 0) (end 40 {t}) (layer "Edge.Cuts"))
+            (gr_line (start 0 0) (end 0 30) (layer "Edge.Cuts"))
+            (gr_line (start 40 30) (end 40 {t}) (layer "Edge.Cuts")))"#
+        );
+        let exported =
+            export_snapshot_from_bytes(board.as_bytes(), None, None, ExportOptions::default())
+                .unwrap();
+        let outline = exported.input.board_outline.unwrap();
+        assert_eq!(
+            outline.polygons[0].outer,
+            expected.map(|point| point.map(|v| v * 1_000_000))
+        );
+    }
+}
+
+#[test]
+fn export_compound_netclass_keeps_inherited_default_in_lexical_order() {
+    let board = format!(r#"{} (net 1 "VDD") (net 2 "SIG"))"#, minimal_board_header());
+    let pro = br#"{"meta":{"version":3},"net_settings":{
+        "meta":{"version":5},
+        "classes":[{"name":"Default","clearance":0.2,"track_width":0.2,
+                    "via_diameter":0.6,"via_drill":0.3,"priority":2147483647},
+                   {"name":"Supply","track_width":0.6,"priority":0}],
+        "netclass_patterns":[{"netclass":"Supply","pattern":"V*"}]
+    }}"#;
+    let exported =
+        export_snapshot_from_bytes(board.as_bytes(), Some(pro), None, ExportOptions::default())
+            .unwrap();
+    let bds = exported.input.board_design_settings.unwrap();
+    assert_eq!(bds.netclass_assignments["VDD"], ["Default", "Supply"]);
+    assert_eq!(bds.netclass_assignments["SIG"], ["Default"]);
+}
+
+#[test]
 fn explicit_unfilled_rectangle_keeps_kicad_outline_and_falls_back_for_mixed_cuts() {
     let header = minimal_board_header().split("(gr_line").next().unwrap();
     let rect = r#"(gr_rect (start 1 2) (end 21 32) (stroke (width 0.05) (type default))

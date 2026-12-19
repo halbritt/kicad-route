@@ -1392,7 +1392,7 @@ fn parse_board_bounds_and_outline(
         if depth[i] % 2 == 0 {
             outer_idx_map.insert(i, polygons.len());
             polygons.push(OutlinePolygon {
-                outer: export_outer_ring(ring.clone()),
+                outer: export_edge_ring(ring.clone()),
                 holes: Vec::new(),
             });
         }
@@ -2516,9 +2516,25 @@ fn parse_graphic_shape(
     }
 }
 
-// KiCad's polygon conversion emits outer rings with positive signed
-// area in board coordinates and starts at the lower-right extremum.
-fn export_outer_ring(mut points: Vec<Point>) -> Vec<Point> {
+// A convex Edge.Cuts outline ends at the rightmost point on KiCad's
+// final (top) scan line. The next clockwise vertex starts the output.
+fn export_edge_ring(mut ring: Vec<Point>) -> Vec<Point> {
+    orient_outer_ring(&mut ring);
+    let n = ring.len();
+    if n < 3 || (0..n).any(|i| cross_i128(ring[i], ring[(i + 1) % n], ring[(i + 2) % n]) < 0) {
+        return start_at_lower_right(ring);
+    }
+    if let Some((index, _)) = ring
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, p)| (p[1], std::cmp::Reverse(p[0])))
+    {
+        ring.rotate_left((index + 1) % n);
+    }
+    ring
+}
+
+fn orient_outer_ring(points: &mut [Point]) {
     let area: i128 = points
         .iter()
         .zip(points.iter().cycle().skip(1))
@@ -2527,6 +2543,14 @@ fn export_outer_ring(mut points: Vec<Point>) -> Vec<Point> {
     if area < 0 {
         points.reverse();
     }
+}
+
+fn export_outer_ring(mut points: Vec<Point>) -> Vec<Point> {
+    orient_outer_ring(&mut points);
+    start_at_lower_right(points)
+}
+
+fn start_at_lower_right(mut points: Vec<Point>) -> Vec<Point> {
     if let Some((index, _)) = points.iter().enumerate().max_by_key(|(_, p)| (p[1], p[0])) {
         points.rotate_left(index);
     }
@@ -3707,27 +3731,19 @@ fn populate_netclass_assignments(
         }
     })?;
     let has_patterns = !pro.patterns.is_empty();
-    let explicit_default = |net_name: &str| -> bool {
-        pro.assignments
-            .get(net_name)
-            .is_some_and(|v| v.iter().any(|c| c == "Default"))
-    };
     let mut nc_assign: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for n in nets {
         if n.id == 0 {
             continue;
         }
-        let raw_members = &eff.net(n.id).class_members;
-        let non_default: Vec<String> = raw_members
-            .iter()
-            .filter(|c| c.as_str() != "Default" || explicit_default(&n.name))
-            .cloned()
-            .collect();
-        if !non_default.is_empty() {
-            nc_assign.insert(n.name.clone(), non_default);
-        } else if has_patterns {
-            nc_assign.insert(n.name.clone(), vec!["Default".to_owned()]);
+        // KiCad includes Default in compound names when it supplies missing fields.
+        // The bridge emits constituents in lexical order, independently of priority.
+        let mut members = eff.net(n.id).class_members.clone();
+        if members.is_empty() || (!has_patterns && members.len() == 1 && members[0] == "Default") {
+            continue;
         }
+        members.sort_unstable();
+        nc_assign.insert(n.name.clone(), members);
     }
     if !nc_assign.is_empty() {
         bds.netclass_assignments = nc_assign;
