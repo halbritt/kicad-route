@@ -5,7 +5,7 @@ use super::{
     unpenalized_terminal, Engine, Failure, Path, PathEdge, PlacedViaKey, Point, TargetBounds,
     ViaKind,
 };
-use crate::diff_pair::octilinear_elbow_paths;
+use crate::diff_pair::{elbow_options, Elbow};
 use crate::model::Status;
 use crate::negotiate::{BlockedFrontier, CongestionHistory, TrialBudget};
 use rustc_hash::FxHashMap;
@@ -124,32 +124,43 @@ impl Mesh<'_> {
     // Attach off-grid native copper to neighboring mesh intersections with
     // continuous segments. The board origin defines one common mesh.
     fn portals(&self, p: Point, layer: u8) -> Result<Vec<(Node, u64, Vec<PathEdge>)>, Failure> {
+        Ok(self
+            .portal_paths(p, layer)?
+            .into_iter()
+            .map(|(node, cost, path)| {
+                let edges = path
+                    .points()
+                    .windows(2)
+                    .map(|w| link(w[0], w[1], layer))
+                    .collect();
+                (node, cost, edges)
+            })
+            .collect())
+    }
+
+    fn portal_paths(&self, p: Point, layer: u8) -> Result<Vec<(Node, u64, Elbow)>, Failure> {
         let origin = self.engine.input.bounds.min;
         let nearest: Point = std::array::from_fn(|k| {
             origin[k] + (p[k] - origin[k] + self.pitch / 2).div_euclid(self.pitch) * self.pitch
         });
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(9);
         for dx in [-self.pitch, 0, self.pitch] {
             for dy in [-self.pitch, 0, self.pitch] {
                 self.engine.work.charge(1)?;
                 let q = [nearest[0] + dx, nearest[1] + dy];
-                let mut found: Option<(u64, Vec<PathEdge>)> = None;
-                for route in octilinear_elbow_paths(p, q) {
+                let mut found: Option<(u64, Elbow)> = None;
+                'choice: for route in elbow_options(p, q) {
                     let mut cost = 0u64;
                     let mut base = 0u64;
-                    let mut edges = Vec::new();
-                    for w in route.windows(2) {
+                    for w in route.points().windows(2) {
                         if !self.clear(w[0], w[1], layer)? {
-                            break;
+                            continue 'choice;
                         }
                         base = base.saturating_add(self.steps(w[0], w[1], layer));
                         cost = cost.saturating_add(self.price(w[0], w[1], layer)?);
-                        edges.push(link(w[0], w[1], layer));
                     }
-                    if edges.len() + 1 == route.len()
-                        && found.as_ref().is_none_or(|(n, _)| cost < *n)
-                    {
-                        found = Some((cost, edges));
+                    if found.as_ref().is_none_or(|(n, _)| cost < *n) {
+                        found = Some((cost, route));
                         // The two elbow orders have equal unpenalized length.
                         // A charged first elbow may still lose to the other.
                         if cost == base {
@@ -157,8 +168,8 @@ impl Mesh<'_> {
                         }
                     }
                 }
-                if let Some((cost, edges)) = found {
-                    result.push(((q, layer), cost, edges));
+                if let Some((cost, path)) = found {
+                    result.push(((q, layer), cost, path));
                 }
             }
         }
@@ -684,7 +695,7 @@ mod tests {
                 occupied_entries: 0,
                 pricing: MeshPricing::Unpenalized,
             };
-            let options = octilinear_elbow_paths(a, b);
+            let options = crate::diff_pair::octilinear_elbow_paths(a, b);
             let prices: Vec<_> = options
                 .iter()
                 .map(|r| r.windows(2).map(|s| mesh.steps(s[0], s[1], 0)).sum::<u64>())

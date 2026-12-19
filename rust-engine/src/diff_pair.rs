@@ -3750,28 +3750,53 @@ fn trim_dangling_pad_tails(tracks: &mut Vec<Track>, pads: &[&crate::model::Pad],
 
 /// Computes a 1-segment or 2-segment octilinear (45-deg / ortho) path between `a` and `b`.
 pub(crate) fn octilinear_elbow_paths(a: Point, b: Point) -> Vec<Vec<Point>> {
-    if a == b {
-        return vec![vec![a]];
+    elbow_options(a, b)
+        .map(|path| path.points().to_vec())
+        .collect()
+}
+
+/// A direct connection or one turn. Mesh probes usually discard both
+/// alternatives, so keep the points inline until the caller selects one.
+#[derive(Clone, Copy)]
+pub(crate) struct Elbow {
+    points: [Point; 3],
+    len: usize,
+}
+
+impl Elbow {
+    pub(crate) fn points(&self) -> &[Point] {
+        &self.points[..self.len]
     }
+}
+
+pub(crate) fn elbow_options(a: Point, b: Point) -> impl Iterator<Item = Elbow> {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
-    if dx == 0 || dy == 0 || dx.abs() == dy.abs() {
-        return vec![vec![a, b]];
+    let direct = dx == 0 || dy == 0 || dx.abs() == dy.abs();
+    let mut options = [Elbow {
+        points: [a, b, b],
+        len: if a == b { 1 } else { 2 },
+    }; 2];
+    if !direct {
+        let sx = dx.signum();
+        let sy = dy.signum();
+        let adx = dx.abs();
+        let ady = dy.abs();
+        let d_diag = adx.min(ady);
+        // Path 1: diagonal first, then axis-aligned
+        let elbow1 = [a[0] + sx * d_diag, a[1] + sy * d_diag];
+        // Path 2: axis-aligned first, then diagonal
+        let elbow2 = if adx > ady {
+            [a[0] + sx * (adx - ady), a[1]]
+        } else {
+            [a[0], a[1] + sy * (ady - adx)]
+        };
+        options = [elbow1, elbow2].map(|turn| Elbow {
+            points: [a, turn, b],
+            len: 3,
+        });
     }
-    let sx = dx.signum();
-    let sy = dy.signum();
-    let adx = dx.abs();
-    let ady = dy.abs();
-    let d_diag = adx.min(ady);
-    // Path 1: diagonal first, then axis-aligned
-    let elbow1 = [a[0] + sx * d_diag, a[1] + sy * d_diag];
-    // Path 2: axis-aligned first, then diagonal
-    let elbow2 = if adx > ady {
-        [a[0] + sx * (adx - ady), a[1]]
-    } else {
-        [a[0], a[1] + sy * (ady - adx)]
-    };
-    vec![vec![a, elbow1, b], vec![a, elbow2, b]]
+    options.into_iter().take(if direct { 1 } else { 2 })
 }
 
 #[derive(Clone, Debug)]

@@ -64,6 +64,15 @@ pub(crate) struct PlacedViaKey {
 
 impl PlacedViaKey {
     fn as_via(self, engine: &Engine, net: u32) -> Result<Via, Failure> {
+        let mut via = self.contact_geometry(engine, net)?;
+        via.start_layer = engine.layer_name(usize::from(self.start_layer)).to_owned();
+        via.end_layer = engine.layer_name(usize::from(self.end_layer)).to_owned();
+        Ok(via)
+    }
+
+    /// Disk geometry for a probe whose span is checked by a separate
+    /// layer mask. All other callers need as_via with owned layer names.
+    fn contact_geometry(self, engine: &Engine, net: u32) -> Result<Via, Failure> {
         let span =
             &engine.all_layers_slice()[usize::from(self.start_layer)..=usize::from(self.end_layer)];
         let kind = match self.kind {
@@ -81,8 +90,8 @@ impl PlacedViaKey {
             at: self.at,
             diameter_nm,
             drill_nm,
-            start_layer: engine.layer_name(usize::from(self.start_layer)).to_owned(),
-            end_layer: engine.layer_name(usize::from(self.end_layer)).to_owned(),
+            start_layer: String::new(),
+            end_layer: String::new(),
             kind,
             locked: false,
         })
@@ -2007,7 +2016,7 @@ fn search_component_path(
                     Ok(false)
                 }
                 PathEdge::Via(pv) => {
-                    let probe_via = match pv.as_via(engine, net) {
+                    let probe_via = match pv.contact_geometry(engine, net) {
                         Ok(via) => via,
                         Err(e) if e.status == Status::Unroutable => return Ok(false),
                         Err(e) => return Err(e),
@@ -4304,7 +4313,6 @@ fn seed_backward_a_star(
     best_fwd: &BiForwardRecords,
     best_mu: &mut Option<(u64, MeetRecord)>,
 ) -> Result<(), Failure> {
-    let stackup = engine.all_layers_slice();
     let l_count = engine.layer_count();
     let grid = engine.input.rules.grid_nm;
     let route_radius = (max_eff_width + 1) / 2;
@@ -4499,29 +4507,8 @@ fn seed_backward_a_star(
                                     if (t_mask & via_mask) == 0 {
                                         continue;
                                     }
-                                    let kind = match pv.kind {
-                                        0 => ViaKind::Through,
-                                        1 => ViaKind::BlindBuried,
-                                        _ => ViaKind::Micro,
-                                    };
-                                    let span_layers =
-                                        &stackup[pv.start_layer as usize..=pv.end_layer as usize];
-                                    if let Ok((diam, drill)) = engine.effective_rules.via_dims_for(
-                                        net,
-                                        kind == ViaKind::Micro,
-                                        span_layers,
-                                    ) {
-                                        let probe_via = Via {
-                                            id: String::new(),
-                                            net,
-                                            at: p,
-                                            diameter_nm: diam,
-                                            drill_nm: drill,
-                                            start_layer: stackup[pv.start_layer as usize].clone(),
-                                            end_layer: stackup[pv.end_layer as usize].clone(),
-                                            kind,
-                                            locked: false,
-                                        };
+                                    debug_assert_eq!(p, pv.at);
+                                    if let Ok(probe_via) = pv.contact_geometry(engine, net) {
                                         if target.touches_via_span(
                                             &probe_via,
                                             span_mask(

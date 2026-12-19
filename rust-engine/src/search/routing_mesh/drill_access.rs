@@ -28,14 +28,15 @@ impl Mesh<'_> {
             {
                 continue;
             }
-            for (node, cost, edges) in self.portals(via.at, other as u8)? {
-                self.engine
-                    .work
-                    .charge((prefix.len() + edges.len() + 1) as u64)?;
+            for (node, cost, route) in self.portal_paths(via.at, other as u8)? {
+                let edges = route.points().windows(2);
+                let length = prefix.len() + 1 + edges.len();
+                self.engine.work.charge(length as u64)?;
                 self.storage(occupied + result.len() + 1)?;
-                let mut path = prefix.to_vec();
+                let mut path = Vec::with_capacity(length);
+                path.extend_from_slice(prefix);
                 path.push(drill);
-                path.extend(edges);
+                path.extend(edges.map(|w| link(w[0], w[1], other as u8)));
                 result.push((
                     node,
                     prefix_cost.saturating_add(drill_price).saturating_add(cost),
