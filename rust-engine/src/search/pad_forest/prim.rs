@@ -2,6 +2,7 @@
 //! remain with the caller, which may stop before the forest is complete.
 use super::Point;
 use crate::{budget::WorkBudget, model::Failure};
+mod spatial;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Choice {
@@ -14,14 +15,19 @@ pub(super) struct Prim<'a, T> {
     pins: &'a [Vec<(Point, u32, T)>],
     in_tree: Vec<bool>,
     nearest: Vec<Option<(u128, usize, usize, usize)>>,
-    #[cfg(feature = "cuda")]
-    device: Option<DeviceOrder>,
+    indexed: Option<Indexed>,
 }
 
-#[cfg(feature = "cuda")]
-struct DeviceOrder {
-    choices: std::vec::IntoIter<Choice>,
+struct Indexed {
+    order: Order,
     remaining: usize,
+    singletons: bool,
+}
+
+enum Order {
+    Spatial(spatial::Tree),
+    #[cfg(feature = "cuda")]
+    Device(std::vec::IntoIter<Choice>),
 }
 
 impl<'a, T> Prim<'a, T> {
@@ -30,20 +36,29 @@ impl<'a, T> Prim<'a, T> {
         if let Some(order) = super::device::order(pins, share, spare) {
             return Self::with_order(pins, order);
         }
-        #[cfg(not(feature = "cuda"))]
-        let _ = (share, spare);
+        // Amortize construction only over a substantial run of updates.
+        if pins.len() >= 256 && share >= 64 {
+            if let Some(tree) = spatial::Tree::new(pins, spare) {
+                return Self::indexed(pins, Order::Spatial(tree));
+            }
+        }
         Self::cpu(pins)
     }
 
     #[cfg(feature = "cuda")]
     fn with_order(pins: &'a [Vec<(Point, u32, T)>], order: Vec<Choice>) -> Self {
+        Self::indexed(pins, Order::Device(order.into_iter()))
+    }
+
+    fn indexed(pins: &'a [Vec<(Point, u32, T)>], order: Order) -> Self {
         Self {
             pins,
             in_tree: vec![false; pins.len()],
             nearest: Vec::new(),
-            device: Some(DeviceOrder {
-                choices: order.into_iter(),
+            indexed: Some(Indexed {
+                order,
                 remaining: pins.iter().map(Vec::len).sum(),
+                singletons: pins.iter().all(|group| group.len() == 1),
             }),
         }
     }
@@ -53,19 +68,20 @@ impl<'a, T> Prim<'a, T> {
             pins,
             in_tree: vec![false; pins.len()],
             nearest: vec![None; pins.len()],
-            #[cfg(feature = "cuda")]
-            device: None,
+            indexed: None,
         }
     }
 
     pub fn next(&mut self, work: &WorkBudget) -> Result<Choice, Failure> {
         work.charge(self.pins.len() as u64)?;
-        #[cfg(feature = "cuda")]
-        if let Some(device) = &mut self.device {
-            return Ok(device
-                .choices
-                .next()
-                .expect("forest covers the expansion allowance"));
+        if let Some(indexed) = &mut self.indexed {
+            return Ok(match &mut indexed.order {
+                Order::Spatial(tree) => tree.next(),
+                #[cfg(feature = "cuda")]
+                Order::Device(choices) => choices
+                    .next()
+                    .expect("forest covers the expansion allowance"),
+            });
         }
         let group = (0..self.pins.len())
             .filter(|&i| !self.in_tree[i])
@@ -80,12 +96,13 @@ impl<'a, T> Prim<'a, T> {
     pub fn advance(&mut self, i: usize, work: &WorkBudget) -> Result<(), Failure> {
         self.in_tree[i] = true;
         work.charge(self.pins.len() as u64)?;
-        #[cfg(feature = "cuda")]
-        if let Some(device) = &mut self.device {
-            device.remaining -= self.pins[i].len();
+        if let Some(indexed) = &mut self.indexed {
+            indexed.remaining -= self.pins[i].len();
             // Each origin pin inspects all remaining pins. Preserve the
             // indivisible charge per destination group at control boundaries.
-            if !work.try_replay(device.remaining as u64 * self.pins[i].len() as u64) {
+            if indexed.singletons {
+                work.charge_each(indexed.remaining as u64)?;
+            } else if !work.try_replay(indexed.remaining as u64 * self.pins[i].len() as u64) {
                 for (k, other) in self.pins.iter().enumerate() {
                     if !self.in_tree[k] {
                         for _ in &self.pins[i] {
@@ -93,6 +110,11 @@ impl<'a, T> Prim<'a, T> {
                         }
                     }
                 }
+            }
+            match &mut indexed.order {
+                Order::Spatial(tree) => tree.advance(i, &self.pins[i]),
+                #[cfg(feature = "cuda")]
+                Order::Device(_) => {}
             }
             return Ok(());
         }
@@ -174,6 +196,58 @@ mod tests {
                 (4, None),
             ]
         );
+    }
+
+    #[test]
+    fn spatial_orders_reproduce_scalar_choices_and_budget_stops() {
+        let check = |pins: &[Group], limit| {
+            let tree = spatial::Tree::new(pins, usize::MAX).unwrap();
+            let mut indexed = Prim::indexed(pins, Order::Spatial(tree));
+            assert_eq!(
+                collect(&mut indexed, pins.len(), limit),
+                collect(&mut Prim::cpu(pins), pins.len(), limit),
+                "limit {limit} for {} groups",
+                pins.len()
+            );
+        };
+        for limit in 0..=84 {
+            check(&tied_pins(), limit);
+        }
+        // Ties between leaves, duplicate sites, and disconnected islands.
+        for size in [12, 13, 24, 25, 256, 513] {
+            let mut pins = vec![];
+            for i in 0..size {
+                let p = [i % 17 - 8, i % 7 - 4];
+                pins.push(vec![(p, 1 << (i % 3), ())]);
+            }
+            for limit in [8191, 8192, 8193, 5_000_000] {
+                check(&pins, limit);
+            }
+            for (i, group) in pins.iter_mut().enumerate().step_by(5) {
+                group.push(([i as i64 - 37, 11], 3, ()));
+                group.push(([7, 0], 4, ()));
+            }
+            for limit in [8191, 8192, 8193, 5_000_000] {
+                check(&pins, limit);
+            }
+        }
+    }
+
+    #[test]
+    fn spatial_build_declines_unsupported_pins_and_small_allowances() {
+        for pins in [
+            vec![],
+            vec![vec![]],
+            vec![vec![([0, 0], 0, ())]],
+            vec![vec![([0, -(1 << 30)], 1, ())]],
+            vec![vec![([1 << 30, 0], 1, ())]],
+        ] {
+            assert!(spatial::Tree::new(&pins, usize::MAX).is_none());
+        }
+        let pins = vec![vec![([0, 0], 1, ())]; 256];
+        assert!(Prim::new(&pins, 100, 1).indexed.is_none());
+        assert!(Prim::new(&pins, 2, usize::MAX).indexed.is_none());
+        assert!(Prim::new(&pins, 100, usize::MAX).indexed.is_some());
     }
 
     #[cfg(feature = "cuda")]
