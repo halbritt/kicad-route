@@ -251,7 +251,17 @@ impl<'a> Copper<'a> {
         pad_contact: PadContact,
     ) -> Result<bool, Failure> {
         work.charge(self.primitive_count())?;
-        if (self.layer_mask(stackup) & layer_bit(stackup, &route.layer)) == 0 {
+        // A track asks about one layer. On a plated pad, computing
+        // the whole padstack mask would resolve every layer by name.
+        if let Self::Pad(pad) = self {
+            if !pad.layers.is_empty() {
+                if !pad.layers.contains(&route.layer) || !stackup.contains(&route.layer) {
+                    return Ok(false);
+                }
+                return Ok(self.route_contact_on_layer(route, pad_contact));
+            }
+        }
+        if self.layer_mask(stackup) & layer_bit(stackup, &route.layer) == 0 {
             return Ok(false);
         }
         Ok(self.route_contact_on_layer(route, pad_contact))

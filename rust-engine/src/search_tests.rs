@@ -7393,6 +7393,31 @@ fn component_neighbors_preserve_dfs_order_and_partial_pair_charges() {
 }
 
 #[test]
+fn single_layer_pad_contact_matches_stackup_masks() {
+    let layers = ["F.Cu".to_owned(), "In1.Cu".to_owned(), "B.Cu".to_owned()];
+    let mut p = pad(1, 1, [8, 8], Shape::Circle { radius_nm: 7 });
+    let mut t = track(2, 1, p.at, p.at, 5);
+    let work = WorkBudget::new(Limits::default());
+    for mask in 0..8 {
+        p.layers = (0..3)
+            .rev()
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| layers[i].clone())
+            .collect();
+        let c = Copper::Pad(&p);
+        for layer in ["F.Cu", "In1.Cu", "B.Cu", "absent"] {
+            t.layer = layer.into();
+            let want = c.layer_mask(&layers) & crate::components::layer_bit(&layers, layer) != 0;
+            let start = work.used();
+            assert_eq!(c.touches_route(&t, &layers, &work).unwrap(), want);
+            assert_eq!(work.used(), start + 1);
+        }
+    }
+    p.layers = vec![t.layer.clone()];
+    assert!(!Copper::Pad(&p).touches_route(&t, &layers, &work).unwrap());
+}
+
+#[test]
 fn cached_origin_probes_match_full_copper_scans_at_every_work_boundary() {
     use source_contacts::SourceContacts;
     let layers = ["F.Cu".to_owned(), "In1.Cu".to_owned(), "B.Cu".to_owned()];
