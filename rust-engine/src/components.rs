@@ -14,7 +14,9 @@ use crate::{
 use std::collections::BTreeMap;
 
 mod contacts;
+mod shared;
 use contacts::{Contacts, Properties};
+pub(crate) use shared::Partitions;
 
 pub(crate) fn layer_bit(stackup: &[String], layer: &str) -> u32 {
     stackup
@@ -536,6 +538,31 @@ pub(crate) fn partition<'a>(
     jumper_groups: &BTreeMap<String, usize>,
     both_from_input: impl Fn(&str, &str) -> bool,
 ) -> Result<Vec<Vec<Copper<'a>>>, Failure> {
+    let mut groups = Vec::new();
+    walk(
+        &items,
+        stackup,
+        work,
+        jumper_groups,
+        both_from_input,
+        |i, start| {
+            if start {
+                groups.push(Vec::new());
+            }
+            groups.last_mut().unwrap().push(items[i]);
+        },
+    )?;
+    Ok(groups)
+}
+
+fn walk(
+    items: &[Copper<'_>],
+    stackup: &[String],
+    work: &WorkBudget,
+    jumper_groups: &BTreeMap<String, usize>,
+    both_from_input: impl Fn(&str, &str) -> bool,
+    mut emit: impl FnMut(usize, bool),
+) -> Result<(), Failure> {
     work.charge(items.len() as u64)?;
     let group_ids: Vec<_> = if jumper_groups.is_empty() {
         Vec::new()
@@ -563,7 +590,6 @@ pub(crate) fn partition<'a>(
         .collect();
     let contacts = Contacts::build(&properties, work, group_ids.is_empty());
     let mut seen = vec![false; items.len()];
-    let mut groups = Vec::new();
     let mut pending = Vec::new();
     let mut remaining: u64 = properties.iter().map(|v| v.parts).sum();
     let unit_cost = properties.iter().all(|v| v.parts == 1);
@@ -575,10 +601,9 @@ pub(crate) fn partition<'a>(
         seen[root] = true;
         remaining -= properties[root].parts;
         pending.push(root);
-        let mut group = Vec::new();
         while let Some(i) = pending.pop() {
             work.charge(1)?;
-            group.push(items[i]);
+            emit(i, i == root);
             let a = &properties[i];
             // Each row inspects every item, and compares primitives only
             // for unseen items. Discovering j never marks a later column.
@@ -618,7 +643,6 @@ pub(crate) fn partition<'a>(
                 Ok(())
             })?;
         }
-        groups.push(group);
     }
-    Ok(groups)
+    Ok(())
 }

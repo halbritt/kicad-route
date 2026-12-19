@@ -200,6 +200,24 @@ tolerance and accepts `--meander-amplitude`. AC chains use
 `--ac-meander-amplitude`. The router rejects a pair tolerance or amplitude
 when the request has no matching operation that uses it.
 
+### Repeated work across routing strategies
+
+Strategies on one board can share two results on the CPU or GPU. For
+large pad groups, the router computes the first part of the spanning
+forest once for an exact match of ordered pins, groups, layer masks and
+step count. Each strategy checks its own proposed spans against copper.
+
+For large nets the router can also reuse the order in which it discovered
+connected components. The board model fixes the source copper. The net
+and ordered geometry of all generated tracks and vias must match, including
+after rollback. Each reader uses its own copper objects and pays the
+original work charges. Nets with compound pads or jumper groups still
+take the ordinary traversal.
+
+Both caches belong to the board model. Each holds at most 24 entries and
+uses a size limit derived from `max_search_entries`. If there is no space
+or a computation fails, other strategies can compute their own results.
+
 ### Optional CUDA build
 
 The default build needs no GPU. On Linux with the CUDA toolkit and an

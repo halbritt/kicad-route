@@ -39,6 +39,72 @@ fn track(n: u64, net: u32, a: Point, b: Point, w: i64) -> Track {
 }
 
 #[test]
+fn shared_components_follow_generated_geometry_after_rollback_and_preserve_budget_stops() {
+    use crate::budget::{RouteControl, WorkBudget};
+    use std::time::{Duration, Instant};
+
+    let mut request: Input = serde_json::from_value(serde_json::json!({
+        "version": 1, "source_id": "1".repeat(64), "layer": "F.Cu",
+        "bounds": {"min": [0, 0], "max": [8000, 100]},
+        "rules": {"width_nm": 2, "grid_nm": 10, "clearance_nm": 2, "edge_clearance_nm": 1},
+        "nets": [{"id": 1, "name": "row"}],
+        "pads": [], "tracks": [], "max_expansions": 1000
+    }))
+    .unwrap();
+    request.pads = (1..=768)
+        .map(|i| pad(i, 1, [10 * i as i64, 20], Shape::Circle { radius_nm: 2 }))
+        .collect();
+    let mut engine = Engine::new(request).unwrap();
+    let pads = |e: &Engine| e.components(1).map(|groups| groups.len());
+    engine.work = WorkBudget::new(Limits::default());
+    assert_eq!(pads(&engine).unwrap(), 768);
+    let cost = engine.work.used();
+    // A reader must stop on the same charge as a fresh walk, even
+    // when enough work remains to build an index but not finish it.
+    let mut fresh = Engine::new(engine.input().clone()).unwrap();
+    for limit in [768 * 768 + 900, cost - 1, cost] {
+        let check = |e: &mut Engine| {
+            e.work = WorkBudget::new(Limits {
+                max_work: limit,
+                ..Limits::default()
+            });
+            (pads(e).map_err(|f| (f.status, f.work_used)), e.work.used())
+        };
+        assert_eq!(check(&mut engine), check(&mut fresh));
+    }
+    let cancelled = |e: &mut Engine| {
+        thread_local! {static POLLS: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};}
+        POLLS.set(0);
+        e.work = WorkBudget::with_control(
+            Limits::default(),
+            Some(RouteControl {
+                deadline: Instant::now() + Duration::from_secs(60),
+                cancelled: || {
+                    POLLS.set(POLLS.get() + 1);
+                    POLLS.get() == 4
+                },
+            }),
+        );
+        let error = pads(e).unwrap_err();
+        assert_eq!(error.status, Status::Cancelled);
+        error.work_used
+    };
+    assert_eq!(cancelled(&mut engine), cancelled(&mut fresh));
+
+    engine.work = WorkBudget::new(Limits::default());
+    for (end, count) in [(20, 767), (40, 765), (20, 767)] {
+        engine.copper.begin(&engine.work).unwrap();
+        engine
+            .copper
+            .insert(track(800, 1, [10, 20], [end, 20], 2), &engine.work)
+            .unwrap();
+        assert_eq!(pads(&engine).unwrap(), count);
+        engine.copper.rollback();
+        assert_eq!(pads(&engine).unwrap(), 768);
+    }
+}
+
+#[test]
 fn clipped_pad_entry_continues_the_arriving_stroke_when_the_elbow_is_clear() {
     for obstructed in [false, true] {
         let mut input: Input = serde_json::from_value(serde_json::json!({

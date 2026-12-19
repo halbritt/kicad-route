@@ -205,6 +205,7 @@ pub struct BoardModel {
     mask_groups: Vec<Vec<usize>>,
     max_mask_expansion: i64,
     shared_forests: search::Forests,
+    partitions: components::Partitions,
     setup_work: u64,
 }
 
@@ -1288,6 +1289,7 @@ impl BoardModel {
             mask_groups,
             max_mask_expansion,
             shared_forests: search::Forests::default(),
+            partitions: components::Partitions::default(),
             setup_work,
         })
     }
@@ -3419,13 +3421,7 @@ impl Engine {
                 }
             }
         }
-        let mut groups = components::partition(
-            items,
-            &self.layer_names,
-            &self.work,
-            &self.jumper_groups,
-            |first, second| self.copper.is_input_id(first) && self.copper.is_input_id(second),
-        )?;
+        let mut groups = self.partitions.groups(self, net, items)?;
         if includes_refillable_fill && groups.len() > 1 {
             // Source fills supply a few seed vertices. Target fills can accept
             // a legal connection anywhere on their copper, including long edges.
