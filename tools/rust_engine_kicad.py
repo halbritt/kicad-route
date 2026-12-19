@@ -2798,8 +2798,37 @@ class _PourTiles:
         return False
 
 
+class _ReferenceTiles:
+    """Reuse the subdivision of an unchanged fill within one board comparison."""
+
+    def __init__(self):
+        self.remaining = 400_000
+        self.fills = {}
+
+    def tiles(self, pid, poly, *, reference):
+        count = poly.TotalVertices()
+        if count < 8192 or poly.OutlineCount() != 1 or poly.HoleCount(0):
+            return _PourTiles(poly)
+        if reference:
+            tiles = _PourTiles(poly)
+            if count <= self.remaining:
+                self.fills[pid] = (poly, tiles)
+                self.remaining -= count
+            return tiles
+        if pid in self.fills:
+            previous, tiles = self.fills.pop(pid)
+            if previous.TotalVertices() == count and _pour_bounds(poly.BBox()) == tiles.box:
+                # KiCad 10's line-chain Format includes every ordered integer
+                # vertex and the closed flag. Arcs are omitted. CompareGeometry
+                # simplifies the chains, which could change rounded clipping.
+                a, b = previous.COutline(0), poly.COutline(0)
+                if not a.ArcCount() and not b.ArcCount() and a.Format() == b.Format():
+                    return tiles
+        return _PourTiles(poly)
+
+
 def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False,
-                        comparison_only=False, reference_pads=None) -> dict:
+                        comparison_only=False, reference_pads=None, tile_cache=None) -> dict:
     """Measure saved fills and pad contacts.
 
     comparison_only retains just the evidence used by _compare_pour_facts.
@@ -2899,12 +2928,14 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False,
                 base_pid = f"{net}@{lname(layer)}/{z.GetZoneName() or 'zone' + str(zi)}#{i}"
                 pid = base_pid if base_pid not in polygons else f"{net}@{lname(layer)}/{z.GetZoneName() or 'zone'}#{zi}:{i}"
                 area = None if pad_checks_only else _twice_fill_area(s)
+                tiles = (_PourTiles(s) if tile_cache is None else
+                         tile_cache.tiles(pid, s, reference=reference_pads is None))
                 polygons[pid] = {
                     'net': net, 'layer': lname(layer), 'zone': z.GetZoneName(),
                     'area_mm2': round(area / (2 * nm * nm), 4) if area is not None else None,
                     'bbox_mm': box(s),
                     '_shape': s, '_twice_area': area,
-                    'pads': [], 'vias': 0, 'tracks': 0, '_tiles': _PourTiles(s),
+                    'pads': [], 'vias': 0, 'tracks': 0, '_tiles': tiles,
                     '_bounds': _pour_bounds(s.BBox()), '_layer': layer, '_zone_idx': zi,
                 }
                 uf.find(('poly', pid))
@@ -4076,11 +4107,14 @@ def pour_facts(before_board: Path, candidate_board: Path | None, *,
     if candidate_board is None and sys.stdin.buffer.read(1) != b'R':
         raise NativeValidationError('missing refilled reference signal')
     worker = candidate_board is None
+    tile_cache = (_ReferenceTiles() if getattr(pcbnew, 'GetMajorMinorVersion', lambda: '')() == '10.0'
+                  else None)
+
     def extract(board_path, reference_pads=None):
         data = read_bounded(board_path)
         loaded = _load_saved_pour_board(board_path, data) if worker else None
         return _extract_pour_facts(board_path, loaded, pad_checks_only=pour_area_loss is None,
-                                   comparison_only=True, reference_pads=reference_pads)
+                                   comparison_only=True, reference_pads=reference_pads, tile_cache=tile_cache)
 
     ref_pour = extract(before_board)
     if candidate_board is None:
