@@ -2786,6 +2786,17 @@ class _PourTiles:
             if child is not None:
                 yield from child.query(box)
 
+    def touches(self, shape):
+        # Query already eliminated disjoint boxes. A positive intersection
+        # with any one tile proves contact. Area and spoke tests still use
+        # the full copper and the same clipping order.
+        for _, piece in self.query(_pour_bounds(shape.BBox())):
+            clipped = pcbnew.SHAPE_POLY_SET(shape)
+            clipped.BooleanIntersection(piece)
+            if clipped.Area() > 0:
+                return True
+        return False
+
 
 def _extract_pour_facts(board_path: Path, board=None) -> dict:
     if board is None:
@@ -2818,12 +2829,6 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
         x = pcbnew.SHAPE_POLY_SET(a)
         x.BooleanIntersection(b)
         return x.Area()
-
-    def area_on(s, tiles):
-        sb, total = _pour_bounds(s.BBox()), 0.0
-        for _, piece in tiles.query(sb):
-            total += overlap(s, piece)
-        return total
 
     def mm(v):
         return round(v / nm, 4)
@@ -2930,14 +2935,21 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
     def polys_on(net, layer):
         return by_layer.get((net, layer), ())
 
+    # A pad/via shape participates in zone tests or joins a track on
+    # that net and layer. Include layers without fills for track relays.
+    active = {(z.GetNetname(), layer) for z in zones for layer in z.GetLayerSet().CuStack()}
+    active.update((t.GetNetname(), t.GetLayer()) for t in tracks)
     pad_shapes = {}
     for key, pad in pads.items():
         uf.find(('pad', key))
+        net = pad.GetNetname()
         for layer in pad.GetLayerSet().CuStack():
+            if (net, layer) not in active:
+                continue
             s = shape(pad, layer)
             pad_shapes[(key, layer)] = s
-            for pid, p in polys_on(pad.GetNetname(), layer):
-                if area_on(s, p['_tiles']) > 0:
+            for pid, p in polys_on(net, layer):
+                if p['_tiles'].touches(s):
                     p['pads'].append(key)
                     uf.union(('pad', key), ('poly', pid))
 
@@ -2946,13 +2958,14 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
     for vi, v in enumerate(vias):
         uf.find(('via', vi))
         per_layer = {}
+        net = v.GetNetname()
         for layer in v.GetLayerSet().CuStack():
-            if not v.FlashLayer(layer):
+            if (net, layer) not in active or not v.FlashLayer(layer):
                 continue
             s = shape(v, layer)
             per_layer[layer] = s
-            for pid, p in polys_on(v.GetNetname(), layer):
-                if area_on(s, p['_tiles']) > 0:
+            for pid, p in polys_on(net, layer):
+                if p['_tiles'].touches(s):
                     p['vias'] += 1
                     via_fill.add(vi)
                     uf.union(('via', vi), ('poly', pid))
@@ -2991,11 +3004,13 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
     track_pads = {}
     for ti, (layer, net, pts, w) in enumerate(track_data):
         uf.find(('track', ti))
-        s = shape(tracks[ti], layer)
-        for pid, p in polys_on(net, layer):
-            if area_on(s, p['_tiles']) > 0:
-                p['tracks'] += 1
-                uf.union(('track', ti), ('poly', pid))
+        pieces = polys_on(net, layer)
+        if pieces:
+            s = shape(tracks[ti], layer)
+            for pid, p in pieces:
+                if p['_tiles'].touches(s):
+                    p['tracks'] += 1
+                    uf.union(('track', ti), ('poly', pid))
         for end in (pts[0], pts[-1]):
             seen = set()
             for kind, ident, other in near(net, layer, end):

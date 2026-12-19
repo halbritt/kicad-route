@@ -3017,6 +3017,41 @@ def test_pour_tiles_match_eager_clipping_at_shared_edges_and_corners():
         expected = [(bb, piece.Format()) for bb, piece in pieces if bridge._pour_hits(bb, query)]
         assert [(bb, piece.Format()) for bb, piece in tiles.query(query)] == expected
 
+    for box in ((-500000, -500000, 500000, 500000),    # only the boundary of the hole
+                (490000, -10000, 510000, 10000),       # crosses the boundary
+                (-5000000, -10000, 5000000, 10000),    # spans several tiles
+                (5120000, 0, 5200000, 1000000)):       # tangent to the outer edge
+        probe = bridge._pour_rect_poly(*box)
+        areas = []
+        for _, piece in pieces:
+            clipped = pcbnew.SHAPE_POLY_SET(probe)
+            clipped.BooleanIntersection(piece)
+            areas.append(clipped.Area())
+        assert tiles.touches(probe) == (sum(areas) > 0)
+
+
+def test_pour_contact_uses_tracks_on_layers_without_fills(tmp_path):
+    from tests.e2e_rust_router.kicad_verify import BoardBuilder
+
+    b = BoardBuilder(copper_layers=4, seed=7801)
+    left, right = (4_000_000, 5_000_000), (16_000_000, 5_000_000)
+    b.set_rect_outline(0, 0, 20_000_000, 10_000_000)
+    fp = b.add_footprint('J1', left)
+    b.add_pad(fp, '1', 'GND', left, attrib=pcbnew.PAD_ATTRIB_PTH, drill_size_nm=(400000, 400000))
+    b.add_via('GND', right, 600000, 300000)
+    for x0, x1 in [(1_000_000, 7_000_000), (13_000_000, 19_000_000)]:
+        zone = b.add_zone('GND', [pcbnew.F_Cu], [(x0, 2_000_000), (x1, 2_000_000),
+                                                 (x1, 8_000_000), (x0, 8_000_000)])
+        zone.SetFilledPolysList(pcbnew.F_Cu, bridge._pour_rect_poly(x0, 2_000_000, x1, 8_000_000))
+        zone.SetIsFilled(True)
+    path = tmp_path / 'relay.kicad_pcb'
+    before = bridge._extract_pour_facts(path, b.board)
+    assert before['layers']['GND@F.Cu']['islands_off_main'] == 1
+    b.add_track('GND', left, right, 200000, layer=pcbnew.B_Cu)
+    after = bridge._extract_pour_facts(path, b.board)
+    assert after['layers']['GND@F.Cu']['islands_off_main'] == 0
+    assert after['pads']['J1.1@F.Cu']['tracks_attached'] == 1
+
 
 def test_m3_3_extract_pour_facts_unions_overlapping_unnamed_zones(tmp_path):
     board = pcbnew.BOARD()
