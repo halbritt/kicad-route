@@ -1,4 +1,5 @@
 mod companions;
+mod early_drc;
 mod exit_search;
 #[cfg(target_os = "linux")]
 mod lifetime;
@@ -2497,6 +2498,7 @@ fn summarize_routing(route_output: &crate::model::Output) -> RoutingSummary {
 }
 
 struct NativeRouteStage<'a> {
+    observer: Option<crate::BaselineObserver<'a>>,
     dir: &'a Path,
     measurement: Option<(
         &'a AdmittedInputs,
@@ -2511,6 +2513,7 @@ impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for NativeRouteStage<'a> {
     fn from(dir: &'a P) -> Self {
         Self {
             dir: dir.as_ref(),
+            observer: None,
             measurement: None,
         }
     }
@@ -2536,6 +2539,7 @@ fn phase_rust_route_with_hook<'a>(
     let NativeRouteStage {
         dir: staging_dir,
         measurement: measure,
+        observer,
     } = stage.into();
     if let Err(err) = check_cancel_or_deadline(deadline) {
         push_failed_phase(result, "rust_route", Duration::ZERO, err.1.clone(), None);
@@ -2576,10 +2580,11 @@ fn phase_rust_route_with_hook<'a>(
             alternates: vec![],
         },
         None => match catch_unwind(AssertUnwindSafe(|| {
-            crate::run_json_with_threads_and_control_outcome(
+            crate::solve_observed(
                 request_bytes,
                 Some(route_control(deadline)),
                 threads,
+                observer,
             )
         })) {
             Ok(out) => out,
@@ -3242,7 +3247,8 @@ struct SavedBeforeDrc {
 // Owned by one staged operation. No path lookup or reuse across operations.
 struct ValidationEvidence {
     reference: Option<SavedBeforeDrc>,
-    measured: Option<measured_refill::Checked>,
+    checked: Option<early_drc::Checked>,
+    apply_started: Option<Instant>,
 }
 
 struct RustExportStep {
@@ -4211,7 +4217,12 @@ fn run_rust_apply_validate<'scope>(
     let mut attempt = 0usize;
     loop {
         let (t_apply, early_report) = early_drc.take().map_or_else(
-            || (Instant::now(), None),
+            || {
+                (
+                    evidence.apply_started.take().unwrap_or_else(Instant::now),
+                    None,
+                )
+            },
             |(time, report)| (time, Some(report)),
         );
         if let Err((st, msg)) = check_cancel_or_deadline(deadline) {
@@ -4222,20 +4233,45 @@ fn run_rust_apply_validate<'scope>(
         let temporary = after_dir.join(dest_name);
         // Re-serialize the complete plan above, including every admission
         // check. Only the first, byte-identical proposal can consume an
-        // earlier KiCad refill. Repairs, relocated tables and rule probes
+        // earlier KiCad check. Repairs, relocated tables and rule probes
         // continue through an independent CLI invocation.
-        let checked = evidence.measured.take().filter(|c| {
+        let prior = evidence.checked.take().filter(|c| {
             attempt == 0
-                && needs_refill
-                && saved_before_drc.is_some()
                 && admitted.footprint_table.is_none()
                 && published_table.is_none()
                 && admitted.dru_bytes.is_none()
-                && c.inputs
-                    .matches(dest_name, &applied.bytes, drc_pro_bytes.as_deref())
+                && c.matches(
+                    dest_name,
+                    &applied.bytes,
+                    drc_pro_bytes.as_deref(),
+                    needs_refill,
+                )
         });
+        let detail = prior.as_ref().map(|c| c.detail.to_owned());
+        let checked = match prior.map(|c| c.result).transpose() {
+            Ok(Some(mut check)) => {
+                if let Some(saved) = check.reference.take() {
+                    *saved_before_drc = Some(saved);
+                }
+                if saved_before_drc.is_none() || check.filled.is_some() != needs_refill {
+                    return fail(
+                        result,
+                        t_apply,
+                        OperationStatus::InternalError,
+                        "incomplete earlier DRC evidence".into(),
+                        None,
+                    );
+                }
+                Some(check)
+            }
+            Ok(None) => None,
+            Err((st, msg, child)) => return fail(result, t_apply, st, msg, child),
+        };
         let reused = checked.is_some();
-        let staged_bytes = checked.as_ref().map_or(&applied.bytes, |c| &c.filled);
+        let staged_bytes = checked
+            .as_ref()
+            .and_then(|c| c.filled.as_ref())
+            .unwrap_or(&applied.bytes);
         if early_report.is_none() {
             if let Err((st, msg)) = stage_candidate(&after_dir, staged_bytes) {
                 return fail(result, t_apply, st, msg, None);
@@ -4336,7 +4372,7 @@ fn run_rust_apply_validate<'scope>(
             debug_assert!(attempt > 0 && !need_before && probe_setup.is_none() && !reused);
             report
         } else if let Some(c) = checked {
-            measured_bytes = Some(c.filled);
+            measured_bytes = c.filled;
             Ok((c.report, c.child))
         } else if run_parallel {
             std::thread::scope(|s| {
@@ -4776,7 +4812,7 @@ fn run_rust_apply_validate<'scope>(
             phase: "native_apply_validate".to_owned(),
             status: "ok".to_owned(),
             elapsed_ms: t_apply.elapsed().as_millis() as u64,
-            detail: reused.then(|| "used final measure_refilled_copper DRC and saved board".into()),
+            detail,
             child: Some(after_child),
         });
         return Ok(saved_candidate_bytes);
@@ -5157,14 +5193,42 @@ fn execute_staged_phases(
         };
         let mut evidence = ValidationEvidence {
             reference: saved_before_drc,
-            measured: None,
+            checked: None,
+            apply_started: None,
         };
         // Phase 4: rust_route
-        let (mut route_output, staged_plan, alternates) = phase_rust_route_with_hook(
+        let check = early_drc::Pending::default();
+        let reference_needed = evidence.reference.is_none();
+        let bytes = &request_bytes;
+        let start = |plan: &crate::model::Output| {
+            let mut plan = plan.clone();
+            plan.request_sha256 = Some(req_sha.clone());
+            check.start(scope, move |cancel| {
+                early_drc::prepare(
+                    config,
+                    admitted,
+                    staging_dir,
+                    bytes,
+                    &plan,
+                    reference_needed,
+                    cancel,
+                    deadline,
+                    stage_lease,
+                )
+            });
+        };
+        let eligible = use_rust_bridge
+            && config.threads >= 2
+            && refill_mode != RefillMode::Measure
+            && admitted.dru_bytes.is_none()
+            && admitted.footprint_table.is_none()
+            && published_table.is_none();
+        let outcome = phase_rust_route_with_hook(
             &request_bytes,
             &req_sha,
             &admitted.source_sha256,
             NativeRouteStage {
+                observer: eligible.then_some(&start as crate::BaselineObserver<'_>),
                 dir: staging_dir,
                 measurement: (refill_mode == RefillMode::Measure).then_some((
                     admitted,
@@ -5178,7 +5242,30 @@ fn execute_staged_phases(
             config.threads,
             result,
             None,
-        )?;
+        );
+        let won = outcome.is_ok()
+            && result.winning_arm.as_deref() == Some(crate::SolveStrategy::baseline().name);
+        // DRC may finish after the last arm. Charge that wait to validation
+        // and keep the search phase independent of the worker's lifetime.
+        let wait = Instant::now();
+        match check.finish(won) {
+            Ok(Some(checked)) => {
+                evidence.checked = Some(checked);
+                evidence.apply_started = Some(wait);
+            }
+            Ok(None) => {}
+            Err((st, msg)) => {
+                push_failed_phase(
+                    result,
+                    "native_apply_validate",
+                    wait.elapsed(),
+                    msg.clone(),
+                    None,
+                );
+                return Err((st, msg));
+            }
+        }
+        let (mut route_output, staged_plan, alternates) = outcome?;
         execute_phase5_and_publish(
             scope,
             prepared,

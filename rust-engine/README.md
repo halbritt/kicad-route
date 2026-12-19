@@ -60,6 +60,15 @@ during search. This requires at least two threads. The source and candidate
 still pass through KiCad. Use the operation's total elapsed time when
 comparing runs because individual phases can overlap.
 
+When the baseline strategy completes a route and other strategies are
+still searching 100 ms later, Rust can start KiCad validation in private
+staging. The router still ranks every strategy. It discards the early
+check if another strategy wins. Reuse requires an identical board, output
+name, project and refill policy. A matching KiCad failure blocks publication.
+The worker skips measured routing, custom rule files and footprint tables.
+The operation records reuse in `native_apply_validate`, including any wait
+for the check after the last strategy finishes.
+
 When a refill repair competes with cheaper portfolio routes, each board
 gets its own KiCad check in a private directory. An idle worker can check
 the repair alongside up to three alternatives. The router considers the

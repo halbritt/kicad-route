@@ -4174,11 +4174,16 @@ fn same_generated_copper(a: &Output, b: &Output) -> bool {
         })
 }
 
+// Staging may inspect one completed proposal. It cannot affect the
+// ranking, counters, order of alternates, or the public solver API.
+type BaselineObserver<'a> = &'a (dyn Fn(&Output) + Sync);
+
 fn run_with_thermal_contacts_outcome(
     input: Input,
     control: Option<budget::RouteControl>,
     contacts: &std::collections::BTreeSet<(String, String)>,
     threads: usize,
+    observer: Option<BaselineObserver<'_>>,
 ) -> PortfolioOutcome {
     let threads = threads.max(1);
     let source = input.source_id.clone();
@@ -4234,6 +4239,7 @@ fn run_with_thermal_contacts_outcome(
             }
         };
         let arm_count = threads.min(NUM_PORTFOLIO_ARMS);
+        let remaining = std::sync::atomic::AtomicUsize::new(arm_count);
         let outcomes: Vec<((bool, usize, usize, u128, u64, usize), &'static str, Output)> = (0
             ..arm_count)
             .into_par_iter()
@@ -4241,6 +4247,12 @@ fn run_with_thermal_contacts_outcome(
                 let strategy = SolveStrategy::for_arm(arm_idx);
                 let mut engine = Engine::from_model(Arc::clone(&model), control, strategy, true);
                 let out = solve_engine_with_thermal_contacts(&mut engine, &source, contacts);
+                if let Some(observer) = observer {
+                    let left = remaining.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    if arm_idx == 0 && left > 1 && out.status == Status::Complete {
+                        observer(&out);
+                    }
+                }
                 let zone_split_risk = usize::from(
                     !model.input.zones.is_empty() && strategy.via_cost_num > strategy.via_cost_den,
                 );
@@ -4318,7 +4330,7 @@ pub fn run_with_thermal_contacts_and_threads(
     contacts: &std::collections::BTreeSet<(String, String)>,
     threads: usize,
 ) -> Output {
-    run_with_thermal_contacts_outcome(input, control, contacts, threads).output
+    run_with_thermal_contacts_outcome(input, control, contacts, threads, None).output
 }
 
 pub fn run_json(bytes: &[u8]) -> Output {
@@ -4342,6 +4354,15 @@ pub fn run_json_with_threads_and_control_outcome(
     control: Option<RouteControl>,
     threads: usize,
 ) -> PortfolioOutcome {
+    solve_observed(bytes, control, threads, None)
+}
+
+fn solve_observed(
+    bytes: &[u8],
+    control: Option<RouteControl>,
+    threads: usize,
+    observer: Option<BaselineObserver<'_>>,
+) -> PortfolioOutcome {
     let threads = threads.max(1);
     if bytes.len() > identity::MAX_REQUEST_BYTES {
         return PortfolioOutcome {
@@ -4357,9 +4378,13 @@ pub fn run_json_with_threads_and_control_outcome(
     // Deserialize directly into the contract: going through Value first would
     // erase duplicate keys, including a second `tracks` field hiding copper.
     let mut outcome = match serde_json::from_slice::<Input>(bytes) {
-        Ok(input) => {
-            run_with_thermal_contacts_outcome(input, control, &Default::default(), threads)
-        }
+        Ok(input) => run_with_thermal_contacts_outcome(
+            input,
+            control,
+            &Default::default(),
+            threads,
+            observer,
+        ),
         Err(error) => {
             let source = serde_json::from_slice::<serde_json::Value>(bytes)
                 .ok()

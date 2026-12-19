@@ -1,5 +1,6 @@
 //! Route two-layer boards whose connectivity depends on refilled copper. Each trial is serialized against the admitted source, refilled in private staging, and measured by KiCad. Carry the original work and expansion budgets across trials and validate the final edit list through the normal publication path.
 
+use super::early_drc::{Checked, Inputs, Report};
 use super::*;
 
 type OpError = (OperationStatus, String);
@@ -11,27 +12,6 @@ fn io_error(e: std::io::Error) -> OpError {
 pub(super) enum Measured {
     Disconnected(String),
     Connected(Output),
-}
-
-// The report and saved bytes come from one successful refill of this
-// exact draft. Keep them together until validation consumes them.
-pub(super) struct Checked {
-    pub(super) inputs: Inputs,
-    pub(super) filled: Vec<u8>,
-    pub(super) report: apply::DrcReport,
-    pub(super) child: ChildProcessRecord,
-}
-
-pub(super) struct Inputs {
-    name: OsString,
-    draft: Vec<u8>,
-    project: Option<Vec<u8>>,
-}
-
-impl Inputs {
-    pub(super) fn matches(&self, name: &OsStr, draft: &[u8], project: Option<&[u8]>) -> bool {
-        self.name == name && self.draft == draft && self.project.as_deref() == project
-    }
 }
 
 // A face is present only when the source actually has copper there.
@@ -400,15 +380,20 @@ pub(super) fn initial(
             combined.expanded_states = states;
             combined.work_used = work;
             if admitted.dru_bytes.is_none() && admitted.footprint_table.is_none() {
-                evidence.measured = Some(Checked {
+                evidence.checked = Some(Checked {
                     inputs: Inputs {
                         name: path.file_name().unwrap().to_owned(),
                         draft: board.bytes,
                         project,
                     },
-                    filled,
-                    report,
-                    child,
+                    refill: true,
+                    detail: "used final measure_refilled_copper DRC and saved board",
+                    result: Ok(Report {
+                        reference: None,
+                        filled: Some(filled),
+                        report,
+                        child,
+                    }),
                 });
             }
             return Ok(Some(Measured::Connected(combined)));
