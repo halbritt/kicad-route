@@ -13,6 +13,27 @@ pub(super) enum Measured {
     Connected(Output),
 }
 
+// The report and saved bytes come from one successful refill of this
+// exact draft. Keep them together until validation consumes them.
+pub(super) struct Checked {
+    pub(super) inputs: Inputs,
+    pub(super) filled: Vec<u8>,
+    pub(super) report: apply::DrcReport,
+    pub(super) child: ChildProcessRecord,
+}
+
+pub(super) struct Inputs {
+    name: OsString,
+    draft: Vec<u8>,
+    project: Option<Vec<u8>>,
+}
+
+impl Inputs {
+    pub(super) fn matches(&self, name: &OsStr, draft: &[u8], project: Option<&[u8]>) -> bool {
+        self.name == name && self.draft == draft && self.project.as_deref() == project
+    }
+}
+
 // A face is present only when the source actually has copper there.
 // The experiment broadens the trigger, never the existing repair allowance.
 fn eligible(
@@ -35,7 +56,7 @@ pub(super) fn initial(
     deadline: Instant,
     output_limit: usize,
     lease: Option<&std::process::ChildStdin>,
-    before: &mut Option<SavedBeforeDrc>,
+    evidence: &mut ValidationEvidence,
     result: &mut OperationResult,
 ) -> Result<Option<Measured>, OpError> {
     let Ok(original) = serde_json::from_slice::<Input>(bytes) else {
@@ -69,6 +90,7 @@ pub(super) fn initial(
     // Export, measured routing and publication use the same admitted source,
     // cleared DRC exclusions and native refill. Retain this operation's saved
     // reference only. Every new copper proposal still gets its own report.
+    let before = &mut evidence.reference;
     if before.is_none() {
         *before = Some(
             prepare_before_drc_in_dir(
@@ -210,7 +232,7 @@ pub(super) fn initial(
             status: "ok".into(),
             elapsed_ms: start.elapsed().as_millis() as u64,
             detail: Some(summary.clone()),
-            child: Some(child),
+            child: Some(child.clone()),
         });
         if states >= original.max_expansions
             || work >= original.limits.max_work
@@ -348,6 +370,18 @@ pub(super) fn initial(
             combined.added_vias = vias;
             combined.expanded_states = states;
             combined.work_used = work;
+            if admitted.dru_bytes.is_none() && admitted.footprint_table.is_none() {
+                evidence.measured = Some(Checked {
+                    inputs: Inputs {
+                        name: path.file_name().unwrap().to_owned(),
+                        draft: board.bytes,
+                        project,
+                    },
+                    filled,
+                    report,
+                    child,
+                });
+            }
             return Ok(Some(Measured::Connected(combined)));
         }
         let debt = counts
@@ -658,6 +692,21 @@ pub(super) fn initial(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measurement_identifies_the_draft_and_the_cleared_project() {
+        let name = OsStr::new("board.kicad_pcb");
+        let inputs = Inputs {
+            name: name.to_owned(),
+            draft: b"draft".to_vec(),
+            project: Some(b"rules".to_vec()),
+        };
+        assert!(inputs.matches(name, b"draft", Some(b"rules")));
+        assert!(!inputs.matches(OsStr::new("other.kicad_pcb"), b"draft", Some(b"rules")));
+        assert!(!inputs.matches(name, b"other", Some(b"rules")));
+        assert!(!inputs.matches(name, b"draft", Some(b"other")));
+        assert!(!inputs.matches(name, b"draft", None));
+    }
 
     #[test]
     fn optional_trigger_adds_only_unfiltered_dual_face_planes() {

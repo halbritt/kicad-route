@@ -5970,3 +5970,43 @@ def test_route_native_nets_partial_connectivity_under_rust_bridge(native_board, 
     board = pcbnew.LoadBoard(str(out))
     board.BuildConnectivity()
     assert board.GetConnectivity().GetUnconnectedCount(False) == 0
+
+
+def test_measured_report_requires_the_same_publication_name(guarded_cli, tmp_path):
+    from tests.e2e_rust_router.kicad_verify import BoardBuilder
+
+    run, _ = guarded_cli
+    engine = _built_rust_engine(run)
+    b = BoardBuilder(copper_layers=2, seed=9246)
+    b.set_rect_outline(0, 0, 30_000_000, 20_000_000)
+    for i, (net, layers) in enumerate((('GND', [pcbnew.F_Cu, pcbnew.B_Cu]),
+                                        ('VDD', [pcbnew.F_Cu]))):
+        y = 5_000_000 + i * 10_000_000
+        for j, x in enumerate((5_000_000, 25_000_000)):
+            fp = b.add_footprint(f'J{i * 2 + j + 1}', (x, y))
+            b.add_pad(fp, '1', net, (x, y), attrib=pcbnew.PAD_ATTRIB_PTH,
+                      drill_size_nm=(400_000, 400_000))
+        b.add_zone(net, layers, [(x, y + dy) for x, dy in (
+            (1_000_000, -3_000_000), (29_000_000, -3_000_000),
+            (29_000_000, 3_000_000), (1_000_000, 3_000_000))],
+            pad_connection=pcbnew.ZONE_CONNECTION_FULL)
+    source = b.save(tmp_path / 'source').pcb_path
+    original = source.read_bytes()
+    for name in (source.name, 'renamed.kicad_pcb'):
+        destination = tmp_path / name
+        res = run([str(engine), 'route-native', str(source), str(destination),
+                   '--threads', '2'], check=False)
+        op = json.loads(res.stdout)
+        assert res.returncode == 0, (op['phases'], res.stderr)
+        measured = [p for p in op['phases'] if p['phase'] == 'measure_refilled_copper']
+        assert measured, op['phases']
+        final, = [p for p in op['phases'] if p['phase'] == 'native_apply_validate']
+        assert {'--refill-zones', '--save-board', '--severity-all'} <= set(final['child']['argv'])
+        if name == source.name:
+            assert final['child'] == measured[-1]['child']
+            assert 'measure_refilled_copper' in final['detail']
+        else:
+            assert final['child']['argv'] != measured[-1]['child']['argv']
+            assert any(arg.endswith(name) for arg in final['child']['argv'])
+        assert source.read_bytes() == original
+        assert not run_native_drc(destination, refill_zones=True).unconnected_items

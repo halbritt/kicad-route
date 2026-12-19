@@ -54,6 +54,14 @@ during search. This requires at least two threads. The source and candidate
 still pass through KiCad. Use the operation's total elapsed time when
 comparing runs because individual phases can overlap.
 
+When measured routing finishes with a verified refill, Rust can reuse
+that KiCad report and saved board for the first publication attempt.
+It serializes the complete plan again and requires identical draft bytes,
+board filename and project settings. Custom rule files, footprint tables,
+repairs and renamed outputs take the separate DRC path. The operation
+identifies reuse in `native_apply_validate` and includes the original child
+record. The connectivity, introduced-violation and pour checks still run.
+
 If the source has a KiCad project or custom rule file, the router publishes
 each one beside the PCB under the output basename. For example,
 `routed.kicad_pcb` uses `routed.kicad_pro` and `routed.kicad_dru`.

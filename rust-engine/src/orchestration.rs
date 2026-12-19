@@ -2502,7 +2502,7 @@ struct NativeRouteStage<'a> {
         &'a Path,
         usize,
         Option<&'a std::process::ChildStdin>,
-        &'a mut Option<SavedBeforeDrc>,
+        &'a mut ValidationEvidence,
     )>,
 }
 
@@ -2542,7 +2542,7 @@ fn phase_rust_route_with_hook<'a>(
     }
     let t_route = Instant::now();
     let measured = match measure {
-        Some((admitted, python, limit, lease, before)) if admitted.footprint_table.is_none() => {
+        Some((admitted, python, limit, lease, evidence)) if admitted.footprint_table.is_none() => {
             measured_refill::initial(
                 request_bytes,
                 staging_dir,
@@ -2551,7 +2551,7 @@ fn phase_rust_route_with_hook<'a>(
                 deadline,
                 limit,
                 lease,
-                before,
+                evidence,
                 result,
             )?
         }
@@ -3236,6 +3236,12 @@ struct SavedBeforeDrc {
     board_bytes: Vec<u8>,
     report: apply::DrcReport,
     child: Option<ChildProcessRecord>,
+}
+
+// Owned by one staged operation. No path lookup or reuse across operations.
+struct ValidationEvidence {
+    reference: Option<SavedBeforeDrc>,
+    measured: Option<measured_refill::Checked>,
 }
 
 struct RustExportStep {
@@ -3981,9 +3987,10 @@ fn run_rust_apply_validate<'scope>(
     route_output: &mut Output,
     alternates: &[(String, Output)],
     staged_plan: &Path,
-    saved_before_drc: &mut Option<SavedBeforeDrc>,
+    evidence: &mut ValidationEvidence,
     result: &mut OperationResult,
 ) -> Result<Vec<u8>, (OperationStatus, String)> {
+    let saved_before_drc = &mut evidence.reference;
     let t_phase = Instant::now();
     let fail = |result: &mut OperationResult,
                 t: Instant,
@@ -4157,7 +4164,23 @@ fn run_rust_apply_validate<'scope>(
             );
         }
         let temporary = after_dir.join(dest_name);
-        if let Err(e) = write_file_create_new(&temporary, &applied.bytes, 0o644) {
+        // Re-serialize the complete plan above, including every admission
+        // check. Only the first, byte-identical proposal can consume an
+        // earlier KiCad refill. Repairs, relocated tables and rule probes
+        // continue through an independent CLI invocation.
+        let checked = evidence.measured.take().filter(|c| {
+            attempt == 0
+                && needs_refill
+                && saved_before_drc.is_some()
+                && admitted.footprint_table.is_none()
+                && published_table.is_none()
+                && admitted.dru_bytes.is_none()
+                && c.inputs
+                    .matches(dest_name, &applied.bytes, drc_pro_bytes.as_deref())
+        });
+        let reused = checked.is_some();
+        let staged_bytes = checked.as_ref().map_or(&applied.bytes, |c| &c.filled);
+        if let Err(e) = write_file_create_new(&temporary, staged_bytes, 0o644) {
             return fail(
                 result,
                 t_apply,
@@ -4276,7 +4299,11 @@ fn run_rust_apply_validate<'scope>(
 
         let mut before_res = None;
         let mut probe_res = None;
-        let after_res = if run_parallel {
+        let mut measured_bytes = None;
+        let after_res = if let Some(c) = checked {
+            measured_bytes = Some(c.filled);
+            Ok((c.report, c.child))
+        } else if run_parallel {
             std::thread::scope(|s| {
                 let b_handle = if need_before {
                     Some(s.spawn(|| {
@@ -4401,7 +4428,9 @@ fn run_rust_apply_validate<'scope>(
             Ok(r) => r,
             Err((st, msg, child)) => return fail(result, t_apply, st, msg, child),
         };
-        let saved_candidate_bytes = if needs_refill {
+        let saved_candidate_bytes = if let Some(bytes) = measured_bytes {
+            bytes
+        } else if needs_refill {
             match read_bounded_regular(&temporary, MAX_CANDIDATE_BYTES, "refilled candidate board")
             {
                 Ok(b) => b,
@@ -4683,7 +4712,7 @@ fn run_rust_apply_validate<'scope>(
             phase: "native_apply_validate".to_owned(),
             status: "ok".to_owned(),
             elapsed_ms: t_apply.elapsed().as_millis() as u64,
-            detail: None,
+            detail: reused.then(|| "used final measure_refilled_copper DRC and saved board".into()),
             child: Some(after_child),
         });
         return Ok(saved_candidate_bytes);
@@ -5061,6 +5090,10 @@ fn execute_staged_phases(
         } else {
             None
         };
+        let mut evidence = ValidationEvidence {
+            reference: saved_before_drc,
+            measured: None,
+        };
         // Phase 4: rust_route
         let (mut route_output, staged_plan, alternates) = phase_rust_route_with_hook(
             &request_bytes,
@@ -5073,7 +5106,7 @@ fn execute_staged_phases(
                     &config.python,
                     config.max_child_output_bytes,
                     stage_lease,
-                    &mut saved_before_drc,
+                    &mut evidence,
                 )),
             },
             deadline,
@@ -5098,7 +5131,7 @@ fn execute_staged_phases(
             published_table,
             input_has_zones,
             use_rust_bridge,
-            &mut saved_before_drc,
+            &mut evidence,
             &mut route_output,
             &alternates,
             staged_plan,
@@ -5126,7 +5159,7 @@ fn execute_phase5_and_publish<'scope>(
     published_table: Option<Vec<u8>>,
     input_has_zones: bool,
     use_rust_apply: bool,
-    saved_before_drc: &mut Option<SavedBeforeDrc>,
+    evidence: &mut ValidationEvidence,
     route_output: &mut Output,
     alternates: &[(String, Output)],
     staged_plan: PathBuf,
@@ -5175,7 +5208,7 @@ fn execute_phase5_and_publish<'scope>(
             route_output,
             alternates,
             &staged_plan,
-            saved_before_drc,
+            evidence,
             result,
         )?
     } else {
