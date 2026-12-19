@@ -3,12 +3,14 @@
 #[cfg(feature = "cuda")]
 mod device;
 mod prim;
+mod projection_index;
 use super::three_pad_branch::Length;
 use super::{allowed_track_layers, Copper, Engine, Failure, PathEdge, Point, TargetBounds};
-use crate::diff_pair::octilinear_elbow_paths;
+use crate::diff_pair::elbow_options;
 use crate::negotiate::{BlockedFrontier, TrialBudget};
 pub(crate) use prim::Forests;
 use prim::{Choice, Prim};
+use projection_index::ProjectionIndex;
 
 // The distance to a point along an octilinear trace changes slope only on
 // its axial and diagonal projections. Emit exact integer centerline contacts.
@@ -185,12 +187,9 @@ pub(super) fn between(
     // Prim's algorithm gives each component at most one incoming span. A blocked
     // span leaves two independent copper islands for the ordinary search.
     let deadline = expanded.saturating_add(share).min(budget.current_limit);
-    let mut forest = Prim::planned(
-        &engine.shared_forests,
-        &pins,
-        deadline - *expanded,
-        work.limits().max_search_entries - storage,
-    );
+    let mut spare = work.limits().max_search_entries - storage;
+    let mut contacts = ProjectionIndex::new(n, deadline - *expanded, &mut spare);
+    let mut forest = Prim::planned(&engine.shared_forests, &pins, deadline - *expanded, spare);
     let mut edges: Vec<(usize, PathEdge)> = Vec::new();
     let mut cluster: Vec<_> = (0..n).collect();
     let mut joins = 0;
@@ -204,45 +203,19 @@ pub(super) fn between(
                 if mask & layers & (1 << layer) == 0 {
                     continue;
                 }
-                let mut nearest_contact = b;
-                let mut shortest = Length::between(a, b);
-                let reach = (a[0] - b[0]).abs() + (a[1] - b[1]).abs();
-                for &(tree, edge) in &edges {
-                    work.charge(1)?;
-                    let PathEdge::Track {
-                        start,
-                        end,
-                        layer: face,
-                    } = edge
-                    else {
-                        continue;
-                    };
-                    if tree != cluster[origin] || usize::from(face) != layer {
-                        continue;
-                    }
-                    if let Some(visits) = distant_visits(start, end, a, reach) {
-                        work.charge_each(visits)?;
-                        continue;
-                    }
-                    for q in projections(start, end, a) {
-                        work.charge(1)?;
-                        let length = Length::between(a, q);
-                        if length.compare(shortest).is_lt() {
-                            nearest_contact = q;
-                            shortest = length;
-                        }
-                    }
-                }
+                let nearest_contact =
+                    contacts.nearest(&edges, cluster[origin], layer, a, b, work)?;
                 for dest in [Some(nearest_contact), (nearest_contact != b).then_some(b)]
                     .into_iter()
                     .flatten()
                 {
-                    for mut line in octilinear_elbow_paths(a, dest) {
+                    for mut path in elbow_options(a, dest) {
                         if *expanded >= deadline {
                             break 'tree;
                         }
                         budget.check_before_expand(engine, *expanded, frontier)?;
                         *expanded += 1;
+                        let line = path.points_mut();
                         if line.len() < 2 {
                             continue;
                         }

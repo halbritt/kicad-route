@@ -3767,6 +3767,10 @@ impl Elbow {
     pub(crate) fn points(&self) -> &[Point] {
         &self.points[..self.len]
     }
+
+    pub(crate) fn points_mut(&mut self) -> &mut [Point] {
+        &mut self.points[..self.len]
+    }
 }
 
 pub(crate) fn elbow_options(a: Point, b: Point) -> impl Iterator<Item = Elbow> {
