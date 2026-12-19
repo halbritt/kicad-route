@@ -1,0 +1,130 @@
+//! Costs, settlement and predecessor links describe the same search key.
+//! Keep one hash table per direction. A separate dense arena avoids copying
+//! large path edges on every rehash. Admission still counts each logical
+//! entry independently, including roots which do not have predecessors.
+use rustc_hash::FxHashMap;
+use std::hash::Hash;
+
+const ROOT: u32 = u32::MAX;
+
+struct Record {
+    cost: u64,
+    parent: u32,
+    settled: bool,
+}
+
+pub(super) struct Records<K, P> {
+    records: FxHashMap<K, Record>,
+    parents: Vec<P>,
+    settled: usize,
+}
+
+impl<K: Eq + Hash, P> Records<K, P> {
+    pub fn new() -> Self {
+        Self {
+            records: FxHashMap::default(),
+            parents: Vec::new(),
+            settled: 0,
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+    pub fn parents(&self) -> usize {
+        self.parents.len()
+    }
+    pub fn settled(&self) -> usize {
+        self.settled
+    }
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.records.contains_key(key)
+    }
+    pub fn get(&self, key: &K) -> Option<&u64> {
+        self.records.get(key).map(|r| &r.cost)
+    }
+    pub fn parent(&self, key: &K) -> Option<&P> {
+        self.parents.get(self.records.get(key)?.parent as usize)
+    }
+    pub fn add_root(&mut self, key: K) {
+        self.records.insert(
+            key,
+            Record {
+                cost: 0,
+                parent: ROOT,
+                settled: false,
+            },
+        );
+    }
+    pub fn pending(&self, key: &K, cost: u64) -> bool {
+        self.records
+            .get(key)
+            .is_some_and(|r| !r.settled && r.cost == cost)
+    }
+    pub fn settle(&mut self, key: &K, cost: u64) -> bool {
+        let Some(r) = self.records.get_mut(key) else {
+            return false;
+        };
+        if r.settled || r.cost != cost {
+            return false;
+        }
+        r.settled = true;
+        self.settled += 1;
+        true
+    }
+    /// Additional queue, cost and parent entries for an improvement.
+    /// Reverse seeds may lower an existing cost without reopening the key.
+    #[inline]
+    pub fn extra(&self, key: &K, cost: u64, seed: bool) -> Option<usize> {
+        match self.records.get(key) {
+            None => Some(3),
+            Some(r) if r.cost <= cost || (!seed && r.settled) => None,
+            Some(r) => Some(1 + usize::from(r.parent == ROOT)),
+        }
+    }
+    #[inline]
+    pub fn update(&mut self, key: K, cost: u64, parent: P) {
+        let r = self.records.entry(key).or_insert(Record {
+            cost,
+            parent: ROOT,
+            settled: false,
+        });
+        r.cost = cost;
+        if r.parent == ROOT {
+            // The search storage ceiling is below u32::MAX.
+            r.parent = self.parents.len() as u32;
+            self.parents.push(parent);
+        } else {
+            self.parents[r.parent as usize] = parent;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_logical_storage_and_settlement_on_replacement_and_stale_pop() {
+        let mut index = Records::new();
+        index.add_root(7);
+        assert_eq!(index.parent(&7), None);
+        assert_eq!(index.extra(&2, 31, false), Some(3));
+        index.update(2, 31, 7);
+        assert_eq!(index.extra(&2, 29, false), Some(1));
+        index.update(2, 29, 3);
+        assert_eq!(index.parent(&2), Some(&3));
+        assert_eq!((index.len(), index.parents()), (2, 1));
+        assert!(!index.settle(&2, 31));
+        assert!(index.pending(&2, 29));
+        assert!(index.settle(&2, 29));
+        assert_eq!(index.extra(&2, 18, false), None);
+        assert_eq!(index.extra(&2, 18, true), Some(1));
+        index.update(2, 18, 4);
+        assert!(!index.pending(&2, 18));
+        assert_eq!(index.settled(), 1);
+        assert_eq!(index.parents(), 1);
+    }
+}

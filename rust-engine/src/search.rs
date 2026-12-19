@@ -21,6 +21,8 @@ mod prewired_trees;
 mod terminal_forest;
 pub(crate) mod thermal_stitch;
 pub(crate) use pad_forest::route_shared_footprint_branches;
+mod records;
+use records::Records;
 mod reverse_sources;
 mod routing_mesh;
 mod three_pad_branch;
@@ -36,7 +38,7 @@ use crate::Engine;
 #[cfg(test)]
 use contact_bound::contact_steps;
 use contact_bound::TargetBounds;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 
@@ -2005,7 +2007,8 @@ fn search_component_path(
                         Err(e) => return Err(e),
                     };
                     let via_mask = span_mask(pv.start_layer as usize, pv.end_layer as usize);
-                    for c in targets.iter().flatten() {
+                    for goal in &goal_bounds {
+                        let c = &goal.copper;
                         if let Copper::ZoneFill {
                             zone,
                             poly,
@@ -2014,7 +2017,7 @@ fn search_component_path(
                         {
                             if zone.refillable {
                                 if (1u32 << layer_idx) & via_mask != 0
-                                    && c.touches_via(&probe_via, stackup, &engine.work)?
+                                    && goal.touches_via(&probe_via, stackup, &engine.work)?
                                     && landings
                                         .borrow_mut()
                                         .on_segment(poly, pv.at, pv.at, &engine.work)?
@@ -2025,8 +2028,8 @@ fn search_component_path(
                                 continue;
                             }
                         }
-                        if (c.layer_mask(stackup) & via_mask) != 0
-                            && c.touches_via(&probe_via, stackup, &engine.work)?
+                        if (goal.mask & via_mask) != 0
+                            && goal.touches_via(&probe_via, stackup, &engine.work)?
                         {
                             return Ok(true);
                         }
@@ -2892,11 +2895,7 @@ fn target_escape_reachable(
                                             kind,
                                             locked: false,
                                         };
-                                        if target.copper.touches_via(
-                                            &probe_via,
-                                            stackup,
-                                            &engine.work,
-                                        )? {
+                                        if target.touches_via(&probe_via, stackup, &engine.work)? {
                                             let vkey = (p, prev_l);
                                             if start_set.contains(&vkey) {
                                                 return Ok(true);
@@ -4138,9 +4137,12 @@ enum MeetRecord {
     Joined { fwd_key: BiKey, bwd_key: BiKey },
 }
 
+type ForwardRecords = Records<State, (State, PathEdge)>;
+type BackwardRecords = Records<BiKey, BwdStep>;
+
 fn reconstruct_bi_path(
-    parent_fwd: &FxHashMap<State, (State, PathEdge)>,
-    parent_bwd: &FxHashMap<BiKey, BwdStep>,
+    best_fwd: &ForwardRecords,
+    best_bwd: &BackwardRecords,
     work: &WorkBudget,
     rec: &MeetRecord,
     total_cost: u64,
@@ -4160,7 +4162,7 @@ fn reconstruct_bi_path(
         MeetRecord::DirectFwd(goal_state) => {
             points.push(goal_state.at);
             let mut s = goal_state;
-            while let Some((previous, edge)) = parent_fwd.get(&s) {
+            while let Some((previous, edge)) = best_fwd.parent(&s) {
                 work.charge(1)?;
                 edges.push(*edge);
                 s = *previous;
@@ -4175,7 +4177,7 @@ fn reconstruct_bi_path(
             edges.push(PathEdge::Via(pv));
             points.push(prev.at);
             let mut s = prev;
-            while let Some((previous, edge)) = parent_fwd.get(&s) {
+            while let Some((previous, edge)) = best_fwd.parent(&s) {
                 work.charge(1)?;
                 edges.push(*edge);
                 s = *previous;
@@ -4199,7 +4201,7 @@ fn reconstruct_bi_path(
                 run_origin_nm: 0,
             };
             points.push(s.at);
-            while let Some((previous, edge)) = parent_fwd.get(&s) {
+            while let Some((previous, edge)) = best_fwd.parent(&s) {
                 work.charge(1)?;
                 edges.push(*edge);
                 s = *previous;
@@ -4210,7 +4212,7 @@ fn reconstruct_bi_path(
             let mut cur = Some(bwd_key);
             while let Some(k) = cur {
                 work.charge(1)?;
-                let step = parent_bwd.get(&k).expect("backward parent step exists");
+                let step = best_bwd.parent(&k).expect("backward parent step exists");
                 edges.push(step.edge);
                 let next_pt = match step.edge {
                     PathEdge::Track { end, .. } => end,
@@ -4265,8 +4267,7 @@ fn seed_backward_a_star(
     via_cache: &mut FxHashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)>,
     mut frontier: Option<&mut crate::negotiate::BlockedFrontier>,
     q_bwd: &mut BinaryHeap<Reverse<(u64, TieG, BiKey)>>,
-    best_bwd: &mut FxHashMap<BiKey, u64>,
-    parent_bwd: &mut FxHashMap<BiKey, BwdStep>,
+    best_bwd: &mut BackwardRecords,
     best_fwd_meet: &FxHashMap<BiKey, u64>,
     best_mu: &mut Option<(u64, MeetRecord)>,
 ) -> Result<(), Failure> {
@@ -4301,18 +4302,14 @@ fn seed_backward_a_star(
         }))
     };
     let mut record_seed = |bkey: BiKey, g_seed: u64, step: BwdStep| -> Result<(), Failure> {
-        if best_bwd.get(&bkey).is_some_and(|&old| old <= g_seed) {
+        let Some(extra) = best_bwd.extra(&bkey, g_seed, true) else {
             return Ok(());
-        }
-        let extra = 1
-            + usize::from(!best_bwd.contains_key(&bkey))
-            + usize::from(!parent_bwd.contains_key(&bkey));
+        };
         engine
             .work
-            .search_storage(q_bwd.len() + best_bwd.len() + parent_bwd.len() + extra)?;
+            .search_storage(q_bwd.len() + best_bwd.len() + best_bwd.parents() + extra)?;
         engine.work.charge(1)?;
-        best_bwd.insert(bkey, g_seed);
-        parent_bwd.insert(bkey, step);
+        best_bwd.update(bkey, g_seed, step);
         if last_forward_state.is_none() {
             let h = sources.estimate(bkey.at, bkey.layer, min_step, via_bound, &engine.work)?;
             let (a, b) = match step.edge {
@@ -4513,11 +4510,7 @@ fn seed_backward_a_star(
                                             kind,
                                             locked: false,
                                         };
-                                        if target.copper.touches_via(
-                                            &probe_via,
-                                            stackup,
-                                            &engine.work,
-                                        )? {
+                                        if target.touches_via(&probe_via, stackup, &engine.work)? {
                                             let v_pen = match history {
                                                 Some(hist) if !hist.is_empty() => {
                                                     engine.work.charge(1)?;
@@ -4628,7 +4621,7 @@ fn has_unseeded_full_track_landing(
     net: u32,
     sources: &ReverseSources<'_>,
     targets: &[TargetBounds<'_>],
-    best_bwd: &FxHashMap<BiKey, u64>,
+    best_bwd: &BackwardRecords,
     mut frontier: Option<&mut crate::negotiate::BlockedFrontier>,
     finished: &impl Fn(Point, usize, Option<PathEdge>) -> Result<bool, Failure>,
 ) -> Result<bool, Failure> {
@@ -4701,7 +4694,7 @@ fn can_any_via_only_reach(
     via_only_pts: &[Point],
     targets: &[TargetBounds<'_>],
     route_radius: i64,
-    best_bwd: &FxHashMap<BiKey, u64>,
+    best_bwd: &BackwardRecords,
     l_count: usize,
     work: &WorkBudget,
 ) -> Result<bool, Failure> {
@@ -4981,15 +4974,11 @@ fn walk_multilayer_bidirectional(
     let mut reverse_sources: Option<ReverseSources> = None;
 
     let mut q_fwd: BinaryHeap<Reverse<(u64, TieG, State)>> = BinaryHeap::new();
-    let mut best_fwd: FxHashMap<State, u64> = FxHashMap::default();
+    let mut best_fwd = ForwardRecords::new();
     let mut best_fwd_meet: FxHashMap<BiKey, u64> = FxHashMap::default();
-    let mut settled_fwd: FxHashSet<State> = FxHashSet::default();
-    let mut parent_fwd: FxHashMap<State, (State, PathEdge)> = FxHashMap::default();
 
     let mut q_bwd: BinaryHeap<Reverse<(u64, TieG, BiKey)>> = BinaryHeap::new();
-    let mut best_bwd: FxHashMap<BiKey, u64> = FxHashMap::default();
-    let mut settled_bwd: FxHashSet<BiKey> = FxHashSet::default();
-    let mut parent_bwd: FxHashMap<BiKey, BwdStep> = FxHashMap::default();
+    let mut best_bwd = BackwardRecords::new();
 
     let mut via_cache: FxHashMap<(Point, u8), (Vec<(u8, PlacedViaKey, u64)>, Vec<(u8, u8, bool)>)> =
         FxHashMap::default();
@@ -4998,7 +4987,7 @@ fn walk_multilayer_bidirectional(
     for &(at, layer, via_only) in starts {
         engine
             .work
-            .search_storage(q_fwd.len() + best_fwd.len() + parent_fwd.len() + 2)?;
+            .search_storage(q_fwd.len() + best_fwd.len() + best_fwd.parents() + 2)?;
         engine.work.charge(1)?;
         let initial = State {
             at,
@@ -5025,7 +5014,7 @@ fn walk_multilayer_bidirectional(
             },
             initial,
         )));
-        best_fwd.insert(initial, 0);
+        best_fwd.add_root(initial);
         if via_only {
             via_only_unpopped += 1;
             if engine.strategy().smallest_island_first && !via_only_pts.contains(&at) {
@@ -5104,12 +5093,12 @@ fn walk_multilayer_bidirectional(
             || {
                 q_fwd.len()
                     + best_fwd.len()
-                    + parent_fwd.len()
-                    + settled_fwd.len()
+                    + best_fwd.parents()
+                    + best_fwd.settled()
                     + q_bwd.len()
                     + best_bwd.len()
-                    + parent_bwd.len()
-                    + settled_bwd.len()
+                    + best_bwd.parents()
+                    + best_bwd.settled()
                     + best_fwd_meet.len()
                     + via_cache.len()
             },
@@ -5118,18 +5107,18 @@ fn walk_multilayer_bidirectional(
         // found on the current copper needs no further expansion.
         if *expanded >= budget.current_limit {
             if let Some((cost, ref record)) = best_mu {
-                return reconstruct_bi_path(&parent_fwd, &parent_bwd, &engine.work, record, cost);
+                return reconstruct_bi_path(&best_fwd, &best_bwd, &engine.work, record, cost);
             }
         }
         if reverse_sources.is_some() {
             while let Some(Reverse((_, tie_g, st))) = q_fwd.peek() {
-                if best_fwd.get(st) == Some(&tie_g.g) && !settled_fwd.contains(st) {
+                if best_fwd.pending(st, tie_g.g) {
                     break;
                 }
                 q_fwd.pop();
             }
             while let Some(Reverse((_, tie_g, bk))) = q_bwd.peek() {
-                if best_bwd.get(bk) == Some(&tie_g.g) && !settled_bwd.contains(bk) {
+                if best_bwd.pending(bk, tie_g.g) {
                     break;
                 }
                 q_bwd.pop();
@@ -5160,7 +5149,7 @@ fn walk_multilayer_bidirectional(
                     || (via_only_unpopped == 0 && mu <= min_f_bwd)
                     || surface_deadline.is_some_and(|stop| *expanded >= stop)
                 {
-                    return reconstruct_bi_path(&parent_fwd, &parent_bwd, &engine.work, rec, mu);
+                    return reconstruct_bi_path(&best_fwd, &best_bwd, &engine.work, rec, mu);
                 }
                 if only_through_vias
                     && try_terminal_segments
@@ -5168,8 +5157,7 @@ fn walk_multilayer_bidirectional(
                     && refinement_deadline(engine, join_start, mu)
                         .is_some_and(|stop| *expanded >= stop)
                 {
-                    let path =
-                        reconstruct_bi_path(&parent_fwd, &parent_bwd, &engine.work, rec, mu)?;
+                    let path = reconstruct_bi_path(&best_fwd, &best_bwd, &engine.work, rec, mu)?;
                     if via_minimal(&path)? {
                         return Ok(path);
                     }
@@ -5248,7 +5236,7 @@ fn walk_multilayer_bidirectional(
                     }
                 }
             }
-            if best_fwd.get(&state) != Some(&cost) || !settled_fwd.insert(state) {
+            if !best_fwd.settle(&state, cost) {
                 continue;
             }
             // A cheaper ordinary arrival can take every planar exit available
@@ -5284,7 +5272,7 @@ fn walk_multilayer_bidirectional(
                         starts,
                         targets,
                         &track_ok_on_layer,
-                        q_fwd.len() + best_fwd.len() + parent_fwd.len(),
+                        q_fwd.len() + best_fwd.len() + best_fwd.parents(),
                         via_cost,
                         history,
                         budget,
@@ -5299,7 +5287,7 @@ fn walk_multilayer_bidirectional(
                             starts,
                             targets,
                             &track_ok_on_layer,
-                            q_fwd.len() + best_fwd.len() + parent_fwd.len(),
+                            q_fwd.len() + best_fwd.len() + best_fwd.parents(),
                             via_cost,
                             history,
                             budget,
@@ -5316,7 +5304,7 @@ fn walk_multilayer_bidirectional(
                             starts,
                             targets,
                             &track_ok_on_layer,
-                            q_fwd.len() + best_fwd.len() + parent_fwd.len(),
+                            q_fwd.len() + best_fwd.len() + best_fwd.parents(),
                             via_cost,
                             history,
                             budget,
@@ -5338,7 +5326,7 @@ fn walk_multilayer_bidirectional(
                             &track_ok_on_layer,
                             q_fwd.len()
                                 + best_fwd.len()
-                                + parent_fwd.len()
+                                + best_fwd.parents()
                                 + proposal
                                     .as_ref()
                                     .map_or(0, |path| path.edges.len() + path.points.len()),
@@ -5368,7 +5356,7 @@ fn walk_multilayer_bidirectional(
                             starts,
                             targets,
                             &track_ok_on_layer,
-                            q_fwd.len() + best_fwd.len() + parent_fwd.len(),
+                            q_fwd.len() + best_fwd.len() + best_fwd.parents(),
                             via_cost,
                             history,
                             budget,
@@ -5423,7 +5411,6 @@ fn walk_multilayer_bidirectional(
                     frontier.as_deref_mut(),
                     &mut q_bwd,
                     &mut best_bwd,
-                    &mut parent_bwd,
                     &best_fwd_meet,
                     &mut best_mu,
                 )?;
@@ -5462,13 +5449,13 @@ fn walk_multilayer_bidirectional(
                     && finished(
                         state.at,
                         state.layer as usize,
-                        parent_fwd.get(&state).map(|(_, e)| *e),
+                        best_fwd.parent(&state).map(|(_, e)| *e),
                     )?)
             {
                 if reverse_sources.is_none() {
                     return reconstruct_bi_path(
-                        &parent_fwd,
-                        &parent_bwd,
+                        &best_fwd,
+                        &best_bwd,
                         &engine.work,
                         &MeetRecord::DirectFwd(state),
                         cost,
@@ -5484,12 +5471,12 @@ fn walk_multilayer_bidirectional(
             if !state.via_only && track_ok_on_layer[state.layer as usize] {
                 let l_idx = state.layer as usize;
                 if try_terminal_segments && reverse_sources.is_none() {
-                    let previous = parent_fwd.get(&state);
+                    let previous = best_fwd.parent(&state);
                     let changed_heading = match previous {
                         None | Some((_, PathEdge::Via(_))) => true,
                         Some((parent, PathEdge::Track { start, end, .. })) => {
                             engine.work.charge(1)?;
-                            match parent_fwd.get(parent) {
+                            match best_fwd.parent(parent) {
                                 Some((
                                     _,
                                     PathEdge::Track {
@@ -5543,8 +5530,8 @@ fn walk_multilayer_bidirectional(
                         if let Some(tail) = tail {
                             if unpenalized_terminal(engine, history, &tail.edges)? {
                                 let mut path = reconstruct_bi_path(
-                                    &parent_fwd,
-                                    &parent_bwd,
+                                    &best_fwd,
+                                    &best_bwd,
                                     &engine.work,
                                     &MeetRecord::DirectFwd(state),
                                     cost.saturating_add(tail.steps),
@@ -5577,8 +5564,8 @@ fn walk_multilayer_bidirectional(
                             };
                             if unpenalized_terminal(engine, history, &[edge])? {
                                 let mut path = reconstruct_bi_path(
-                                    &parent_fwd,
-                                    &parent_bwd,
+                                    &best_fwd,
+                                    &best_bwd,
                                     &engine.work,
                                     &MeetRecord::DirectFwd(state),
                                     priority,
@@ -5597,7 +5584,7 @@ fn walk_multilayer_bidirectional(
                         net,
                         l_idx,
                         state.at,
-                        parent_fwd.get(&state).map(|(_, edge)| *edge),
+                        best_fwd.parent(&state).map(|(_, edge)| *edge),
                         targets,
                     )?
                 } else {
@@ -5665,27 +5652,22 @@ fn walk_multilayer_bidirectional(
                                 "track run cost exceeds routing range",
                             )
                         })?;
-                    if best_fwd.get(&next).is_some_and(|&old| old <= g)
-                        || settled_fwd.contains(&next)
-                    {
+                    let Some(extra) = best_fwd.extra(&next, g, false) else {
                         continue;
-                    }
-                    let extra = 1
-                        + usize::from(!best_fwd.contains_key(&next))
-                        + usize::from(!parent_fwd.contains_key(&next));
+                    };
                     engine.work.search_storage(
                         q_fwd.len()
                             + best_fwd.len()
-                            + parent_fwd.len()
+                            + best_fwd.parents()
                             + q_bwd.len()
                             + best_bwd.len()
-                            + parent_bwd.len()
+                            + best_bwd.parents()
                             + extra,
                     )?;
                     engine.work.charge(1)?;
-                    best_fwd.insert(next, g);
-                    parent_fwd.insert(
+                    best_fwd.update(
                         next,
+                        g,
                         (
                             state,
                             PathEdge::Track {
@@ -5828,26 +5810,20 @@ fn walk_multilayer_bidirectional(
                     if is_goal && best_mu.as_ref().is_none_or(|(c, _)| g < *c) {
                         best_mu = Some((g, MeetRecord::DirectFwdVia { prev: state, pv }));
                     }
-                    if best_fwd.get(&next).is_some_and(|&old| old <= g)
-                        || settled_fwd.contains(&next)
-                    {
+                    let Some(extra) = best_fwd.extra(&next, g, false) else {
                         continue;
-                    }
-                    let extra = 1
-                        + usize::from(!best_fwd.contains_key(&next))
-                        + usize::from(!parent_fwd.contains_key(&next));
+                    };
                     engine.work.search_storage(
                         q_fwd.len()
                             + best_fwd.len()
-                            + parent_fwd.len()
+                            + best_fwd.parents()
                             + q_bwd.len()
                             + best_bwd.len()
-                            + parent_bwd.len()
+                            + best_bwd.parents()
                             + extra,
                     )?;
                     engine.work.charge(1)?;
-                    best_fwd.insert(next, g);
-                    parent_fwd.insert(next, (state, PathEdge::Via(pv)));
+                    best_fwd.update(next, g, (state, PathEdge::Via(pv)));
                     if !is_goal {
                         let fkey = BiKey {
                             at: state.at,
@@ -5911,7 +5887,7 @@ fn walk_multilayer_bidirectional(
                     }
                 }
             }
-            if best_bwd.get(&bkey) != Some(&cost) || !settled_bwd.insert(bkey) {
+            if !best_bwd.settle(&bkey, cost) {
                 continue;
             }
             if only_through_vias && bkey.arrived_by_via {
@@ -5963,11 +5939,9 @@ fn walk_multilayer_bidirectional(
                         layer: bkey.layer,
                         arrived_by_via: false,
                     };
-                    if best_bwd.get(&next_key).is_some_and(|&old| old <= g)
-                        || settled_bwd.contains(&next_key)
-                    {
+                    let Some(extra) = best_bwd.extra(&next_key, g, false) else {
                         continue;
-                    }
+                    };
                     engine.clear_last_block_generated();
                     if !engine.legal_edge_on(net, l_idx, q, bkey.at)? {
                         any_track_blocked = true;
@@ -5981,22 +5955,19 @@ fn walk_multilayer_bidirectional(
                         }
                         continue;
                     }
-                    let extra = 1
-                        + usize::from(!best_bwd.contains_key(&next_key))
-                        + usize::from(!parent_bwd.contains_key(&next_key));
                     engine.work.search_storage(
                         q_fwd.len()
                             + best_fwd.len()
-                            + parent_fwd.len()
+                            + best_fwd.parents()
                             + q_bwd.len()
                             + best_bwd.len()
-                            + parent_bwd.len()
+                            + best_bwd.parents()
                             + extra,
                     )?;
                     engine.work.charge(1)?;
-                    best_bwd.insert(next_key, g);
-                    parent_bwd.insert(
+                    best_bwd.update(
                         next_key,
+                        g,
                         BwdStep {
                             next: Some(bkey),
                             edge: PathEdge::Track {
@@ -6107,27 +6078,22 @@ fn walk_multilayer_bidirectional(
                     };
                     let g =
                         add_search_cost(cost, engine.layer_policy.via_step(v_cost, v_penalty)?)?;
-                    if best_bwd.get(&next_key).is_some_and(|&old| old <= g)
-                        || settled_bwd.contains(&next_key)
-                    {
+                    let Some(extra) = best_bwd.extra(&next_key, g, false) else {
                         continue;
-                    }
-                    let extra = 1
-                        + usize::from(!best_bwd.contains_key(&next_key))
-                        + usize::from(!parent_bwd.contains_key(&next_key));
+                    };
                     engine.work.search_storage(
                         q_fwd.len()
                             + best_fwd.len()
-                            + parent_fwd.len()
+                            + best_fwd.parents()
                             + q_bwd.len()
                             + best_bwd.len()
-                            + parent_bwd.len()
+                            + best_bwd.parents()
                             + extra,
                     )?;
                     engine.work.charge(1)?;
-                    best_bwd.insert(next_key, g);
-                    parent_bwd.insert(
+                    best_bwd.update(
                         next_key,
+                        g,
                         BwdStep {
                             next: Some(bkey),
                             edge: PathEdge::Via(pv),
@@ -6174,7 +6140,7 @@ fn walk_multilayer_bidirectional(
     }
 
     if let Some((mu, ref rec)) = best_mu {
-        return reconstruct_bi_path(&parent_fwd, &parent_bwd, &engine.work, rec, mu);
+        return reconstruct_bi_path(&best_fwd, &best_bwd, &engine.work, rec, mu);
     }
     Err(Failure::new(
         Status::Unroutable,

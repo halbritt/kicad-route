@@ -73,6 +73,7 @@ pub(super) struct TargetBounds<'a> {
     pub(super) hi: Point,
     pub(super) mask: u32,
     slanted: Option<SlantedCapsule>,
+    fill_rows: std::sync::OnceLock<Box<geometry::PolygonRows>>,
 }
 
 impl<'a> TargetBounds<'a> {
@@ -117,8 +118,31 @@ impl<'a> TargetBounds<'a> {
             hi,
             mask: copper.layer_mask(stackup),
             slanted,
+            fill_rows: Default::default(),
         })
     }
+    pub(super) fn touches_via(
+        &self,
+        via: &crate::model::Via,
+        stackup: &[String],
+        work: &WorkBudget,
+    ) -> Result<bool, Failure> {
+        if let Copper::ZoneFill { poly, .. } = self.copper {
+            if poly.outer.len() >= 64 {
+                // Same primitive charge and layer guard as Copper::touches_via.
+                work.charge(1)?;
+                if self.mask & Copper::Via(via).layer_mask(stackup) == 0 {
+                    return Ok(false);
+                }
+                let rows = self
+                    .fill_rows
+                    .get_or_init(|| Box::new(geometry::PolygonRows::new(poly)));
+                return Ok(geometry::via_lands_on_indexed_fill(via, poly, rows));
+            }
+        }
+        self.copper.touches_via(via, stackup, work)
+    }
+
     /// Native center contact used by both fanout and coarse routing candidates.
     pub(super) fn surface_contact(
         &self,
@@ -223,6 +247,7 @@ pub(super) fn contact_steps(p: Point, target: Copper<'_>, width: i64, grid: i64)
     TargetBounds {
         copper: target,
         slanted: SlantedCapsule::for_copper(target),
+        fill_rows: Default::default(),
         lo,
         hi,
         mask: 0,
