@@ -7,6 +7,30 @@ import pytest
 from lab import native_speed as speed
 
 
+def test_public_panels_generate_both_sizes_and_preserve_inputs(tmp_path):
+    pcbnew = pytest.importorskip("pcbnew")
+    from lab import native_fixtures
+
+    root = tmp_path / "boards"
+    native_fixtures.generate(root)
+    for panel, count in (("standard", 4), ("power", 2), ("array", 2)):
+        cases = json.loads((root / f"{panel}.json").read_bytes())["cases"]
+        assert len(cases) == len({c["name"] for c in cases}) == count
+        for i, case in enumerate(cases):
+            assert case["role"] == "development"
+            speed.rsi_eval._case_inputs(case, 900_000)
+            if panel == "standard":
+                continue
+            board = pcbnew.LoadBoard(case["board"])
+            assert board.GetCopperLayerCount() == 10
+            assert len(list(board.GetPads())) == (32 << i) ** 2 + 10
+            assert bool(list(board.Zones())) == (panel == "power")
+            assert case["args"] == ["--limits", str(root / "limits.json"),
+                                    "--max-expansions", "1000000"]
+    with pytest.raises(FileExistsError):
+        native_fixtures.generate(root)
+
+
 def sample(wall, states=120):
     return dict(identity=dict(status="unroutable", threads=4, winner=None,
                               routing=dict(expanded_states=states, work_used=180,

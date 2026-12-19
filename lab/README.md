@@ -63,6 +63,28 @@ An exhausted or unroutable solve is eligible only if both builds reproduce
 it consistently. It contributes time but counts as a failed route. This
 comparison leaves the campaign and independent quality checks untouched.
 
+### Public timing panels
+
+Generate the inputs once and pass each panel separately to the paired
+command above. KiCad can assign fresh item UUIDs at generation time. Retain
+the generated files alongside the run and give both builds those same files.
+
+```sh
+mise run host:exec -- --weight 1 --timeout 5m -- /usr/bin/python3 -B -m lab.native_fixtures "$PANELS"
+```
+
+| Panel | Cases |
+| --- | --- |
+| `standard.json` | Four-layer congestion (T4-04), route demo, bus, AC length matching |
+| `power.json` | 32×32 and 64×64 plated power arrays, four signals and two internal ground planes |
+| `array.json` | The same layouts with ground routed as a signal and no planes |
+
+The generated congestion and array cases use one million expansions and
+250 million work units for both builds. Keep exhausted cases in the results
+and identify them separately. Removing a plane changes the ground routing
+task, so compare revisions within each panel. The difference between panels
+does not isolate refill time.
+
 ### Host-specific profile builds
 
 To try profile-guided optimization (PGO), select saved JSON requests from
