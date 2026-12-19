@@ -71,7 +71,7 @@ pub struct NegotiationStats {
     pub expanded_states: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BlockedProbe {
     Edge {
         layer: u8,
@@ -88,9 +88,9 @@ pub enum BlockedProbe {
 #[derive(Clone, Debug, Default)]
 pub struct BlockedFrontier {
     probes: Vec<BlockedProbe>,
-    seen: BTreeSet<BlockedProbe>,
+    seen: rustc_hash::FxHashSet<BlockedProbe>,
     static_probes: Vec<BlockedProbe>,
-    static_seen: BTreeSet<BlockedProbe>,
+    static_seen: rustc_hash::FxHashSet<BlockedProbe>,
     total_seen: u64,
     truncated: bool,
 }
@@ -126,26 +126,22 @@ impl BlockedFrontier {
 
     fn push_probe(&mut self, probe: BlockedProbe, from_generated: bool) {
         self.total_seen = self.total_seen.saturating_add(1);
-        if from_generated {
-            if self.probes.len() >= MAX_FRONTIER_PROBES {
-                if !self.seen.contains(&probe) {
-                    self.truncated = true;
-                }
-                return;
-            }
-            if self.seen.insert(probe) {
-                self.probes.push(probe);
-            }
+        // Only the vectors determine replay order. Once a distinct probe
+        // overflowed either cap, another lookup in a full set cannot change
+        // the result. The other class can still have room.
+        let (probes, seen, cap) = if from_generated {
+            (&mut self.probes, &mut self.seen, MAX_FRONTIER_PROBES)
         } else {
-            if self.static_probes.len() >= MAX_STATIC_FRONTIER_PROBES {
-                if !self.static_seen.contains(&probe) {
-                    self.truncated = true;
-                }
-                return;
-            }
-            if self.static_seen.insert(probe) {
-                self.static_probes.push(probe);
-            }
+            (
+                &mut self.static_probes,
+                &mut self.static_seen,
+                MAX_STATIC_FRONTIER_PROBES,
+            )
+        };
+        if probes.len() >= cap {
+            self.truncated = self.truncated || !seen.contains(&probe);
+        } else if seen.insert(probe) {
+            probes.push(probe);
         }
     }
 
@@ -4330,6 +4326,43 @@ mod tests {
         assert_eq!(f.len(), MAX_FRONTIER_PROBES);
         assert_eq!(f.total_seen(), (MAX_FRONTIER_PROBES + 51) as u64);
         assert!(f.is_truncated());
+    }
+
+    #[test]
+    fn full_frontier_preserves_first_occurrences_and_only_truncates_on_a_miss() {
+        for generated in [false, true] {
+            let cap = if generated {
+                MAX_FRONTIER_PROBES
+            } else {
+                MAX_STATIC_FRONTIER_PROBES
+            };
+            let probe = |i: usize| BlockedProbe::ViaSite {
+                start_layer: 0,
+                end_layer: 1,
+                at: [-(i as i64), 10],
+            };
+            let mut f = BlockedFrontier::new();
+            let expected: Vec<_> = (0..cap).map(probe).collect();
+            for &p in expected.iter().chain(expected.iter().rev()) {
+                f.push_probe(p, generated);
+            }
+            assert_eq!(f.total_seen(), 2 * cap as u64);
+            assert!(!f.is_truncated());
+            f.push_probe(probe(cap), generated);
+            assert!(f.is_truncated());
+            f.push_probe(probe(cap + 1), generated);
+            f.push_probe(probe(0), !generated);
+            f.push_probe(probe(0), !generated);
+            let (full, other) = if generated {
+                (f.probes(), f.static_probes())
+            } else {
+                (f.static_probes(), f.probes())
+            };
+            assert_eq!(full, expected);
+            assert_eq!(other, [probe(0)]);
+            assert_eq!(f.total_seen(), 2 * cap as u64 + 4);
+            assert!(f.is_truncated());
+        }
     }
 
     #[test]
