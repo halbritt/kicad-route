@@ -22,6 +22,27 @@ fn position(o: Copper<'_>) -> Point {
         _ => unreachable!(),
     }
 }
+
+// KiCad may identify a track or the via at its end in otherwise identical
+// unconnected-item reports. On a two-layer repair, prefer their shared
+// point when it lies in the original window between the terminals. The
+// actual reported IDs still select the components to reconnect.
+fn anchor(terminal: Copper<'_>, opposite: Point, vias: &[Via]) -> Point {
+    let Copper::Track(t) = terminal else {
+        return position(terminal);
+    };
+    if (0..2)
+        .all(|k| (t.start[k].min(opposite[k])..=t.start[k].max(opposite[k])).contains(&t.end[k]))
+        && vias.iter().any(|v| {
+            v.net == t.net && v.at == t.end && (v.start_layer == t.layer || v.end_layer == t.layer)
+        })
+    {
+        t.end
+    } else {
+        t.start
+    }
+}
+
 fn paint_bit(
     w: &Window,
     b: &mut [u64],
@@ -121,8 +142,8 @@ pub(super) fn change(
         if protect.contains(&n) {
             return Ok(None);
         };
-        let a = position(ends[0]);
-        let b = position(ends[1]);
+        let a = anchor(ends[0], position(ends[1]), &q.vias);
+        let b = anchor(ends[1], position(ends[0]), &q.vias);
         let edge = q
             .board_outline
             .as_ref()
@@ -397,4 +418,82 @@ pub(super) fn change(
     *states += m.exp;
     *work += m.work;
     result.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_window_uses_the_coincident_inward_terminal() {
+        let track = Track {
+            id: String::new(),
+            net: 3,
+            start: [120, -70],
+            end: [80, -30],
+            width_nm: 7,
+            layer: "B.Cu".into(),
+            locked: false,
+        };
+        let via = Via {
+            id: String::new(),
+            net: 3,
+            at: track.end,
+            diameter_nm: 20,
+            drill_nm: 10,
+            start_layer: "F.Cu".into(),
+            end_layer: "B.Cu".into(),
+            kind: ViaKind::Through,
+            locked: false,
+        };
+        let copper = Copper::Track(&track);
+        let other = [0, 0];
+        let vias = std::slice::from_ref(&via);
+        assert_eq!(
+            anchor(copper, other, vias),
+            anchor(Copper::Via(&via), other, vias)
+        );
+        let reversed = Track {
+            start: track.end,
+            end: track.start,
+            ..track.clone()
+        };
+        assert_eq!(anchor(Copper::Track(&reversed), other, vias), track.end);
+        assert_eq!(anchor(copper, [80, -30], vias), track.end);
+        assert_eq!(anchor(copper, [80, -31], vias), track.start);
+        assert_eq!(anchor(copper, [130, 20], vias), track.start);
+        assert_eq!(anchor(copper, other, &[]), track.start);
+        assert_eq!(
+            anchor(
+                copper,
+                other,
+                &[Via {
+                    net: 7,
+                    ..via.clone()
+                }]
+            ),
+            track.start
+        );
+        assert_eq!(
+            anchor(
+                copper,
+                other,
+                &[Via {
+                    at: [81, -30],
+                    ..via.clone()
+                }]
+            ),
+            track.start
+        );
+        assert_eq!(
+            anchor(
+                copper,
+                other,
+                &[Via {
+                    end_layer: "In1.Cu".into(),
+                    ..via
+                }]
+            ),
+            track.start
+        );
+    }
 }
