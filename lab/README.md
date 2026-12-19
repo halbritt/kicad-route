@@ -67,6 +67,19 @@ boards where both the native run and the single-threaded replay completed.
 It is null if no board passed both. A mismatch anywhere prevents all scores.
 This comparison leaves the campaign and independent quality checks untouched.
 
+To isolate GPU acceleration, pass the same CUDA-enabled executable and
+bridge to both sides and add `--baseline-cuda off --candidate-cuda prewarm`.
+Either side can use `auto`, `off`, `prewarm` or `force`. An omitted mode
+inherits `KICAD_ROUTE_CUDA`. The selected modes in `inputs.json` apply to
+both native and replay subprocesses. Prewarming needs a multithreaded
+native export with copper zones. The separate replay starts cold.
+
+For a diagnostic pass, export `KICAD_ROUTE_CUDA_TRACE=1`. Each sample
+records reported device calls by function and status code. An empty
+count gives no evidence of acceleration. A nonzero device status indicates
+an unsuccessful call and possible CPU fallback. Run timings with tracing
+disabled to leave logging out of the measured path.
+
 ### Timing the solver separately
 
 Use the same `rust-engine/examples/time_solve.rs` in both revisions. Build

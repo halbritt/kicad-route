@@ -116,16 +116,42 @@ def test_panel_skips_holdouts_and_alternates_orders(tmp_path, monkeypatch):
 
     def run(directory, engine, bridge, case, *args):
         order.append(directory.name)
+        assert args[-1] == ("prewarm" if directory.name.endswith("candidate") else "off")
         return sample(1)
 
     monkeypatch.setattr(speed, "sample", run)
     monkeypatch.setattr(speed.subprocess, "check_output", lambda *args, **kwargs: "test")
     output = tmp_path / "results"
     builds = ["--baseline", sys.executable, __file__, "--candidate", sys.executable, __file__]
-    speed.main([*builds, "--panel", str(panel), "--output", str(output), "--repeats", "2"])
+    speed.main([*builds, "--panel", str(panel), "--output", str(output), "--repeats", "2",
+                "--baseline-cuda", "off", "--candidate-cuda", "prewarm"])
+    assert json.loads((output / "inputs.json").read_bytes())["cuda_modes"] == {
+        "baseline": "off", "candidate": "prewarm"}
     assert order == ["0-0-baseline", "0-0-candidate", "0-1-candidate", "0-1-baseline",
                      "1-0-candidate", "1-0-baseline", "1-1-baseline", "1-1-candidate"]
     assert json.loads((output / "summary.json").read_bytes())["native_wall_speedup"] == 1
+
+
+def test_cuda_mode_is_local_to_measured_child_and_reports_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("KICAD_ROUTE_CUDA", "auto")
+    monkeypatch.setenv("KICAD_ROUTE_CUDA_TRACE", "1")
+    cmd = [sys.executable, "-c", """
+import os
+print(os.environ["KICAD_ROUTE_CUDA"])
+print("route_warm device_status=0")
+print("route_forest pins=2048 groups=256 steps=64 device_status=0 us=79")
+print("route_contacts points=25 comparisons=625 device_status=-1")
+print("route_contacts points=25 comparisons=625 device_status=-1")
+print("other device_status=-1")
+"""]
+    result = speed.measure(tmp_path, "forced", cmd, "force")
+    assert result["exit"] == 0
+    assert result["cuda_calls"] == {"route_warm": {"0": 1}, "route_forest": {"0": 1},
+                                    "route_contacts": {"-1": 2}}
+    assert (tmp_path / "forced.log").read_bytes().startswith(b"force\n")
+    monkeypatch.delenv("KICAD_ROUTE_CUDA_TRACE")
+    assert "cuda_calls" not in speed.measure(tmp_path, "inherited", cmd)
+    assert (tmp_path / "inherited.log").read_bytes().startswith(b"auto\n")
 
 
 def test_project_footprint_dependencies_are_frozen_and_staged(tmp_path):

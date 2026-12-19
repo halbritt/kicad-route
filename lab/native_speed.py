@@ -56,22 +56,40 @@ def board_digest(board, source):
     return sha(HIDDEN_FIELD.sub(normalize, board))
 
 
-def measure(directory, name, cmd):
+def device_calls(log):
+    """Count the router's optional CUDA status lines outside the timer."""
+    counts = {}
+    with log.open("rb") as stream:
+        for line in stream:
+            match = re.match(rb"^(route_(?:warm|contacts|nearest|forest)) .*?device_status=(-?\d+)(?:\s|$)", line)
+            if match:
+                codes = counts.setdefault(match[1].decode(), {})
+                code = match[2].decode()
+                codes[code] = codes.get(code, 0) + 1
+    return counts
+
+
+def measure(directory, name, cmd, cuda=None):
     """Use the child's wait4 record. RSS is a high-water mark, not a sum."""
     argv = list(map(str, cmd))
-    with (directory / f"{name}.log").open("xb") as log:
+    env = None if cuda is None else dict(os.environ, KICAD_ROUTE_CUDA=cuda)
+    path = directory / f"{name}.log"
+    with path.open("xb") as log:
         load = os.getloadavg()[0]
         start = time.perf_counter_ns()
         with subprocess.Popen(argv, cwd=directory, stdin=subprocess.DEVNULL,
-                              stdout=log, stderr=subprocess.STDOUT) as proc:
+                              stdout=log, stderr=subprocess.STDOUT, env=env) as proc:
             _, status, usage = os.wait4(proc.pid, 0)
             elapsed = time.perf_counter_ns() - start
             proc.returncode = os.waitstatus_to_exitcode(status)
-    return dict(command=argv, exit=proc.returncode, wall_s=elapsed / 1e9, load=load,
-                cpu_s=usage.ru_utime + usage.ru_stime, peak_rss_kib=usage.ru_maxrss)
+    record = dict(command=argv, exit=proc.returncode, wall_s=elapsed / 1e9, load=load,
+                  cpu_s=usage.ru_utime + usage.ru_stime, peak_rss_kib=usage.ru_maxrss)
+    if "KICAD_ROUTE_CUDA_TRACE" in os.environ:
+        record["cuda_calls"] = device_calls(path)
+    return record
 
 
-def sample(directory, engine, bridge, case, identity, python, engine_sha):
+def sample(directory, engine, bridge, case, identity, python, engine_sha, cuda=None):
     directory.mkdir()
     source, args, options, frozen = rsi_eval._stage_case(case, identity["input"], directory)
     if libraries(case, source.parent) != identity["libraries"]:
@@ -86,7 +104,7 @@ def sample(directory, engine, bridge, case, identity, python, engine_sha):
         engine, "route-native", source, output, "--native-bridge", bridge,
         "--python", python, "--operation-result", op, "--save-request", request,
         "--timeout-ms", identity["input"]["route_timeout_ms"], *args,
-    ])
+    ], cuda)
     for path, expected in frozen.items():
         if rsi_eval._sha(path) != expected:
             raise ValueError(f"staged input changed: {path}")
@@ -111,7 +129,7 @@ def sample(directory, engine, bridge, case, identity, python, engine_sha):
                   phases=[(p["phase"], p["elapsed_ms"]) for p in operation["phases"]],
                   output_sha256=publication.get("output_sha256"))
     raw = directory / "replay.json"
-    replay = measure(directory, "replay", [engine, "--threads", "1", request, raw])
+    replay = measure(directory, "replay", [engine, "--threads", "1", request, raw], cuda)
     result = json.loads(raw.read_bytes())
     if (result.get("request_sha256") != digest or rsi_eval._sha(request) != digest
             or result["status"] not in {"complete", "unroutable", "budget_exhausted", "work_exhausted"}
@@ -190,6 +208,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("baseline", "candidate"):
         parser.add_argument(f"--{name}", required=True, nargs=2, type=Path, metavar=("ENGINE", "BRIDGE"))
+        parser.add_argument(f"--{name}-cuda", choices=("auto", "off", "prewarm", "force"),
+                            help=f"set KICAD_ROUTE_CUDA for {name} native and replay processes")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--panel", type=Path, help="JSON cases in the RSI format, development only")
     source.add_argument("--board", type=Path, action="append", help="board and adjacent sidecars")
@@ -213,9 +233,12 @@ def main(argv=None):
     root = args.output.resolve()
     root.mkdir(parents=True)
     tools = {str(p): rsi_eval._sha(p) for pair in builds.values() for p in pair}
+    cuda = os.environ.get("KICAD_ROUTE_CUDA")
+    modes = {label: getattr(args, f"{label}_cuda") or cuda for label in builds}
     write(root / "inputs.json", dict(cases=inputs, tools=tools, platform=platform.platform(),
           python=args.python, kicad=subprocess.check_output(["kicad-cli", "version"], text=True).strip(),
-          cuda=os.environ.get("KICAD_ROUTE_CUDA"), repeats=args.repeats))
+          cuda=cuda, cuda_modes=modes, cuda_trace="KICAD_ROUTE_CUDA_TRACE" in os.environ,
+          repeats=args.repeats))
     samples = {c["name"]: {k: [] for k in builds} for c in cases}
     for n in range(args.repeats):
         for i, case in enumerate(cases):
@@ -223,7 +246,7 @@ def main(argv=None):
             for label in list(builds)[::(-1 if (n + i) % 2 else 1)]:
                 path = root / f"{n}-{i}-{label}"
                 row = sample(path, *builds[label], case, inputs[name], args.python,
-                             tools[str(builds[label][0])])
+                             tools[str(builds[label][0])], modes[label])
                 samples[name][label].append(row)
                 print(f"{n} {name} {label}  native {row['native']['wall_s']:.4f}s"
                       f" {row['identity']['status']}  replay {row['replay']['wall_s']:.4f}s"
