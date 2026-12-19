@@ -43,6 +43,19 @@ fn boxes_near(a: Point, b: Point, lo: Point, hi: Point, gap2: i128, inclusive: b
     compare(4 * (x * x + y * y), sq(gap2), inclusive)
 }
 
+// An interior projection has squared distance area² / length², where
+// area is the cross product and length2 is the squared segment length.
+#[inline]
+fn normal_near(area: i128, length2: i128, gap2: i128, inclusive: bool) -> bool {
+    compare(
+        4 * sq(area),
+        sq(gap2)
+            .checked_mul(length2)
+            .expect("validated geometry product"),
+        inclusive,
+    )
+}
+
 // gap2 is twice the physical distance, retaining odd-nm half widths exactly.
 #[inline]
 pub fn point_near_segment(p: Point, a: Point, b: Point, gap2: i128, inclusive: bool) -> bool {
@@ -63,13 +76,7 @@ pub fn point_near_segment(p: Point, a: Point, b: Point, gap2: i128, inclusive: b
         let e = sub(p, b);
         return compare(4 * dot(e, e), sq(gap2), inclusive);
     }
-    compare(
-        4 * sq(cross(v, w)),
-        sq(gap2)
-            .checked_mul(len2)
-            .expect("validated geometry product"),
-        inclusive,
-    )
+    normal_near(cross(v, w), len2, gap2, inclusive)
 }
 pub(crate) fn orientation(a: Point, b: Point, c: Point) -> i128 {
     cross(sub(b, a), sub(c, a))
@@ -112,13 +119,45 @@ pub fn segments_near(a: Point, b: Point, c: Point, d: Point, gap2: i128, inclusi
         let hi = [a[0].max(b[0]), a[1].max(b[1])];
         return segment_near_rect(c, d, lo, hi, gap2, inclusive);
     }
-    if intersects(a, b, c, d) {
+    // Minimize distance to CD along the full line through A and B.
+    // Distance to a convex segment is convex, so a minimum falling
+    // outside AB can be clamped to its nearer endpoint.
+    let v = sub(b, a);
+    let x = sub(c, a);
+    let y = sub(d, a);
+    let first = cross(v, x);
+    let last = cross(v, y);
+    if (first < 0 && last > 0) || (first > 0 && last < 0) {
+        // CD cuts the line at A + t v, t = cross(x,y)/(last-first).
+        let (num, den) = if last > first {
+            (cross(x, y), last - first)
+        } else {
+            (cross(y, x), first - last)
+        };
+        if num < 0 {
+            return point_near_segment(a, c, d, gap2, inclusive);
+        }
+        if num > den {
+            return point_near_segment(b, c, d, gap2, inclusive);
+        }
         return gap2 > 0 || inclusive;
     }
-    point_near_segment(a, c, d, gap2, inclusive)
-        || point_near_segment(b, c, d, gap2, inclusive)
-        || point_near_segment(c, a, b, gap2, inclusive)
-        || point_near_segment(d, a, b, gap2, inclusive)
+    // Both endpoints are on one side. Project the closer one. In
+    // the parallel case either endpoint gives a minimum on the line.
+    let (w, area) = if first.unsigned_abs() <= last.unsigned_abs() {
+        (x, first)
+    } else {
+        (y, last)
+    };
+    let t = dot(v, w);
+    if t <= 0 {
+        return point_near_segment(a, c, d, gap2, inclusive);
+    }
+    let length = dot(v, v);
+    if t >= length {
+        return point_near_segment(b, c, d, gap2, inclusive);
+    }
+    normal_near(area, length, gap2, inclusive)
 }
 #[inline]
 pub fn segment_near_rect(
@@ -175,13 +214,7 @@ pub fn segment_near_rect(
     if t >= length {
         return boxes_near(b, b, lo, hi, gap2, inclusive);
     }
-    compare(
-        4 * sq(area),
-        sq(gap2)
-            .checked_mul(length)
-            .expect("validated geometry product"),
-        inclusive,
-    )
+    normal_near(area, length, gap2, inclusive)
 }
 #[inline]
 pub(crate) fn track_near_core(
@@ -3275,6 +3308,42 @@ mod tests {
             }
             for p in &mut ring {
                 p.swap(0, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_segments_match_intersection_and_all_four_endpoints() {
+        // Vary the slope and both ends of CD independently. This includes
+        // parallel, collinear and crossing lines with the meeting point
+        // before, on and after AB. Both orderings of CD occur in the grid.
+        let points = (-3..=3)
+            .flat_map(|x| (-3..=3).map(move |y| [x, y]))
+            .collect::<Vec<Point>>();
+        for (a, b) in [
+            ([-2, -1], [2, 1]),
+            ([2, -2], [0, 2]),
+            ([1, 1], [-1, -1]),
+            ([-3, 0], [-2, -2]),
+        ] {
+            for &c in &points {
+                for &d in &points {
+                    for gap in [0, 1, 2, 3, 4, 6, 9] {
+                        for inclusive in [false, true] {
+                            let want = (gap > 0 || inclusive)
+                                && (intersects(a, b, c, d)
+                                    || point_near_segment(a, c, d, gap, inclusive)
+                                    || point_near_segment(b, c, d, gap, inclusive)
+                                    || point_near_segment(c, a, b, gap, inclusive)
+                                    || point_near_segment(d, a, b, gap, inclusive));
+                            assert_eq!(
+                                segments_near(a, b, c, d, gap, inclusive),
+                                want,
+                                "{a:?} {b:?}, {c:?} {d:?}, {gap} {inclusive}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
