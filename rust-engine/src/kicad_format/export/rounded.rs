@@ -1,14 +1,96 @@
-//! KiCad's outline for four axis-aligned sides joined by tangent quarter
-//! circles. Validate the entire chain, including midpoints, before emitting
-//! a polygon. Unknown geometry and ambiguous rounding go back to pcbnew.
+//! KiCad outlines for a single circle or four axis-aligned sides joined
+//! by tangent quarter circles. Unknown geometry and ambiguous rounding go
+//! back to pcbnew.
 use super::*;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI};
 
 fn fallback() -> FormatError {
     FormatError::fallback(
         FallbackReason::ComplexEdgeCutsOutline,
         "complex or ambiguous curved Edge.Cuts outline requires pcbnew",
     )
+}
+
+fn round(v: f64) -> Result<i64, FormatError> {
+    if (v.fract().abs() - 0.5).abs() < 1e-6 {
+        Err(fallback())
+    } else {
+        Ok(v.round() as i64)
+    }
+}
+
+// Mid-angles on the mean of the inscribed and circumscribed radii,
+// with the outer radius rounded to nanometers first.
+fn arc_points(r: i64, max_error: Option<i64>, half_angle: f64) -> Result<Vec<Point>, FormatError> {
+    let error = max_error
+        .filter(|&e| (1_000..=50_000).contains(&e) && 20 * e <= r)
+        .ok_or_else(fallback)?;
+    let r = r as f64;
+    let n = round(half_angle / (1.0 - error as f64 / r).acos())?;
+    let step = half_angle / n as f64;
+    let radius = (r + round(r / step.cos())? as f64) / 2.0;
+    (0..n)
+        .map(|k| {
+            let (sin, cos) = ((2 * k + 1) as f64 * step).sin_cos();
+            Ok([round(radius * cos)?, round(radius * sin)?])
+        })
+        .collect()
+}
+
+pub(super) struct Circle {
+    center: Point,
+    r: i64,
+}
+
+pub(super) fn circle(root: &SexprNode<'_>, node: &SexprNode<'_>) -> Result<Circle, FormatError> {
+    let (center, end) = primitive_points(root, node, "center", fallback)?;
+    if center
+        .into_iter()
+        .chain(end)
+        .any(|v| v.unsigned_abs() > 500_000_000)
+        || (center[0] != end[0] && center[1] != end[1])
+    {
+        return Err(fallback());
+    }
+    let r = (center[0] - end[0]).abs() + (center[1] - end[1]).abs();
+    if !(1..=100_000_000).contains(&r) {
+        return Err(fallback());
+    }
+    Ok(Circle { center, r })
+}
+
+impl Circle {
+    pub(super) fn outline(
+        self,
+        max_error: Option<i64>,
+    ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
+        let mut outer = arc_points(self.r, max_error, PI)?;
+        let n = outer.len();
+        // KiCad starts the full turn on the positive x-axis, regardless
+        // of which point on the circle supplied the radius.
+        outer.insert(0, [self.r, 0]);
+        let mut min = [i64::MAX; 2];
+        let mut max = [i64::MIN; 2];
+        for p in &mut outer {
+            for j in 0..2 {
+                p[j] += self.center[j];
+                min[j] = min[j].min(p[j]);
+                max[j] = max[j].max(p[j]);
+            }
+        }
+        // The simplified ring starts immediately after the rightmost
+        // vertex at minimum y. Keep the exact order in the request.
+        outer.rotate_left(3 * n / 4 + 2);
+        Ok((
+            Bounds { min, max },
+            Some(BoardOutline {
+                polygons: vec![OutlinePolygon {
+                    outer,
+                    holes: vec![],
+                }],
+            }),
+        ))
+    }
 }
 
 pub(super) struct Rounded {
@@ -146,31 +228,12 @@ impl Rounded {
         self,
         max_error: Option<i64>,
     ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
-        let error = max_error
-            .filter(|&e| (1_000..=50_000).contains(&e) && 20 * e <= self.r)
-            .ok_or_else(fallback)?;
-        let round = |v: f64| {
-            if (v.fract() - 0.5).abs() < 1e-6 {
-                Err(fallback())
-            } else {
-                Ok(v.round() as i64)
-            }
-        };
-        let r = self.r as f64;
-        let n = round(FRAC_PI_4 / (1.0 - error as f64 / r).acos())?;
-        let step = FRAC_PI_4 / n as f64;
-        // Mid-angles on the mean of the inscribed and circumscribed radii,
-        // with the outer radius rounded to nanometers first.
-        let radius = (r + round(r / step.cos())? as f64) / 2.0;
-        let mut quarter = vec![(self.r, 0)];
-        for k in 0..n {
-            let (sin, cos) = ((2 * k + 1) as f64 * step).sin_cos();
-            quarter.push((round(radius * cos)?, round(radius * sin)?));
-        }
-        quarter.push((0, self.r));
+        let mut quarter = arc_points(self.r, max_error, FRAC_PI_4)?;
+        quarter.insert(0, [self.r, 0]);
+        quarter.push([0, self.r]);
         let mut outer = Vec::with_capacity(quarter.len() * 4);
         for (i, center) in self.centers().into_iter().enumerate() {
-            outer.extend(quarter.iter().map(|&(x, y)| offset(center, i, x, y)));
+            outer.extend(quarter.iter().map(|&[x, y]| offset(center, i, x, y)));
         }
         outer.rotate_left(1);
         Ok((

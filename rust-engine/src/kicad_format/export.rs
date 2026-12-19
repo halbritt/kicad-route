@@ -840,9 +840,10 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                     checked_arcs = true;
                 }
             }
-            "gr_circle" | "gr_poly" | "gr_bezier" | "gr_curve"
-                if node_layer_name(child) == Some("Edge.Cuts") =>
-            {
+            "gr_circle" if node_layer_name(child) == Some("Edge.Cuts") => {
+                rounded::circle(root, child)?;
+            }
+            "gr_poly" | "gr_bezier" | "gr_curve" if node_layer_name(child) == Some("Edge.Cuts") => {
                 return Err(FormatError::fallback(
                     FallbackReason::ComplexEdgeCutsOutline,
                     format!("{tag} on Edge.Cuts requires Python/pcbnew export"),
@@ -1172,6 +1173,19 @@ fn rectangular_primitive(
             "complex or mixed Edge.Cuts rectangle requires Python/pcbnew export",
         )
     };
+    let (min, max) = primitive_points(root, rect, "start", fallback)?;
+    if min[0] >= max[0] || min[1] >= max[1] {
+        return Err(fallback());
+    }
+    Ok(Bounds { min, max })
+}
+
+fn primitive_points(
+    root: &SexprNode<'_>,
+    shape: &SexprNode<'_>,
+    first: &str,
+    fallback: fn() -> FormatError,
+) -> Result<(Point, Point), FormatError> {
     if root
         .children()
         .iter()
@@ -1182,39 +1196,42 @@ fn rectangular_primitive(
         return Err(fallback());
     }
     let mut seen = BTreeSet::new();
-    for field in rect.children() {
+    for field in shape.children() {
         let tag = field.head().ok_or_else(fallback)?;
-        if !matches!(
-            tag,
-            "start" | "end" | "layer" | "stroke" | "width" | "fill" | "uuid" | "tstamp" | "locked"
-        ) || !seen.insert(tag)
+        if (tag != first
+            && !matches!(
+                tag,
+                "end" | "layer" | "stroke" | "width" | "fill" | "uuid" | "tstamp" | "locked"
+            ))
+            || !seen.insert(tag)
         {
             return Err(fallback());
         }
     }
-    if !matches!(rect.find_child("fill").map(|f| f.children()), Some([v]) if matches!(v.as_str(), Some("no" | "none")))
+    if !matches!(shape.find_child("fill").map(|f| f.children()), Some([v]) if matches!(v.as_str(), Some("no" | "none")))
     {
         return Err(fallback());
     }
     let corner = |tag| {
-        let n = rect
+        let n = shape
             .find_child(tag)
             .filter(|n| n.children().len() == 2)
             .ok_or_else(fallback)?;
         parse_xy_pair(n)
     };
-    let min = corner("start")?;
-    let max = corner("end")?;
-    if min[0] >= max[0] || min[1] >= max[1] {
-        return Err(fallback());
-    }
-    Ok(Bounds { min, max })
+    Ok((corner(first)?, corner("end")?))
 }
 
 fn parse_board_bounds_and_outline(
     root: &SexprNode<'_>,
     max_error: Option<i64>,
 ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
+    if let Some(circle) = root
+        .find_children("gr_circle")
+        .find(|n| node_layer_name(n) == Some("Edge.Cuts"))
+    {
+        return rounded::circle(root, circle)?.outline(max_error);
+    }
     if root
         .find_children("gr_arc")
         .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
@@ -3779,7 +3796,7 @@ pub(crate) fn export_with_original(
 
     let (bounds, board_outline) = parse_board_bounds_and_outline(root, bds.max_error_nm)?;
     let mut net_table = NetTable::new(root)?;
-    // Rounded and graphic rectangles went through pcbnew, which keeps
+    // Curved outlines and graphic rectangles went through pcbnew, which keeps
     // explicit source codes. KiCad 10 saves older boards with name-only net
     // references. Recover the original codes without interpreting numeric
     // names as codes, keeping the established line-outline export unchanged.
@@ -3788,6 +3805,7 @@ pub(crate) fn export_with_original(
             && !net_table.legacy_explicit_nets
             && s.find_children("gr_rect")
                 .chain(s.find_children("gr_arc"))
+                .chain(s.find_children("gr_circle"))
                 .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
     }) {
         net_table = NetTable::new(source)?;

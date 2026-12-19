@@ -389,6 +389,94 @@ fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
 }
 
 #[test]
+fn single_circle_matches_kicad_ring_order_and_polygon_bounds() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    let board = |end: &str| {
+        format!(
+            r#"{header}(gr_circle (center 27 31) (end {end})
+            (stroke (width 0.1) (type solid)) (fill no) (layer "Edge.Cuts")
+            (uuid "10000000-0000-4000-8000-000000000001")))"#
+        )
+    };
+    let export = |source: &str, error: &str| {
+        let pro =
+            format!(r#"{{"board":{{"design_settings":{{"rules":{{"max_error":{error}}}}}}}}}"#);
+        export_snapshot_from_bytes(
+            source.as_bytes(),
+            Some(pro.as_bytes()),
+            None,
+            ExportOptions::default(),
+        )
+    };
+    // KiCad 10.0.9 GetBoardPolygonOutlines, one case for each remainder
+    // of the subdivision count modulo four, and all four end directions.
+    for (end, error, min, max, expected) in [
+        (
+            "27 46",
+            "0.010",
+            [12_005_004, 15_994_993],
+            [42_000_000, 46_005_007],
+            "a31838b313506890ac9605ae053b0de8b8d2fbe3ca412ee74e6001126b0f072b",
+        ),
+        (
+            "12 31",
+            "0.001",
+            [12_000_500, 16_000_500],
+            [42_000_000, 45_999_500],
+            "94d17492182d26129e2f9e6328f8cf954d400be54dac0bb1e9b7bf6b5bc8193f",
+        ),
+        (
+            "27 16",
+            "0.007",
+            [11_996_510, 15_998_255],
+            [42_000_000, 46_001_745],
+            "73b76ea30b3b88f21e4bc74a6da3dd2e4c05cb73591ecbb04e08fba79250d4ae",
+        ),
+        (
+            "37 31",
+            "0.002",
+            [16_998_999, 20_999_500],
+            [37_000_000, 41_000_500],
+            "12d6013c55a6a66840dca73595cb06833ebe2cd39c4020da868bbb0463c8e83e",
+        ),
+    ] {
+        let input = export(&board(end), error).unwrap().input;
+        assert_eq!(input.bounds.min, min);
+        assert_eq!(input.bounds.max, max);
+        let outline = input.board_outline.unwrap();
+        assert_eq!(outline.polygons.len(), 1);
+        let ring = &outline.polygons[0].outer;
+        assert_eq!(sha256_hex(&serde_json::to_vec(ring).unwrap()), expected);
+    }
+    let shape = board("42 31");
+    for (source, error) in [
+        (shape.clone(), "0.005"), // An axis vertex lies on a half nanometer.
+        (shape.clone(), "0.0001"),
+        (board("27 31"), "0.010"),
+        (board("27.01 31"), "0.010"),
+        (board("30 35"), "0.010"),
+        (shape.replace("(fill no)", "(fill yes)"), "0.010"),
+        (shape.replace("(fill no)", "(fill no) (fill no)"), "0.010"),
+        (shape.replace("(center", "(unknown 1) (center"), "0.010"),
+        (
+            shape.replace(
+                "(gr_circle",
+                r#"(gr_line (start 0 0) (end 0 1) (layer "Edge.Cuts")) (gr_circle"#,
+            ),
+            "0.010",
+        ),
+    ] {
+        assert!(matches!(
+            export(&source, error),
+            Err(FormatError::Fallback(
+                FallbackReason::ComplexEdgeCutsOutline,
+                _
+            ))
+        ));
+    }
+}
+
+#[test]
 fn streaming_parser_preserves_token_errors_and_escaped_pad_values() {
     use kicad_route_engine::kicad_format::sexpr::{tokenize, MAX_SEXPR_DEPTH};
 

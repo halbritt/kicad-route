@@ -48,6 +48,12 @@ board that was published. Read both the process exit code and the result. Run
 `route-native --help` on the executable for options covering rules, limits, pair
 routing and length matching.
 
+For a single unfilled `gr_circle` on Edge.Cuts with a horizontal or vertical
+radius, the Rust bridge can reproduce KiCad's polygon, including the start
+vertex and the bounds of the tessellated ring. It uses the board or project
+maximum error. Mixed outlines, unsupported tolerances and coordinates close
+to a rounding tie use the normal `pcbnew` fallback in automatic mode.
+
 On boards with copper zones, the automatic bridge can overlap the source
 refill and DRC with Python export and begin extracting source pour contacts
 during search. This requires at least two threads. The source and candidate
