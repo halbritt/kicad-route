@@ -12,6 +12,8 @@ use std::{
 const NONE_U32: u32 = u32::MAX;
 
 #[cfg(target_arch = "x86_64")]
+mod ordered;
+#[cfg(target_arch = "x86_64")]
 mod packed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -817,6 +819,8 @@ pub(crate) struct SpatialIndex<K, V> {
     nodes: Vec<Option<TreapNode<K, V>>>,
     free: Vec<u32>,
     root: u32,
+    #[cfg(target_arch = "x86_64")]
+    ordered: ordered::Cache,
 }
 
 impl<K: SpatialKey, V> SpatialIndex<K, V> {
@@ -825,6 +829,8 @@ impl<K: SpatialKey, V> SpatialIndex<K, V> {
             nodes: Vec::new(),
             free: Vec::new(),
             root: NONE_U32,
+            #[cfg(target_arch = "x86_64")]
+            ordered: ordered::Cache::default(),
         }
     }
 
@@ -979,6 +985,10 @@ impl<K: SpatialKey, V> SpatialIndex<K, V> {
     }
 
     pub fn insert(&mut self, key: K, value: V, net: u32, bounds: CopperAabb) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.ordered = ordered::Cache::default();
+        }
         let priority = key.priority();
         let idx = self.alloc_node(TreapNode {
             copper: bounds,
@@ -1052,6 +1062,10 @@ impl<K: SpatialKey, V> SpatialIndex<K, V> {
     }
 
     pub fn remove(&mut self, key: &K, bounds: CopperAabb) -> V {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.ordered = ordered::Cache::default();
+        }
         let (new_root, value) = self.remove_at(self.root, key, bounds);
         self.root = new_root;
         value
@@ -1063,7 +1077,7 @@ impl<K: SpatialKey, V> SpatialIndex<K, V> {
         bounds: impl QueryBounds,
         net_filter: Option<u32>,
         work: &WorkBudget,
-        mut visitor: impl FnMut(&'a K, &'a V) -> Result<ControlFlow<()>, Failure>,
+        visitor: impl FnMut(&'a K, &'a V) -> Result<ControlFlow<()>, Failure>,
     ) -> Result<ControlFlow<()>, Failure> {
         if self.root == NONE_U32 {
             return Ok(ControlFlow::Continue(()));
@@ -1072,6 +1086,30 @@ impl<K: SpatialKey, V> SpatialIndex<K, V> {
             work.charge(1)?;
             return Ok(ControlFlow::Continue(()));
         };
+        // The most common miss needs only the root. Avoid allocating
+        // the stack or compiling a view on behalf of these probes.
+        let head = self.node(self.root);
+        if !head.envelope.overlaps(q) {
+            work.charge(1)?;
+            return Ok(ControlFlow::Continue(()));
+        }
+        #[cfg(target_arch = "x86_64")]
+        let mut visitor = visitor;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(scan) = self.ordered.scan(self, q, net_filter, work, &mut visitor) {
+            return scan;
+        }
+        self.walk(q, net_filter, work, visitor)
+    }
+
+    #[inline(always)]
+    fn walk<'a>(
+        &'a self,
+        q: CopperAabb,
+        net_filter: Option<u32>,
+        work: &WorkBudget,
+        mut visitor: impl FnMut(&'a K, &'a V) -> Result<ControlFlow<()>, Failure>,
+    ) -> Result<ControlFlow<()>, Failure> {
         let mut stack = [NONE_U32; 64];
         let mut sp = 0usize;
         let mut overflow: Vec<u32> = Vec::new();
