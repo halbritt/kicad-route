@@ -1,6 +1,6 @@
 //! A horizontal ray only meets edges whose closed y-interval covers its row.
-//! Index the immutable outline by row ranges. Store very long edges once,
-//! so the total number of references stays linear even for a comb shape.
+//! Choose a row scale for each edge. Even a comb shape needs at most
+//! four references per edge, and unrelated rows can skip long edges too.
 use super::orientation;
 use crate::model::{OutlinePolygon, Point};
 
@@ -78,8 +78,7 @@ struct RingRows {
     hi: Point,
     interior: [Point; 2],
     step: i64,
-    rows: Vec<Vec<u32>>,
-    long: Vec<u32>,
+    levels: Vec<Vec<Vec<u32>>>,
 }
 
 // An open rectangle around the midpoint can often certify almost the
@@ -134,20 +133,25 @@ impl RingRows {
             hi,
             interior: interior(ring, lo, hi),
             step,
-            rows: vec![Vec::new(); n],
-            long: Vec::new(),
+            levels: vec![vec![Vec::new(); n]],
         };
         for (i, &a) in ring.iter().enumerate() {
             let b = ring[(i + 1) % ring.len()];
-            let first = index.row(a[1].min(b[1]));
-            let last = index.row(a[1].max(b[1]));
+            let mut first = index.row(a[1].min(b[1]));
+            let mut last = index.row(a[1].max(b[1]));
             let id = u32::try_from(i).expect("bounded ring size");
-            if last - first >= 4 {
-                index.long.push(id);
-            } else {
-                for ids in &mut index.rows[first..=last] {
-                    ids.push(id);
+            let mut level = 0;
+            while last - first >= 4 {
+                first /= 4;
+                last /= 4;
+                level += 1;
+                if level == index.levels.len() {
+                    let n = index.levels[level - 1].len().div_ceil(4);
+                    index.levels.push(vec![Vec::new(); n]);
                 }
+            }
+            for ids in &mut index.levels[level][first..=last] {
+                ids.push(id);
             }
         }
         index
@@ -168,9 +172,18 @@ impl RingRows {
         {
             return Location::Outside;
         }
-        let edges = self.rows[self.row(p[1])]
+        // Each edge occurs in just one level. Querying one row at each
+        // level sees every crossing exactly once, including a vertex on
+        // a row boundary. Parity is independent of traversal order.
+        let mut row = self.row(p[1]);
+        let edges = self
+            .levels
             .iter()
-            .chain(&self.long)
+            .flat_map(|rows| {
+                let ids = &rows[row];
+                row /= 4;
+                ids
+            })
             .map(|&i| {
                 let i = i as usize;
                 (ring[i], ring[if i + 1 == ring.len() { 0 } else { i + 1 }])
@@ -271,6 +284,43 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn coarse_rows_find_each_crossing_once_and_keep_linear_storage() {
+        // A row count of 130 exercises the partial last row
+        // at each level. Teeth vary in height and the opening edge spans
+        // the whole index.
+        let mut ring = vec![[0, -514]];
+        for x in 0..260 {
+            let depth = -((x * 71) % 509);
+            ring.extend([
+                [4 * x, 513],
+                [4 * x + 2, 513],
+                [4 * x + 2, depth],
+                [4 * x + 4, depth],
+            ]);
+        }
+        ring.push([1040, -514]);
+        let index = RingRows::new(&ring);
+        assert!(index.levels.len() >= 4);
+        let count: usize = index.levels.iter().flatten().map(Vec::len).sum();
+        assert!(count <= 4 * ring.len());
+        for y in -515..=514 {
+            let x = (y + 515) * 73 % 1043 - 1;
+            for p in [[x, y], [0, y], [1040, y]] {
+                let expected = locate(
+                    p,
+                    ring.iter()
+                        .copied()
+                        .zip(ring.iter().copied().cycle().skip(1)),
+                );
+                assert!(index.location(p, &ring) == expected, "{p:?}");
+            }
+        }
+        for &v in &ring {
+            assert!(index.location(v, &ring) == Location::Boundary, "{v:?}");
         }
     }
 
