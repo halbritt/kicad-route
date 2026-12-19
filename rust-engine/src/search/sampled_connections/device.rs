@@ -56,6 +56,9 @@ fn run(input: &[Terminal], groups: usize, grid: u64) -> Result<Vec<Option<Minimu
     let mut points = input.to_vec();
     points.sort_unstable();
     let mut indices = vec![u32::MAX; n];
+    // Kernel pruning needs monotone x, then monotone y within an x column.
+    // Terminal's derived Ord also supplies the original endpoint tie order.
+    debug_assert!(points.windows(2).all(|w| w[0].at() <= w[1].at()));
     // SAFETY: both slices have n elements with the C ABI declared above.
     // The call synchronizes its own stream before returning. No pointers
     // escape and all coordinate differences and costs fit the kernel types.
@@ -85,6 +88,56 @@ mod tests {
     use super::*;
     use crate::model::Limits;
     use std::collections::BTreeSet;
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn device_keeps_ties_beyond_the_first_half_warp() {
+        for axis in 0..2 {
+            let point = |v| {
+                let mut at = [0, 0];
+                at[axis] = v;
+                at
+            };
+            // Only the two equidistant endpoints share the source layer.
+            // The lower one sorts past 16 intervening terminals. A warp
+            // that stops at equality would choose the upper one instead.
+            let mut groups = vec![BTreeSet::new(); 20];
+            groups[0].insert((point(0), 31));
+            groups[1].insert((point(-17), 31));
+            groups[2].insert((point(17), 31));
+            for i in 1..=16 {
+                groups[i + 2].insert((point(-(i as i64)), 0));
+            }
+            let work = WorkBudget::new(Limits::default());
+            let points = Packed::new(&groups, &work).unwrap().points;
+            let actual = run(&points, groups.len(), 100).unwrap();
+            assert_eq!(actual[0], Some((17, point(0), point(-17), 0)));
+            assert_eq!(
+                actual,
+                super::super::scalar_minima(&groups, 100, &work).unwrap()
+            );
+        }
+
+        // All points coincide. A matching layer may first occur in the
+        // second batch, and another group may have no layer match at all.
+        let mut groups = vec![BTreeSet::new(); 67];
+        for (i, group) in groups.iter_mut().enumerate() {
+            let layer = match i {
+                0 | 64 => 31,
+                65 => 10,
+                _ => 0,
+            };
+            group.insert(([9, -11], layer));
+        }
+        let work = WorkBudget::new(Limits::default());
+        let points = Packed::new(&groups, &work).unwrap().points;
+        for grid in [0, 100] {
+            assert_eq!(
+                run(&points, groups.len(), grid).unwrap(),
+                super::super::scalar_minima(&groups, grid, &work).unwrap()
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires a CUDA device"]

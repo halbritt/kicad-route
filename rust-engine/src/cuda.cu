@@ -16,14 +16,41 @@ static __global__ void nearest(const Terminal *points, unsigned n, unsigned grid
     if (i >= n) return;
     const unsigned lane = threadIdx.x % 32;
     const Terminal p = points[i];
+    // Rust sorts by (x, y, group, layers). If every x is equal, y is
+    // monotone too. Either coordinate gap is a lower bound on total cost.
+    const bool by_y = points[0].x == points[n - 1].x;
+    const bool coincident = by_y && points[0].y == points[n - 1].y;
     unsigned long long best = ~0ull;
-    for (unsigned j = lane; j < n; j += 32) {
-        const Terminal q = points[j];
-        if (q.group == p.group) continue;
-        const unsigned dx = abs(p.x - q.x), dy = abs(p.y - q.y);
-        const unsigned cost = max(dx, dy) + min(dx, dy) / 2 + ((p.layers & q.layers) == 0 ? grid : 0);
-        const auto key = (static_cast<unsigned long long>(cost) << 32) | j;
-        best = min(best, key);
+    if (coincident) {
+        // Only layer penalties and ties remain. With increasing indices
+        // no later point can beat a zero-cost match from this batch.
+        for (unsigned start = 0; start < n; start += 32) {
+            const unsigned j = start + lane;
+            const Terminal q = j < n ? points[j] : p;
+            if (q.group != p.group) {
+                const unsigned cost = (p.layers & q.layers) == 0 ? grid : 0;
+                best = min(best, (static_cast<unsigned long long>(cost) << 32) | j);
+            }
+            if (__any_sync(0xffffffffu, (best >> 32) == 0)) break;
+        }
+    } else {
+        // Each half warp walks outwards from i. Stop only when BOTH
+        // sides are beyond the best cost. Equality can improve the tie.
+        unsigned limit = ~0u;
+        for (unsigned k = 1; k < n; k += 16) {
+            const unsigned offset = k + lane % 16;
+            // Unsigned underflow on the left produces an invalid index.
+            const unsigned j = lane < 16 ? i - offset : i + offset;
+            const Terminal q = j < n ? points[j] : p;
+            const unsigned dx = abs(p.x - q.x), dy = abs(p.y - q.y);
+            if (!__any_sync(0xffffffffu, j < n && (by_y ? dy : dx) <= limit)) break;
+            if (q.group != p.group) {
+                const unsigned cost = max(dx, dy) + min(dx, dy) / 2
+                                      + ((p.layers & q.layers) == 0 ? grid : 0);
+                best = min(best, (static_cast<unsigned long long>(cost) << 32) | j);
+            }
+            limit = __reduce_min_sync(0xffffffffu, static_cast<unsigned>(best >> 32));
+        }
     }
     for (int delta = 16; delta; delta >>= 1) {
         best = min(best, __shfl_down_sync(0xffffffffu, best, delta));

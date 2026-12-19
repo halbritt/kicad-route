@@ -246,8 +246,11 @@ spatial tree to find the closest point on a different island. Each
 subtree records its bounds and the union of its layers. Equal distances
 still use the original endpoint order. When that tree fits the storage
 budget, automatic CUDA dispatch requires a warm device and at least
-1,536 distinct island coordinates. The GPU kernel uses integer
-coordinates and the same tie breaks.
+1,536 distinct island coordinates. Rust sorts the terminals by x and
+then y. A GPU warp scans both sides of each terminal until the
+coordinate gap in both directions exceeds its best cost. For a single
+column the scan uses y. At coincident points it compares layer masks in
+order. Ties still use the original endpoint order.
 Rust retains the work accounting, exact contact checks and route selection.
 Small batches, unsupported inputs and device failures use the CPU. The
 first dispatch has to cover the cost of initializing a CUDA context, so
