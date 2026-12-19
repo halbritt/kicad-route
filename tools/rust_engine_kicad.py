@@ -2730,6 +2730,63 @@ def _twice_fill_area(poly_set):
                for i in range(poly_set.OutlineCount()))
 
 
+def _pour_rect_poly(x0, y0, x1, y1):
+    r = pcbnew.SHAPE_POLY_SET()
+    r.NewOutline()
+    for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+        r.Append(int(x), int(y))
+    return r
+
+
+def _pour_bounds(bb):
+    return bb.GetLeft(), bb.GetTop(), bb.GetRight(), bb.GetBottom()
+
+
+def _pour_hits(a, b):
+    return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
+
+
+class _PourTiles:
+    """Clip only the branches reached by contacts, in quadtree order.
+
+    Keep the original subdivision rectangles, including both sides of a
+    shared boundary. KiCad rounds intersection vertices, so clipping a
+    query window directly could change the resulting contact geometry.
+    """
+    __slots__ = ('poly', 'box', 'quadrants', 'children')
+
+    def __init__(self, poly, bb=None):
+        self.poly = poly
+        self.box = _pour_bounds(poly.BBox())
+        x0, y0, x1, y1 = bb or self.box
+        if poly.TotalVertices() <= 256 or max(x1 - x0, y1 - y0) <= 500_000:
+            self.quadrants = ()
+        else:
+            mx, my = (x0 + x1) // 2, (y0 + y1) // 2
+            self.quadrants = ((x0, y0, mx, my), (mx, y0, x1, my),
+                              (x0, my, mx, y1), (mx, my, x1, y1))
+            self.children = {}
+
+    def query(self, box):
+        if not _pour_hits(box, self.box):
+            return
+        if not self.quadrants:
+            yield self.box, self.poly
+            return
+        for q in self.quadrants:
+            if not _pour_hits(box, q):
+                continue
+            if q not in self.children:
+                part = pcbnew.SHAPE_POLY_SET(self.poly)
+                part.BooleanIntersection(_pour_rect_poly(*q))
+                self.children[q] = _PourTiles(part, q) if part.OutlineCount() else None
+                if len(self.children) == len(self.quadrants):
+                    self.poly = None
+            child = self.children[q]
+            if child is not None:
+                yield from child.query(box)
+
+
 def _extract_pour_facts(board_path: Path, board=None) -> dict:
     if board is None:
         board = pcbnew.LoadBoard(str(board_path))
@@ -2743,8 +2800,6 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
     nm = 1_000_000
     edge_band = 20_000
     cell = 2 * nm
-    leaf_vertices = 256
-    leaf_size = nm // 2
     conn_names = {
         pcbnew.ZONE_CONNECTION_NONE: 'none',
         pcbnew.ZONE_CONNECTION_THERMAL: 'thermal',
@@ -2764,37 +2819,10 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
         x.BooleanIntersection(b)
         return x.Area()
 
-    def rect_poly(x0, y0, x1, y1):
-        r = pcbnew.SHAPE_POLY_SET()
-        r.NewOutline()
-        for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
-            r.Append(int(x), int(y))
-        return r
-
-    def bounds(bb):
-        return bb.GetLeft(), bb.GetTop(), bb.GetRight(), bb.GetBottom()
-
-    def hits(a, b):
-        return a[0] <= b[2] and b[0] <= a[2] and a[1] <= b[3] and b[1] <= a[3]
-
-    def tile(poly, bb=None):
-        bb = bb or bounds(poly.BBox())
-        if poly.TotalVertices() <= leaf_vertices or max(bb[2] - bb[0], bb[3] - bb[1]) <= leaf_size:
-            return [(bounds(poly.BBox()), poly)]
-        mx, my = (bb[0] + bb[2]) // 2, (bb[1] + bb[3]) // 2
-        out = []
-        for q in ((bb[0], bb[1], mx, my), (mx, bb[1], bb[2], my), (bb[0], my, mx, bb[3]), (mx, my, bb[2], bb[3])):
-            part = pcbnew.SHAPE_POLY_SET(poly)
-            part.BooleanIntersection(rect_poly(*q))
-            if part.OutlineCount():
-                out += tile(part, q)
-        return out
-
     def area_on(s, tiles):
-        sb, total = bounds(s.BBox()), 0.0
-        for tb, piece in tiles:
-            if hits(sb, tb):
-                total += overlap(s, piece)
+        sb, total = _pour_bounds(s.BBox()), 0.0
+        for _, piece in tiles.query(sb):
+            total += overlap(s, piece)
         return total
 
     def mm(v):
@@ -2840,6 +2868,7 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
     uf = _PourUnionFind()
     polygons = {}
     filled_layers = set()
+    by_layer = defaultdict(list)
     for zi, z in enumerate(sorted(zones, key=lambda z: (z.GetNetname(), z.GetZoneName(), -z.GetAssignedPriority(), item_id(z)))):
         net = z.GetNetname()
         for layer in z.GetLayerSet().CuStack():
@@ -2861,45 +2890,45 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
                     'net': net, 'layer': lname(layer), 'zone': z.GetZoneName(),
                     'area_mm2': round(area / (2 * nm * nm), 4), 'bbox_mm': box(s),
                     '_shape': s, '_twice_area': area,
-                    'pads': [], 'vias': 0, 'tracks': 0, '_tiles': tile(s),
-                    '_bounds': bounds(s.BBox()), '_layer': layer, '_zone_idx': zi,
+                    'pads': [], 'vias': 0, 'tracks': 0, '_tiles': _PourTiles(s),
+                    '_bounds': _pour_bounds(s.BBox()), '_layer': layer, '_zone_idx': zi,
                 }
                 uf.find(('poly', pid))
+                by_layer[(net, layer)].append((pid, polygons[pid]))
 
     def local_fill(net, layer, bb):
         out = pcbnew.SHAPE_POLY_SET()
-        for p in polygons.values():
-            if p['net'] != net or p['_layer'] != layer or not hits(bb, p['_bounds']):
-                continue
-            for tb, piece in p['_tiles']:
-                if hits(bb, tb):
-                    out.BooleanAdd(piece)
+        for _, p in polys_on(net, layer):
+            for _, piece in p['_tiles'].query(bb):
+                out.BooleanAdd(piece)
         if out.OutlineCount():
-            out.BooleanIntersection(rect_poly(*bb))
+            out.BooleanIntersection(_pour_rect_poly(*bb))
         return out
 
     def in_fill(net, layer, pt):
         b = (pt.x, pt.y, pt.x, pt.y)
         return any(
-            hits(b, tb) and piece.Contains(pt)
-            for p in polygons.values()
-            if p['net'] == net and p['_layer'] == layer and hits(b, p['_bounds'])
-            for tb, piece in p['_tiles']
+            piece.Contains(pt)
+            for _, p in polys_on(net, layer)
+            for _, piece in p['_tiles'].query(b)
         )
 
     overlapping = _PourUnionFind()
-    ids = sorted(polygons)
-    for i, a in enumerate(ids):
-        for b in ids[i + 1:]:
-            pa, pb = polygons[a], polygons[b]
-            if (pa['net'] == pb['net'] and pa['_layer'] == pb['_layer'] and pa['_zone_idx'] != pb['_zone_idx']
-                    and hits(pa['_bounds'], pb['_bounds'])
-                    and any(hits(ta, tb) and overlap(qa, qb) > 0 for ta, qa in pa['_tiles'] for tb, qb in pb['_tiles'])):
-                uf.union(('poly', a), ('poly', b))
-                overlapping.union(a, b)
+    # Same-net fills on the same layer can share copper. Preserve the
+    # sorted order within each disjoint set for deterministic component IDs.
+    for entries in by_layer.values():
+        ordered = sorted(entries)
+        for i, (a, pa) in enumerate(ordered):
+            for b, pb in ordered[i + 1:]:
+                if (pa['_zone_idx'] != pb['_zone_idx'] and _pour_hits(pa['_bounds'], pb['_bounds'])
+                        and any(overlap(qa, qb) > 0
+                                for ta, qa in pa['_tiles'].query(pb['_bounds'])
+                                for _, qb in pb['_tiles'].query(ta))):
+                    uf.union(('poly', a), ('poly', b))
+                    overlapping.union(a, b)
 
     def polys_on(net, layer):
-        return [(pid, p) for pid, p in polygons.items() if p['net'] == net and p['_layer'] == layer]
+        return by_layer.get((net, layer), ())
 
     pad_shapes = {}
     for key, pad in pads.items():
@@ -3029,7 +3058,7 @@ def _extract_pour_facts(board_path: Path, board=None) -> dict:
                 if overlap(reach, z.Outline()) <= 0:
                     continue
                 ps = pad_shapes[(key, layer)]
-                rb = bounds(reach.BBox())
+                rb = _pour_bounds(reach.BBox())
                 fill = local_fill(net, layer, rb) if (net, layer) in filled_layers else None
                 touches = fill is not None and overlap(ps, fill) > 0
                 spokes, solid, track_spokes = 0, False, 0

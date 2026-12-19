@@ -2982,6 +2982,42 @@ def test_m3_3_native_route_and_pour_integrity_checks(guarded_cli, tmp_path):
         assert ok is False and any(f['kind'] == kind for f in failures), (kind, failures)
 
 
+def test_pour_tiles_match_eager_clipping_at_shared_edges_and_corners():
+    # A large serrated ring forces several levels of exact KiCad clipping.
+    # The central hole and a boundary-aligned query exercise empty children.
+    poly = pcbnew.SHAPE_POLY_SET()
+    poly.NewOutline()
+    for i in range(1025):
+        poly.Append(i * 10000 - 5120000, -3000000 + 125000 * (i % 2))
+    poly.Append(5120000, 3000000)
+    poly.Append(-5120000, 3000000)
+    poly.BooleanSubtract(bridge._pour_rect_poly(-500000, -500000, 500000, 500000))
+    assert poly.TotalVertices() > 256
+
+    def eager(part, bb):
+        x0, y0, x1, y1 = bb
+        if part.TotalVertices() <= 256 or max(x1 - x0, y1 - y0) <= 500000:
+            yield bridge._pour_bounds(part.BBox()), part
+            return
+        mx, my = (x0 + x1) // 2, (y0 + y1) // 2
+        for q in ((x0, y0, mx, my), (mx, y0, x1, my), (x0, my, mx, y1), (mx, my, x1, y1)):
+            piece = pcbnew.SHAPE_POLY_SET(part)
+            piece.BooleanIntersection(bridge._pour_rect_poly(*q))
+            if piece.OutlineCount():
+                yield from eager(piece, q)
+
+    extent = bridge._pour_bounds(poly.BBox())
+    pieces = list(eager(poly, extent))
+    assert len(pieces) > 4
+    tiles = bridge._PourTiles(poly)
+    outside = (5300000, 0, 5600000, 0)
+    assert not list(tiles.query(outside)) and not tiles.children
+    for query in ((0, 0, 0, 0), (-1000, -3000000, 1000, 0),
+                  (2560000, -3000000, 2560000, 3000000), extent, (0, 0, 0, 0)):
+        expected = [(bb, piece.Format()) for bb, piece in pieces if bridge._pour_hits(bb, query)]
+        assert [(bb, piece.Format()) for bb, piece in tiles.query(query)] == expected
+
+
 def test_m3_3_extract_pour_facts_unions_overlapping_unnamed_zones(tmp_path):
     board = pcbnew.BOARD()
     board.Add(pcbnew.NETINFO_ITEM(board, 'GND', 1))
