@@ -604,9 +604,21 @@ pub fn relocated_footprint_table(
 pub fn parse_json_object_no_dup_keys(
     bytes: &[u8],
 ) -> Result<serde_json::Map<String, serde_json::Value>, FormatError> {
+    strict_object::<true>(bytes)
+}
+
+// Payloads are decoded into Input separately. Check every key and value
+// without also building a second tree of the filled polygon coordinates.
+pub(crate) fn check_json_object_no_dup_keys(bytes: &[u8]) -> Result<(), FormatError> {
+    strict_object::<false>(bytes).map(drop)
+}
+
+fn strict_object<const RETAIN: bool>(
+    bytes: &[u8],
+) -> Result<serde_json::Map<String, serde_json::Value>, FormatError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|e| FormatError::invalid(format!("expected request is not valid UTF-8: {e}")))?;
-    let mut parser = StrictJsonParser {
+    let mut parser = StrictJsonParser::<RETAIN> {
         src: text.as_bytes(),
         pos: 0,
     };
@@ -621,12 +633,12 @@ pub fn parse_json_object_no_dup_keys(
     }
 }
 
-struct StrictJsonParser<'a> {
+struct StrictJsonParser<'a, const RETAIN: bool> {
     src: &'a [u8],
     pos: usize,
 }
 
-impl<'a> StrictJsonParser<'a> {
+impl<'a, const RETAIN: bool> StrictJsonParser<'a, RETAIN> {
     fn skip_ws(&mut self) {
         while self.pos < self.src.len()
             && matches!(self.src[self.pos], b' ' | b'\t' | b'\n' | b'\r')
@@ -700,7 +712,7 @@ impl<'a> StrictJsonParser<'a> {
             }
             self.pos += 1;
             let val = self.parse_value(depth)?;
-            map.insert(key, val);
+            map.insert(key, if RETAIN { val } else { serde_json::Value::Null });
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -722,7 +734,10 @@ impl<'a> StrictJsonParser<'a> {
             return Ok(serde_json::Value::Array(items));
         }
         loop {
-            items.push(self.parse_value(depth)?);
+            let value = self.parse_value(depth)?;
+            if RETAIN {
+                items.push(value);
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -771,7 +786,66 @@ impl<'a> StrictJsonParser<'a> {
         {
             self.pos += 1;
         }
+        // A short decimal integer always fits in i64. Leave leading
+        // zeroes, fractions, exponents, longer tokens and errors to the
+        // same JSON number parser used for retained values.
+        if !RETAIN {
+            let token = &self.src[start..self.pos];
+            let digits = token.strip_prefix(b"-").unwrap_or(token);
+            if (1..=18).contains(&digits.len())
+                && (digits.len() == 1 || digits[0] != b'0')
+                && digits.iter().all(u8::is_ascii_digit)
+            {
+                return Ok(serde_json::Value::Null);
+            }
+        }
         serde_json::from_slice(&self.src[start..self.pos])
             .map_err(|e| FormatError::invalid(format!("invalid JSON number: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_and_materialization_return_identical_json_errors() {
+        for token in [
+            "-1",
+            "0",
+            "-0",
+            "123456789012345678",
+            "18446744073709551615",
+            "0.125",
+            "1e-9",
+            "1e999",
+            "1e",
+            "--1",
+            "-",
+            "-00",
+            "07",
+            "3x",
+            r#"{"x":[{"net":2,"\u006eet":3}]}"#,
+            r#"{"x":1,"x":2}"#,
+            r#"{"x":1,"y":[false,null,true,"copper"]}"#,
+            r#""\uD800""#,
+        ] {
+            let bytes = format!(r#"{{"zones":[[1,2],{token},[3,4]]}}"#);
+            assert_eq!(
+                check_json_object_no_dup_keys(bytes.as_bytes()),
+                parse_json_object_no_dup_keys(bytes.as_bytes()).map(drop),
+                "{token}"
+            );
+        }
+        for bytes in [
+            &br#"{"x":[{"id":0,"\u0069d":1}]}"#[..],
+            b"[]",
+            b"{} []",
+            b"{\"x\":-00}",
+            b"{\"x\":[1,]}",
+            b"{\"x\":1e999}",
+        ] {
+            assert!(check_json_object_no_dup_keys(bytes).is_err());
+        }
     }
 }

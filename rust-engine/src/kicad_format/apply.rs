@@ -8,7 +8,7 @@ use super::{
     },
     format_nm_as_mm,
     sexpr::{parse_single_root, SexprNode},
-    sidecars::parse_json_object_no_dup_keys,
+    sidecars::check_json_object_no_dup_keys,
     uuid_v5, FormatError, ENGINE_MAX_NM, UUID_NAMESPACE_URL,
 };
 use crate::{
@@ -590,7 +590,7 @@ pub(crate) fn serialize_copper_for_measurement(
     }
 
     // Strict duplicate-key JSON rejection on expected_request.
-    let _raw_obj = parse_json_object_no_dup_keys(expected_request_bytes)?;
+    check_json_object_no_dup_keys(expected_request_bytes)?;
     let mut req_input: Input = serde_json::from_slice(expected_request_bytes)
         .map_err(|e| FormatError::invalid(format!("expected request is invalid Input: {e}")))?;
     if (0..2).any(|k| {

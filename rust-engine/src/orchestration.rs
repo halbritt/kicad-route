@@ -25,8 +25,8 @@ use crate::{
         self, apply, export,
         sexpr::{self, parse_single_root, SexprNode},
         sidecars::{
-            clear_drc_exclusions, equivalent_tables, parse_json_object_no_dup_keys,
-            relocated_footprint_table,
+            check_json_object_no_dup_keys, clear_drc_exclusions, equivalent_tables,
+            parse_json_object_no_dup_keys, relocated_footprint_table,
         },
         FormatError,
     },
@@ -2963,7 +2963,7 @@ fn apply_rules_and_limits_to_input(
         input.rules = r;
     }
     if let Some(raw) = limits_bytes {
-        parse_json_object_no_dup_keys(raw).map_err(format_error_to_op_status)?;
+        check_json_object_no_dup_keys(raw).map_err(format_error_to_op_status)?;
         let limits: Limits = serde_json::from_slice(raw).map_err(|e| {
             (
                 OperationStatus::Invalid,
@@ -4100,7 +4100,7 @@ fn run_rust_apply_validate<'scope>(
             None,
         );
     }
-    if let Err(err) = parse_json_object_no_dup_keys(request_bytes) {
+    if let Err(err) = check_json_object_no_dup_keys(request_bytes) {
         let (st, msg) = format_error_to_op_status(err);
         return fail(result, t_phase, st, msg, None);
     }
