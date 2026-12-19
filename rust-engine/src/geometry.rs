@@ -1356,6 +1356,23 @@ pub fn holes_near(
     }
 }
 
+// A segment cannot meet a closed rectangle if both endpoints are
+// strictly outside the same side. Retain tangencies and the closing edge.
+fn any_ring_edge(
+    ring: &[Point],
+    (lo, hi): (Point, Point),
+    mut test: impl FnMut(Point, Point) -> bool,
+) -> bool {
+    let Some(&last) = ring.last() else {
+        return false;
+    };
+    let mut prev = last;
+    ring.iter().any(|&d| {
+        let c = std::mem::replace(&mut prev, d);
+        (0..2).all(|i| c[i].max(d[i]) >= lo[i] && c[i].min(d[i]) <= hi[i]) && test(c, d)
+    })
+}
+
 pub fn track_near_polygon_rings(
     a: Point,
     b: Point,
@@ -1372,17 +1389,11 @@ pub fn track_near_polygon_rings(
     let radius = i64::try_from(gap2 / 2).unwrap_or(i64::MAX);
     let lo: Point = std::array::from_fn(|i| a[i].min(b[i]).saturating_sub(radius));
     let hi: Point = std::array::from_fn(|i| a[i].max(b[i]).saturating_add(radius));
+    // With integral endpoints, an integer separation exceeding the
+    // floored radius on either axis also exceeds the exact gap.
     let check_ring = |ring: &[Point]| {
-        let Some(&last) = ring.last() else {
-            return false;
-        };
-        let mut prev = last;
-        ring.iter().any(|&d| {
-            let c = std::mem::replace(&mut prev, d);
-            // Endpoints are integral. An integer separation exceeding the
-            // floored radius on either axis also exceeds the exact gap.
-            (0..2).all(|i| c[i].max(d[i]) >= lo[i] && c[i].min(d[i]) <= hi[i])
-                && segments_near(a, b, c, d, gap2, inclusive)
+        any_ring_edge(ring, (lo, hi), |c, d| {
+            segments_near(a, b, c, d, gap2, inclusive)
         })
     };
     check_ring(outer) || holes.iter().any(|h| check_ring(h))
@@ -2038,7 +2049,11 @@ pub fn zone_fill_connects_pad(outer: &[Point], holes: &[Vec<Point>], p: &Pad) ->
 }
 
 fn zone_fill_connects_pad_shape(outer: &[Point], holes: &[Vec<Point>], p: PadGeometry<'_>) -> bool {
-    if outer.len() < 3 || !bounds_overlap(p.copper_bounds(), ring_bounds(outer)) {
+    if outer.len() < 3 {
+        return false;
+    }
+    let bounds = p.copper_bounds();
+    if !bounds_overlap(bounds, ring_bounds(outer)) {
         return false;
     }
     let as_zero_track = |a: Point, b: Point| Track {
@@ -2050,15 +2065,25 @@ fn zone_fill_connects_pad_shape(outer: &[Point], holes: &[Vec<Point>], p: PadGeo
         width_nm: 0,
         locked: false,
     };
+    // The depth and the integer rounding of exact boxes can only
+    // shrink the pad. Its outward copper bounds cover either shape.
     let check_edges_zero = |ring: &[Point]| {
-        let n = ring.len();
-        (0..n).any(|i| {
-            track_contacts_pad_shape(
-                &as_zero_track(ring[i], ring[(i + 1) % n]),
-                p,
-                CONTACT_OVERLAP_NM,
-            )
+        any_ring_edge(ring, bounds, |a, b| {
+            track_contacts_pad_shape(&as_zero_track(a, b), p, CONTACT_OVERLAP_NM)
         })
+    };
+    let touches_rect = |lo2: Point, hi2: Point| {
+        if lo2[0] > hi2[0] || lo2[1] > hi2[1] {
+            return false;
+        }
+        let shrunk = |ring: &[Point]| {
+            any_ring_edge(ring, bounds, |a, b| {
+                segment_near_rect(a.map(|x| 2 * x), b.map(|x| 2 * x), lo2, hi2, 0, true)
+            })
+        };
+        point_in_polygon_with_holes_2x(lo2, outer, holes)
+            || shrunk(outer)
+            || holes.iter().any(|h| shrunk(h))
     };
     match p.shape {
         Shape::Union { .. } => p
@@ -2117,21 +2142,7 @@ fn zone_fill_connects_pad_shape(outer: &[Point], holes: &[Vec<Point>], p: PadGeo
                 (p.at[0] + h[0]) * 2 - 2 * CONTACT_OVERLAP_NM,
                 (p.at[1] + h[1]) * 2 - 2 * CONTACT_OVERLAP_NM,
             ];
-            if lo2[0] > hi2[0] || lo2[1] > hi2[1] {
-                return false;
-            }
-            if point_in_polygon_with_holes_2x(lo2, outer, holes) {
-                return true;
-            }
-            let check_shrunk_rect = |ring: &[Point]| {
-                let n = ring.len();
-                (0..n).any(|i| {
-                    let a2 = [ring[i][0] * 2, ring[i][1] * 2];
-                    let b2 = [ring[(i + 1) % n][0] * 2, ring[(i + 1) % n][1] * 2];
-                    segment_near_rect(a2, b2, lo2, hi2, 0, true)
-                })
-            };
-            check_shrunk_rect(outer) || holes.iter().any(|h| check_shrunk_rect(h))
+            touches_rect(lo2, hi2)
         }
         Shape::BoxExact {
             center_2x,
@@ -2147,21 +2158,7 @@ fn zone_fill_connects_pad_shape(outer: &[Point], holes: &[Vec<Point>], p: PadGeo
                 center_2x[0] + half2[0] - 2 * CONTACT_OVERLAP_NM,
                 center_2x[1] + half2[1] - 2 * CONTACT_OVERLAP_NM,
             ];
-            if lo2[0] > hi2[0] || lo2[1] > hi2[1] {
-                return false;
-            }
-            if point_in_polygon_with_holes_2x(lo2, outer, holes) {
-                return true;
-            }
-            let check_shrunk_rect = |ring: &[Point]| {
-                let n = ring.len();
-                (0..n).any(|i| {
-                    let a2 = [ring[i][0] * 2, ring[i][1] * 2];
-                    let b2 = [ring[(i + 1) % n][0] * 2, ring[(i + 1) % n][1] * 2];
-                    segment_near_rect(a2, b2, lo2, hi2, 0, true)
-                })
-            };
-            check_shrunk_rect(outer) || holes.iter().any(|h| check_shrunk_rect(h))
+            touches_rect(lo2, hi2)
         }
         Shape::ConvexPolygon {
             vertices,
@@ -3217,6 +3214,31 @@ fn segment_primitive_interior_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_candidates_keep_closing_edges_and_tangencies() {
+        let ring = [[-5, 0], [-5, 5], [5, 5], [5, 0]];
+        let mut calls = Vec::new();
+        assert!(!any_ring_edge(&ring, ([-1, -1], [1, 0]), |a, b| {
+            calls.push((a, b));
+            false
+        }));
+        assert_eq!(calls, [(ring[3], ring[0])]);
+        assert!(!any_ring_edge(
+            &[],
+            ([-1, -1], [1, 1]),
+            |_, _| unreachable!()
+        ));
+        for x in -7..=7 {
+            for y in -7..=7 {
+                let lo = [x, y];
+                let hi = [x + 1, y + 3];
+                let hits = |a, b| segment_near_rect(a, b, lo, hi, 0, true);
+                let expected = (0..ring.len()).any(|i| hits(ring[i], ring[(i + 1) % ring.len()]));
+                assert_eq!(any_ring_edge(&ring, (lo, hi), hits), expected);
+            }
+        }
+    }
 
     #[test]
     fn compact_line_groups_match_wide_overlap_checks() {
