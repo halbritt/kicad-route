@@ -854,7 +854,10 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
             "gr_circle" if node_layer_name(child) == Some("Edge.Cuts") => {
                 rounded::circle(root, child)?;
             }
-            "gr_poly" | "gr_bezier" | "gr_curve" if node_layer_name(child) == Some("Edge.Cuts") => {
+            "gr_poly" if node_layer_name(child) == Some("Edge.Cuts") => {
+                polygon_primitive(root, child)?;
+            }
+            "gr_bezier" | "gr_curve" if node_layer_name(child) == Some("Edge.Cuts") => {
                 return Err(FormatError::fallback(
                     FallbackReason::ComplexEdgeCutsOutline,
                     format!("{tag} on Edge.Cuts requires Python/pcbnew export"),
@@ -1202,12 +1205,12 @@ fn rectangular_primitive(
     Ok(Bounds { min, max })
 }
 
-fn primitive_points(
+fn check_unfilled_primitive(
     root: &SexprNode<'_>,
     shape: &SexprNode<'_>,
-    first: &str,
+    geometry: &[&str],
     fallback: fn() -> FormatError,
-) -> Result<(Point, Point), FormatError> {
+) -> Result<(), FormatError> {
     if root
         .children()
         .iter()
@@ -1220,10 +1223,10 @@ fn primitive_points(
     let mut seen = BTreeSet::new();
     for field in shape.children() {
         let tag = field.head().ok_or_else(fallback)?;
-        if (tag != first
+        if (!geometry.contains(&tag)
             && !matches!(
                 tag,
-                "end" | "layer" | "stroke" | "width" | "fill" | "uuid" | "tstamp" | "locked"
+                "layer" | "stroke" | "width" | "fill" | "uuid" | "tstamp" | "locked"
             ))
             || !seen.insert(tag)
         {
@@ -1234,6 +1237,16 @@ fn primitive_points(
     {
         return Err(fallback());
     }
+    Ok(())
+}
+
+fn primitive_points(
+    root: &SexprNode<'_>,
+    shape: &SexprNode<'_>,
+    first: &str,
+    fallback: fn() -> FormatError,
+) -> Result<(Point, Point), FormatError> {
+    check_unfilled_primitive(root, shape, &[first, "end"], fallback)?;
     let corner = |tag| {
         let n = shape
             .find_child(tag)
@@ -1244,10 +1257,79 @@ fn primitive_points(
     Ok((corner(first)?, corner("end")?))
 }
 
+// KiCad simplifies closed graphics before exporting the outline. A simple
+// strictly convex ring keeps its vertices and has the same scan order as
+// the corresponding line segments. Leave any other topology to pcbnew.
+fn polygon_primitive(
+    root: &SexprNode<'_>,
+    shape: &SexprNode<'_>,
+) -> Result<(Bounds, BoardOutline), FormatError> {
+    let fallback = || {
+        FormatError::fallback(
+            FallbackReason::ComplexEdgeCutsOutline,
+            "complex or mixed Edge.Cuts polygon requires Python/pcbnew export",
+        )
+    };
+    check_unfilled_primitive(root, shape, &["pts"], fallback)?;
+    let nodes = shape.find_child("pts").ok_or_else(fallback)?.children();
+    // Bound the quadratic simplicity check, as for curved outlines.
+    if !(3..=512).contains(&nodes.len()) {
+        return Err(fallback());
+    }
+    let mut ring = Vec::with_capacity(nodes.len());
+    let mut min = [i64::MAX; 2];
+    let mut max = [i64::MIN; 2];
+    for xy in nodes {
+        if xy.head() != Some("xy") || xy.children().len() != 2 {
+            return Err(fallback());
+        }
+        let mut pt = [0; 2];
+        for (i, coord) in xy.children().iter().enumerate() {
+            let nm = parse_mm_to_nm(coord.as_str().ok_or_else(fallback)?, true)
+                .map_err(|_| fallback())?;
+            if nm.unsigned_abs() > (i32::MAX / 2) as u64 {
+                return Err(fallback());
+            }
+            pt[i] = nm;
+            min[i] = min[i].min(nm);
+            max[i] = max[i].max(nm);
+        }
+        ring.push(pt);
+    }
+    let outer = export_edge_ring(ring);
+    let n = outer.len();
+    for i in 0..n {
+        let (a, b, c) = (outer[i], outer[(i + 1) % n], outer[(i + 2) % n]);
+        // Clipper drops triangles with vertices less than two nm apart.
+        if (a[0].abs_diff(b[0]) < 2 && a[1].abs_diff(b[1]) < 2) || cross_i128(a, b, c) <= 0 {
+            return Err(fallback());
+        }
+    }
+    if !geometry::is_valid_simple_ring(&outer) {
+        return Err(fallback());
+    }
+    Ok((
+        Bounds { min, max },
+        BoardOutline {
+            polygons: vec![OutlinePolygon {
+                outer,
+                holes: vec![],
+            }],
+        },
+    ))
+}
+
 fn parse_board_bounds_and_outline(
     root: &SexprNode<'_>,
     max_error: Option<i64>,
 ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
+    if let Some(poly) = root
+        .find_children("gr_poly")
+        .find(|n| node_layer_name(n) == Some("Edge.Cuts"))
+    {
+        let (bounds, outline) = polygon_primitive(root, poly)?;
+        return Ok((bounds, Some(outline)));
+    }
     if let Some(circle) = root
         .find_children("gr_circle")
         .find(|n| node_layer_name(n) == Some("Edge.Cuts"))

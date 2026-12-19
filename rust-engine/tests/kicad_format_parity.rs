@@ -308,6 +308,89 @@ fn explicit_unfilled_rectangle_keeps_kicad_outline_and_falls_back_for_mixed_cuts
 }
 
 #[test]
+fn convex_edge_polygon_keeps_the_kicad_scan_order() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    let poly = |pts: &str| {
+        format!(
+            r#"(gr_poly (pts {pts}) (stroke (width 0.05) (type solid))
+        (fill no) (layer "Edge.Cuts") (uuid "20000000-0000-4000-8000-000000000005"))"#
+        )
+    };
+    let export = |body: &str| {
+        export_snapshot_from_bytes(
+            format!("{header}{body})").as_bytes(),
+            None,
+            None,
+            ExportOptions::default(),
+        )
+    };
+    // KiCad keeps a polygon even for an axis-aligned rectangle. The
+    // winding and first vertex in the board file may differ.
+    for pts in [
+        "(xy 0 0) (xy 40 0) (xy 40 30) (xy 0 30)",
+        "(xy 40 30) (xy 40 0) (xy 0 0) (xy 0 30)",
+    ] {
+        let input = export(&poly(pts)).unwrap().input;
+        assert_eq!(input.bounds.min, [0, 0]);
+        assert_eq!(input.bounds.max, [40_000_000, 30_000_000]);
+        let outline = input.board_outline.unwrap();
+        assert_eq!(outline.polygons.len(), 1);
+        assert!(outline.polygons[0].holes.is_empty());
+        assert_eq!(
+            outline.polygons[0].outer,
+            [
+                [40_000_000, 30_000_000],
+                [0, 30_000_000],
+                [0, 0],
+                [40_000_000, 0]
+            ]
+        );
+    }
+    let triangle = poly("(xy 1 30) (xy 0 0) (xy 7 40)");
+    let input = export(&triangle).unwrap().input;
+    assert_eq!(
+        input.board_outline.unwrap().polygons[0].outer,
+        [[7_000_000, 40_000_000], [1_000_000, 30_000_000], [0, 0]]
+    );
+    // Consecutive points on a parabola give strictly increasing slopes.
+    let arc = (0..512)
+        .map(|i| format!("(xy 0.{i:03} 0.{:06})", i * i))
+        .collect::<String>();
+    let ring = export(&poly(&arc)).unwrap().input.board_outline.unwrap();
+    assert_eq!(ring.polygons[0].outer.len(), 512);
+    for other in [
+        poly(&format!("{arc}(xy 0.512 0.262144)")),
+        triangle.replace("(pts", "(pts) (pts"),
+        triangle.replace("(xy 1 30)", "(xy 0 0)"),
+        triangle.replace("(fill no)", "(fill solid)"),
+        triangle.replace("(fill no)", "(fill no) (radius 1)"),
+        triangle.replace("(xy 1 30)", "(xy 1 30 20)"),
+        triangle.replace("(xy 1 30)", "(arc (start 0 0)(mid 1 3)(end 7 40))"),
+        triangle.replace("(xy 1 30)", "(xy 0.000001 0)"),
+        triangle.replace("(xy 1 30)", "(xy 0.0000001 0)"),
+        triangle.replace("(xy 1 30)", "(xy 2000000 30)"),
+        format!(r#"{triangle} (gr_line (start 0 0) (end 3 7) (layer "Edge.Cuts"))"#),
+        format!("{triangle} {triangle}"),
+        poly("(xy 1 1) (xy 2 1) (xy 1 2) (xy 2 2)"),
+        poly("(xy 1 1) (xy 2 1) (xy 3 1) (xy 3 2)"),
+        poly("(xy 0 0) (xy 3 0) (xy 1 1) (xy 0 3)"),
+        // A star can turn the same way at every vertex.
+        poly("(xy 2 0) (xy 4 5) (xy 0 2) (xy 5 2) (xy 0 5)"),
+    ] {
+        assert!(
+            matches!(
+                export(&other),
+                Err(FormatError::Fallback(
+                    FallbackReason::ComplexEdgeCutsOutline,
+                    _
+                ))
+            ),
+            "{other}"
+        );
+    }
+}
+
+#[test]
 fn mask_polygon_start_depends_on_fill_and_the_top_scan_line() {
     use kicad_route_engine::model::GraphicShape;
     for (points, start) in [
