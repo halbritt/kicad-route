@@ -1,4 +1,4 @@
-//! Optional KiCad single-stroke board labels. Read the user's exact
+//! Optional KiCad single-stroke labels. Read the user's exact
 //! Newstroke data. Only simple centered, axis-aligned labels are eligible.
 use super::*;
 use std::sync::OnceLock;
@@ -106,18 +106,28 @@ impl<'a> Label<'a> {
     fn with_font(node: &'a SexprNode<'_>, font: &'a [Glyph]) -> Option<Self> {
         // Exact field counts plus all required lookups exclude duplicate
         // properties as well as new effects whose semantics we do not know.
-        if node.head() != Some("gr_text")
-            || node.children().len() != 5
-            || node.find_child("layer")?.children().len() != 1
+        if node.find_child("layer")?.children().len() != 1
             || node.find_child("uuid")?.children().len() != 1
         {
             return None;
         }
         let layer = node_layer_name(node)?;
-        if !is_copper_layer_name(layer) {
-            return None;
-        }
-        let text = node.children().first()?.as_str()?;
+        let fields = node.children();
+        let text = match node.head()? {
+            "gr_text" if is_copper_layer_name(layer) && fields.len() == 5 => fields[0].as_str()?,
+            "fp_text" if is_mask_layer_name(layer) && fields.first()?.is_atom("user") => {
+                let unlocked = node.find_child("unlocked");
+                if fields.len() != 6 + usize::from(unlocked.is_some())
+                    || unlocked.is_some_and(|v| {
+                        v.children().len() != 1 || parse_yes_no_flag(v) != Some(true)
+                    })
+                {
+                    return None;
+                }
+                fields[1].as_str()?
+            }
+            _ => return None,
+        };
         if text.len() > 128
             || text.is_empty()
             || text.split('\n').any(|s| s.is_empty() || s.trim() != s)
@@ -142,6 +152,13 @@ impl<'a> Label<'a> {
                 _ => return None,
             },
             _ => return None,
+        };
+        // Footprint labels default to keep-upright. KiCad folds the
+        // two upside-down quarter turns into the range (-90, 90].
+        let angle = if node.head() == Some("fp_text") && node.find_child("unlocked").is_none() {
+            angle % 180_000
+        } else {
+            angle
         };
         let pos = [
             parse_mm_to_nm(at[0].as_str()?, true).ok()?,
@@ -192,6 +209,35 @@ impl<'a> Label<'a> {
             pen,
             count,
         })
+    }
+
+    // The label's anchor is local to the footprint. The stored text angle
+    // and mirror flag already describe how KiCad draws it on the board.
+    pub(super) fn on_footprint(mut self, fp: &SexprNode<'_>) -> Option<Self> {
+        if !is_mask_layer_name(self.layer) || fp.find_children("at").count() != 1 {
+            return None;
+        }
+        let at = fp.find_child("at")?.children();
+        let angle = match at {
+            [_, _] => 0,
+            [_, _, a] => match a.as_str()? {
+                "0" => 0,
+                "90" => 90_000,
+                "180" | "-180" => 180_000,
+                "270" | "-90" => 270_000,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let origin = [
+            parse_mm_to_nm(at[0].as_str()?, true).ok()?,
+            parse_mm_to_nm(at[1].as_str()?, true).ok()?,
+        ];
+        if origin.iter().any(|n| n.unsigned_abs() > 500_000_000) {
+            return None;
+        }
+        self.pos = transform_pt(self.pos, origin, angle);
+        Some(self)
     }
 
     pub(super) fn render(self) -> Option<Vec<CopperGraphic>> {
@@ -300,6 +346,60 @@ mod tests {
                 panic!("expected segment")
             };
             assert_eq!((*start, *end, *width_nm), (pair[0], pair[1], 100_000));
+        }
+    }
+
+    #[test]
+    fn footprint_mask_label_uses_local_anchor_and_absolute_rotation() {
+        let font = synthetic_font();
+        let source = LABEL
+            .replace("gr_text", "fp_text user")
+            .replace("B.Cu", "B.Mask");
+        let node = parse_single_root(&source, false).unwrap();
+        for (rotation, expected) in [
+            (0, [11_000_000, 22_000_000]),
+            (90, [12_000_000, 19_000_000]),
+            (180, [9_000_000, 18_000_000]),
+            (-90, [8_000_000, 21_000_000]),
+        ] {
+            let footprint = format!("(footprint X (at 10 20 {rotation}))");
+            let fp = parse_single_root(&footprint, false).unwrap();
+            let label = Label::with_font(&node, &font)
+                .unwrap()
+                .on_footprint(&fp)
+                .unwrap();
+            assert_eq!(label.pos, expected);
+            assert_eq!(label.angle, 90_000);
+            let shapes = label.render().unwrap();
+            assert_eq!(shapes.len(), 2);
+            assert!(shapes.iter().all(|g| g.layer == "B.Mask"));
+        }
+        for (rotation, expected) in [(180, 0), (270, 90_000)] {
+            let text = source.replace("1 2 90", &format!("1 2 {rotation}"));
+            let node = parse_single_root(&text, false).unwrap();
+            assert_eq!(Label::with_font(&node, &font).unwrap().angle, expected);
+            let unlocked = text.replace("(at", "(unlocked yes) (at");
+            let node = parse_single_root(&unlocked, false).unwrap();
+            assert_eq!(
+                Label::with_font(&node, &font).unwrap().angle,
+                rotation * 1000
+            );
+        }
+        for at in ["(at 1 2 45)", "(at 1 2) (at 2 3)", "(at 1.0000001 2)"] {
+            let footprint = format!("(footprint X {at})");
+            let fp = parse_single_root(&footprint, false).unwrap();
+            assert!(Label::with_font(&node, &font)
+                .unwrap()
+                .on_footprint(&fp)
+                .is_none());
+        }
+        for other in [
+            source.replace("user", "reference"),
+            source.replace("B.Mask", "B.Cu"),
+            source.replace("(at", "(unlocked no) (at"),
+        ] {
+            let node = parse_single_root(&other, false).unwrap();
+            assert!(Label::with_font(&node, &font).is_none());
         }
     }
 

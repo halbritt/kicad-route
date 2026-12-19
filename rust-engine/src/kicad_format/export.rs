@@ -902,6 +902,17 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                                             "knockout text graphics are not represented",
                                         ));
                                     }
+                                    if stroke_format {
+                                        if let Some(remaining) = strokes::Label::parse(fp_child)
+                                            .and_then(|label| label.on_footprint(child))
+                                            .and_then(|label| {
+                                                remaining_strokes.checked_sub(label.count)
+                                            })
+                                        {
+                                            remaining_strokes = remaining;
+                                            continue;
+                                        }
+                                    }
                                     return Err(FormatError::fallback(
                                         FallbackReason::CopperOrMaskText,
                                         format!(
@@ -2484,7 +2495,7 @@ fn parse_graphic_shape(
             Ok(vec![(
                 base_id,
                 GraphicShape::Polygon {
-                    outer: export_outer_ring(corners),
+                    outer: start_at_lower_right(corners),
                     holes: Vec::new(),
                     width_nm,
                     filled,
@@ -2513,7 +2524,9 @@ fn parse_graphic_shape(
             Ok(vec![(
                 base_id,
                 GraphicShape::Polygon {
-                    outer: export_outer_ring(outer),
+                    // KiCad simplifies solid polygons and preserves the
+                    // drawing order of unfilled outlines.
+                    outer: if filled { filled_polygon(outer) } else { outer },
                     holes: Vec::new(),
                     width_nm,
                     filled,
@@ -2556,9 +2569,27 @@ fn orient_outer_ring(points: &mut [Point]) {
     }
 }
 
-fn export_outer_ring(mut points: Vec<Point>) -> Vec<Point> {
+fn filled_polygon(mut points: Vec<Point>) -> Vec<Point> {
     orient_outer_ring(&mut points);
-    start_at_lower_right(points)
+    // The final scan line closes the leftmost horizontal span last.
+    // If there is no span, the last point is the rightmost peak.
+    let n = points.len();
+    if let Some((peak, point)) = points
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, p)| (p[1], std::cmp::Reverse(p[0])))
+    {
+        let last = (0..n)
+            .filter(|&i| {
+                points[i][1] == point[1]
+                    && points[(i + n - 1) % n][1] == point[1]
+                    && points[(i + 1) % n][1] != point[1]
+            })
+            .min_by_key(|&i| points[i][0])
+            .unwrap_or(peak);
+        points.rotate_left((last + 1) % n);
+    }
+    points
 }
 
 fn start_at_lower_right(mut points: Vec<Point>) -> Vec<Point> {
@@ -4331,9 +4362,16 @@ pub(crate) fn export_with_original(
         // Footprint graphics (fp_line, fp_arc, fp_circle, fp_rect, fp_poly + non-shape checks)
         for fp_g in fp.children() {
             let tag = fp_g.head().unwrap_or("");
+            if tag == "fp_text"
+                && (node_is_hidden_text(fp_g)
+                    || !node_layer_name(fp_g).is_some_and(is_mask_layer_name))
+            {
+                continue;
+            }
             if !matches!(
                 tag,
                 "fp_line"
+                    | "fp_text"
                     | "fp_arc"
                     | "fp_circle"
                     | "fp_rect"
@@ -4410,9 +4448,25 @@ pub(crate) fn export_with_original(
                     "footprint copper on disabled layer is not represented",
                 ));
             } else if is_mask_layer_name(layer) && !allow_bridges {
-                let exp_nm = bds.solder_mask_expansion_nm.max(0);
-                let extracted =
-                    parse_graphic_shape(fp_g, Some((fp_at, fp_mdeg)), "footprint solder-mask")?;
+                let (extracted, exp_nm) = if tag == "fp_text" {
+                    let shapes = strokes::Label::parse(fp_g)
+                        .and_then(|label| label.on_footprint(fp))
+                        .and_then(strokes::Label::render)
+                        .ok_or_else(|| {
+                            FormatError::fallback(
+                                FallbackReason::CopperOrMaskText,
+                                "footprint mask label requires Python/pcbnew export",
+                            )
+                        })?;
+                    // Text already defines the opening. Only PCB_SHAPE has
+                    // a separate solder-mask expansion in the KiCad bridge.
+                    (shapes.into_iter().map(|g| (g.id, g.shape)).collect(), 0)
+                } else {
+                    (
+                        parse_graphic_shape(fp_g, Some((fp_at, fp_mdeg)), "footprint solder-mask")?,
+                        bds.solder_mask_expansion_nm.max(0),
+                    )
+                };
                 let base_id = parse_uuid_node(fp_g).unwrap_or_else(|| {
                     extracted
                         .first()

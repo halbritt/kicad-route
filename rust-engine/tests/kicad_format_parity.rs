@@ -308,6 +308,135 @@ fn explicit_unfilled_rectangle_keeps_kicad_outline_and_falls_back_for_mixed_cuts
 }
 
 #[test]
+fn mask_polygon_start_depends_on_fill_and_the_top_scan_line() {
+    use kicad_route_engine::model::GraphicShape;
+    for (points, start) in [
+        (vec![[0, 2], [3, 1], [6, 3], [9, 1], [10, 5], [1, 9]], 4),
+        (
+            vec![
+                [0, 0],
+                [3, 0],
+                [3, 2],
+                [7, 2],
+                [7, 0],
+                [10, 0],
+                [10, 10],
+                [0, 10],
+            ],
+            2,
+        ),
+    ] {
+        let pts = points
+            .iter()
+            .map(|[x, y]| format!("(xy {x} {y})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for fill in ["yes", "no"] {
+            let board = format!(
+                r#"{} (gr_poly (pts {pts}) (stroke (width 0.08) (type solid))
+                (fill {fill}) (layer "F.Mask") (uuid "12000000-0000-4000-8000-000000000001")))"#,
+                minimal_board_header()
+            );
+            let result =
+                export_snapshot_from_bytes(board.as_bytes(), None, None, ExportOptions::default())
+                    .unwrap();
+            let GraphicShape::Polygon { outer, .. } = &result.input.mask_apertures[0].shape else {
+                panic!("expected a mask polygon");
+            };
+            let mut expected: Vec<Point> =
+                points.iter().map(|p| p.map(|x| x * 1_000_000)).collect();
+            if fill == "yes" {
+                expected.rotate_left(start);
+            }
+            assert_eq!(outer, &expected);
+        }
+    }
+}
+
+#[test]
+fn tangent_arcs_on_a_notched_outline_match_kicad() {
+    // One convex corner and two concave arcs, with unequal radii,
+    // shuffled primitives and a mixture of forward and reverse edges.
+    let mut board = minimal_board_header()
+        .split("(gr_line")
+        .next()
+        .unwrap()
+        .to_owned();
+    for (i, shape) in [
+        "gr_arc (start 11 10) (mid 10.292893 10.292893) (end 10 11)",
+        "gr_line (start 50 10) (end 30 10)",
+        "gr_line (start 20 10) (end 20 18)",
+        "gr_arc (start 20 18) (mid 20.585786 19.414214) (end 22 20)",
+        "gr_line (start 10 11) (end 10 40)",
+        "gr_line (start 50 10) (end 50 40)",
+        "gr_line (start 22 20) (end 28 20)",
+        "gr_arc (start 30 18) (mid 29.414214 19.414214) (end 28 20)",
+        "gr_line (start 50 40) (end 10 40)",
+        "gr_line (start 20 10) (end 11 10)",
+        "gr_line (start 30 10) (end 30 18)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        board.push_str(&format!(r#"({shape} (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-{i:012}"))"#));
+    }
+    board.push(')');
+    let export = |board: &str, error: &str| {
+        let pro =
+            format!(r#"{{"board":{{"design_settings":{{"rules":{{"max_error":{error}}}}}}}}}"#);
+        export_snapshot_from_bytes(
+            board.as_bytes(),
+            Some(pro.as_bytes()),
+            None,
+            ExportOptions::default(),
+        )
+    };
+    // KiCad 10.0.9 GetBoardPolygonOutlines, including the contour start.
+    for (error, len, digest) in [
+        (
+            "0.005",
+            41,
+            "ac93be5f222c0597f94ded4234c26e0ce0b8e2845e5c0a78ed5946407196b915",
+        ),
+        (
+            "0.002",
+            59,
+            "05bd94d56c95acfc925264773fe322f2c7746d7ad1c4a0af4094fda5c356fbbf",
+        ),
+        (
+            "0.001",
+            79,
+            "eeda57b4c60b4862530dbce277314286a3c53cf6e3b2bdca36a98bf783b69923",
+        ),
+    ] {
+        let outline = export(&board, error).unwrap().input.board_outline.unwrap();
+        let outer = &outline.polygons[0].outer;
+        assert_eq!(outer.len(), len);
+        assert_eq!(sha256_hex(&serde_json::to_vec(outer).unwrap()), digest);
+    }
+    for other in [
+        // Wrong tangent, perturbed midpoint, open chain and a second loop.
+        board.replace("20 10", "19 10"),
+        board.replace("20.585786", "20.585780"),
+        board.replacen("end 30 10", "end 29 10", 1),
+        format!(
+            r#"{} (gr_line (start 13 30) (end 14 30) (layer "Edge.Cuts"))
+          (gr_line (start 14 30) (end 14 31) (layer "Edge.Cuts"))
+          (gr_line (start 14 31) (end 13 30) (layer "Edge.Cuts")))"#,
+            &board[..board.len() - 1]
+        ),
+    ] {
+        assert!(matches!(
+            export(&other, "0.005"),
+            Err(FormatError::Fallback(
+                FallbackReason::ComplexEdgeCutsOutline,
+                _
+            ))
+        ));
+    }
+}
+
+#[test]
 fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
     let header = minimal_board_header().split("(gr_line").next().unwrap();
     // The bottom-right and top-left arcs and two sides run in reverse.

@@ -1,5 +1,5 @@
-//! KiCad outlines for a single circle or four axis-aligned sides joined
-//! by tangent quarter circles. Unknown geometry and ambiguous rounding go
+//! KiCad outlines for a single circle or an orthogonal loop with
+//! tangent quarter circles. Unknown geometry and ambiguous rounding go
 //! back to pcbnew.
 use super::*;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI};
@@ -93,18 +93,17 @@ impl Circle {
     }
 }
 
+const MAX_EDGES: usize = 512;
 pub(super) struct Rounded {
     bounds: Bounds,
-    r: i64,
+    sections: Vec<(Point, Option<Quarter>)>,
 }
 
-// Radial directions at the start of each quarter in clockwise screen order.
-const DIRECTIONS: [Point; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
-
-fn offset(c: Point, i: usize, x: i64, y: i64) -> Point {
-    let a = DIRECTIONS[i];
-    let b = DIRECTIONS[(i + 1) % 4];
-    [c[0] + a[0] * x + b[0] * y, c[1] + a[1] * x + b[1] * y]
+struct Quarter {
+    center: Point,
+    radius: i64,
+    from: Point,
+    to: Point,
 }
 
 fn ordered(a: Point, b: Point) -> (Point, Point) {
@@ -164,78 +163,144 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
             }
         }
         if is_arc {
-            if arcs.len() == 4 || arcs.insert((a, b), pair("mid")?).is_some() {
+            if arcs.len() == MAX_EDGES || arcs.insert((a, b), pair("mid")?).is_some() {
                 return Err(fallback());
             }
-        } else if seen.contains("mid") || lines.len() == 4 || !lines.insert((a, b)) {
+        } else if seen.contains("mid") || lines.len() == MAX_EDGES || !lines.insert((a, b)) {
             return Err(fallback());
         }
     }
-    if arcs.len() != 4 || lines.len() != 4 {
+    if arcs.is_empty() || arcs.len() + lines.len() > MAX_EDGES {
         return Err(fallback());
     }
-    let &(a, b) = arcs.keys().next().unwrap();
-    let r = b[0] - a[0];
-    // Stay on KiCad's snapped-centre grid and away from the drawing origin
-    // and the endpoint merge tolerance.
-    if !(100_000..=20_000_000).contains(&r)
-        || (0..2).any(|i| min[i] < r || max[i] - min[i] < 2 * r + 1_000_000)
-    {
+
+    // KiCad records individual drawings in arbitrary order and direction.
+    // Follow exactly one loop clockwise from its upper-left tangent.
+    let mut neighbors: BTreeMap<Point, Vec<Point>> = BTreeMap::new();
+    for &(a, b) in lines.iter().chain(arcs.keys()) {
+        if a == b {
+            return Err(fallback());
+        }
+        neighbors.entry(a).or_default().push(b);
+        neighbors.entry(b).or_default().push(a);
+    }
+    if neighbors.values().any(|v| v.len() != 2 || v[0] == v[1]) {
         return Err(fallback());
     }
-    let shape = Rounded {
-        bounds: Bounds { min, max },
-        r,
-    };
-    let corners = shape.centers();
-    let diagonal = r as f64 * FRAC_1_SQRT_2;
-    let d = diagonal.round() as i64;
-    // Some generators truncate absolute coordinates instead of rounding
-    // them. Require a single convention on all four corners and keep every
-    // component within 0.7 nm of ideal. The radial error is then at most
-    // sqrt(2) * 0.7 nm, strictly inside KiCad's 1 nm centre snap tolerance.
+    let start = *neighbors
+        .keys()
+        .min_by_key(|p| (p[1], p[0]))
+        .ok_or_else(fallback)?;
+    let mut a = start;
+    let mut b = *neighbors[&start]
+        .iter()
+        .find(|p| p[1] == a[1] && p[0] > a[0])
+        .ok_or_else(fallback)?;
+    let mut sections = Vec::with_capacity(neighbors.len());
     let mut rounded = true;
-    let mut truncated = (0.3..=0.7).contains(&diagonal.fract());
-    for (i, &c) in corners.iter().enumerate() {
-        let start = offset(c, i, r, 0);
-        let end = offset(c, i, 0, r);
-        let next = (i + 1) % 4;
-        let mid = arcs.remove(&ordered(start, end)).ok_or_else(fallback)?;
-        rounded &= mid == offset(c, i, d, d);
-        if truncated {
-            let floor = diagonal.floor() as i64;
-            let delta = offset([0, 0], i, floor, floor);
-            // floor(-x) = -floor(x) - 1 for the nonintegral diagonal.
-            truncated = (0..2).all(|j| mid[j] == c[j] + delta[j] - i64::from(delta[j] < 0));
-        }
-        if !(rounded || truncated)
-            || !lines.remove(&ordered(end, offset(corners[next], next, r, 0)))
-        {
-            return Err(fallback());
+    let mut truncated = true;
+    for _ in 0..neighbors.len() {
+        let other = |p, from| {
+            let pair = &neighbors[&p];
+            if pair[0] == from {
+                pair[1]
+            } else {
+                pair[0]
+            }
+        };
+        let next = other(b, a);
+        let turn = if let Some(&mid) = arcs.get(&ordered(a, b)) {
+            // The preceding and following lines fix the two radial unit
+            // vectors, including for an inside (concave) quarter circle.
+            let enter = direction(other(a, b), a)?;
+            let exit = direction(b, next)?;
+            let radius = (a[0] - b[0]).abs();
+            if !(100_000..=20_000_000).contains(&radius)
+                || min.iter().any(|v| *v < radius)
+                || enter[0] * exit[0] + enter[1] * exit[1] != 0
+            {
+                return Err(fallback());
+            }
+            let center: Point = std::array::from_fn(|i| a[i] + exit[i] * radius);
+            if (0..2).any(|i| b[i] != center[i] + enter[i] * radius) {
+                return Err(fallback());
+            }
+            // A board must consistently round or truncate the absolute
+            // midpoint. A 0.7 nm maximum error per axis keeps the radial
+            // error inside KiCad's 1 nm centre snap tolerance.
+            let d = radius as f64 * FRAC_1_SQRT_2;
+            truncated &= (0.3..=0.7).contains(&d.fract());
+            for i in 0..2 {
+                let part = (enter[i] - exit[i]) as f64 * d;
+                rounded &= mid[i] == center[i] + part.round() as i64;
+                truncated &= mid[i] == center[i] + part.floor() as i64;
+            }
+            if !(rounded || truncated) {
+                return Err(fallback());
+            }
+            Some(Quarter {
+                center,
+                radius,
+                from: exit.map(|v| -v),
+                to: enter,
+            })
+        } else {
+            let dir = direction(a, b)?;
+            // Collinear edges can be simplified away by KiCad.
+            if lines.contains(&ordered(b, next)) && direction(b, next)?[0].abs() == dir[0].abs() {
+                return Err(fallback());
+            }
+            None
+        };
+        sections.push((a, turn));
+        a = b;
+        b = next;
+        if a == start {
+            break;
         }
     }
-    Ok(shape)
+    if sections.len() != neighbors.len() {
+        return Err(fallback());
+    }
+    Ok(Rounded {
+        bounds: Bounds { min, max },
+        sections,
+    })
+}
+
+fn direction(a: Point, b: Point) -> Result<Point, FormatError> {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    if (d[0] != 0 && d[1] != 0) || d[0].abs().max(d[1].abs()) < 100_000 {
+        return Err(fallback());
+    }
+    Ok(d.map(i64::signum))
 }
 
 impl Rounded {
-    fn centers(&self) -> [Point; 4] {
-        let [x0, y0] = self.bounds.min.map(|a| a + self.r);
-        let [x1, y1] = self.bounds.max.map(|a| a - self.r);
-        [[x1, y0], [x1, y1], [x0, y1], [x0, y0]]
-    }
-
     pub(super) fn outline(
         self,
         max_error: Option<i64>,
     ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
-        let mut quarter = arc_points(self.r, max_error, FRAC_PI_4)?;
-        quarter.insert(0, [self.r, 0]);
-        quarter.push([0, self.r]);
-        let mut outer = Vec::with_capacity(quarter.len() * 4);
-        for (i, center) in self.centers().into_iter().enumerate() {
-            outer.extend(quarter.iter().map(|&[x, y]| offset(center, i, x, y)));
+        let mut outer = Vec::with_capacity(self.sections.len());
+        for (point, turn) in self.sections {
+            outer.push(point);
+            if let Some(q) = turn {
+                for [x, y] in arc_points(q.radius, max_error, FRAC_PI_4)? {
+                    outer.push(std::array::from_fn(|i| {
+                        q.center[i] + q.from[i] * x + q.to[i] * y
+                    }));
+                }
+            }
+            if outer.len() > 4096 {
+                return Err(fallback());
+            }
         }
-        outer.rotate_left(1);
+        if !geometry::is_valid_simple_ring(&outer) {
+            return Err(fallback());
+        }
+        // The top horizontal line is first. KiCad starts the simplified
+        // contour immediately after its right endpoint.
+        outer.rotate_left(2);
         Ok((
             self.bounds,
             Some(BoardOutline {
