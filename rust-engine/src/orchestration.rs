@@ -3,6 +3,7 @@ mod exit_search;
 #[cfg(target_os = "linux")]
 mod lifetime;
 mod measured_refill;
+use measured_refill::RefillMode;
 mod neck;
 mod neck_search;
 mod paired_exit;
@@ -3248,7 +3249,7 @@ struct RustExportStep {
     request_bytes: Vec<u8>,
     staged_request: PathBuf,
     published_table: Option<Vec<u8>>,
-    input_has_zones: bool,
+    refill_mode: RefillMode,
     child: Option<ChildProcessRecord>,
 }
 
@@ -3500,12 +3501,12 @@ fn run_rust_export(
             export_child.clone(),
         )
     })?;
-    let input_has_zones = !exp.input.zones.is_empty();
+    let refill_mode = RefillMode::for_input(&exp.input);
     Ok(RustExportOutcome::Exported(RustExportStep {
         request_bytes,
         staged_request,
         published_table,
-        input_has_zones,
+        refill_mode,
         child: export_child,
     }))
 }
@@ -4843,7 +4844,7 @@ fn execute_staged_phases(
     let mut run_python_export = !use_rust_bridge;
     let mut prepare_reference = false;
 
-    let (mut staged_request, mut request_bytes, mut published_table, mut input_has_zones) =
+    let (mut staged_request, mut request_bytes, mut published_table, mut refill_mode) =
         if use_rust_bridge {
             let t_exp = Instant::now();
             match run_rust_export(
@@ -4868,7 +4869,7 @@ fn execute_staged_phases(
                         step.staged_request,
                         step.request_bytes,
                         step.published_table,
-                        step.input_has_zones,
+                        step.refill_mode,
                     )
                 }
                 Ok(RustExportOutcome::Fallback {
@@ -4890,7 +4891,7 @@ fn execute_staged_phases(
                     run_python_export = true;
                     prepare_reference =
                         has_copper_zones && saved_before_drc.is_none() && config.threads >= 2;
-                    (PathBuf::new(), Vec::new(), None, false)
+                    (PathBuf::new(), Vec::new(), None, RefillMode::NoZones)
                 }
                 Err((st, msg, child)) => {
                     push_failed_phase(result, "native_export", t_exp.elapsed(), msg.clone(), child);
@@ -4898,7 +4899,7 @@ fn execute_staged_phases(
                 }
             }
         } else {
-            (PathBuf::new(), Vec::new(), None, false)
+            (PathBuf::new(), Vec::new(), None, RefillMode::NoZones)
         };
 
     if run_python_export {
@@ -5074,7 +5075,6 @@ fn execute_staged_phases(
                     });
                     return Err((OperationStatus::ChildProcessError, msg));
                 }
-                input_has_zones = !parsed_input.zones.is_empty();
                 if has_custom_routing_options {
                     parsed_input.routing_options = Some(config.routing_options.clone());
                     let updated_bytes = serde_json::to_vec(&parsed_input).map_err(|e| {
@@ -5103,6 +5103,7 @@ fn execute_staged_phases(
                     staged_request = opts_request;
                     request_bytes = updated_bytes;
                 }
+                refill_mode = RefillMode::for_input(&parsed_input);
             }
             Err(e) if has_custom_routing_options => {
                 let msg = format!("failed to parse exported request.json for routing_options: {e}");
@@ -5145,6 +5146,7 @@ fn execute_staged_phases(
         }
     }
 
+    let input_has_zones = refill_mode != RefillMode::NoZones;
     let req_sha = sha256_hex(&request_bytes);
     result.request.request_sha256 = Some(req_sha.clone());
     result.request.request_bytes = Some(request_bytes.len() as u64);
@@ -5182,7 +5184,7 @@ fn execute_staged_phases(
             &admitted.source_sha256,
             NativeRouteStage {
                 dir: staging_dir,
-                measurement: Some((
+                measurement: (refill_mode == RefillMode::Measure).then_some((
                     admitted,
                     &config.python,
                     config.max_child_output_bytes,

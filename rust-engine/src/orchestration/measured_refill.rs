@@ -48,6 +48,49 @@ fn eligible(
         && (include_dual_only || faces.values().any(|s| s.len() == 1))
 }
 
+fn measured_faces(original: &Input) -> Option<BTreeMap<u32, BTreeSet<String>>> {
+    if original.layers.len() != 2 {
+        return None;
+    }
+    let mut faces = BTreeMap::<u32, BTreeSet<String>>::new();
+    for zone in original.zones.iter().filter(|z| z.refillable) {
+        for f in zone.layer_fills.iter().filter(|f| !f.polygons.is_empty()) {
+            faces.entry(zone.net).or_default().insert(f.layer.clone());
+        }
+    }
+    eligible(
+        original.layers.len(),
+        original
+            .routing_options
+            .as_ref()
+            .is_some_and(|o| !o.net_filters.is_empty()),
+        &faces,
+        cfg!(feature = "refill-experiment"),
+    )
+    .then_some(faces)
+}
+
+// Both exporters already have the typed input before starting search.
+// Only decode again for measurement when a refill trial is possible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RefillMode {
+    NoZones,
+    Validate,
+    Measure,
+}
+
+impl RefillMode {
+    pub(super) fn for_input(input: &Input) -> Self {
+        if input.zones.is_empty() {
+            Self::NoZones
+        } else if measured_faces(input).is_some() {
+            Self::Measure
+        } else {
+            Self::Validate
+        }
+    }
+}
+
 pub(super) fn initial(
     bytes: &[u8],
     stage: &Path,
@@ -62,23 +105,9 @@ pub(super) fn initial(
     let Ok(original) = serde_json::from_slice::<Input>(bytes) else {
         return Ok(None);
     };
-    let mut faces = BTreeMap::<u32, BTreeSet<String>>::new();
-    for zone in original.zones.iter().filter(|z| z.refillable) {
-        for f in zone.layer_fills.iter().filter(|f| !f.polygons.is_empty()) {
-            faces.entry(zone.net).or_default().insert(f.layer.clone());
-        }
-    }
-    if !eligible(
-        original.layers.len(),
-        original
-            .routing_options
-            .as_ref()
-            .is_some_and(|o| !o.net_filters.is_empty()),
-        &faces,
-        cfg!(feature = "refill-experiment"),
-    ) {
+    let Some(faces) = measured_faces(&original) else {
         return Ok(None);
-    }
+    };
     let source = &original.source_id;
     let project = prepare_drc_pro_bytes(admitted.project_bytes.as_deref())?;
     let mut request = original.clone();
@@ -692,6 +721,39 @@ pub(super) fn initial(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_distinguishes_ordinary_fills_from_measured_routes() {
+        use RefillMode::{Measure, NoZones, Validate};
+        let fixture = include_bytes!("../../tests/fixtures/multiterminal-native-two-nets.json");
+        let mut input: Input = serde_json::from_slice(fixture).unwrap();
+        input.layers = vec!["F.Cu".into(), "B.Cu".into()];
+        let fill = |net, layer: &str| {
+            let ring = [[0, 0], [10, 0], [10, 10]];
+            serde_json::from_value(serde_json::json!({
+                "id": format!("{net}-{layer}"), "net": net, "outer": ring, "layers":[layer],
+                "layer_fills": [{"layer":layer, "polygons":[{"outer":ring}]}]
+            }))
+            .unwrap()
+        };
+        assert_eq!(RefillMode::for_input(&input), NoZones);
+        input.zones = vec![fill(1, "F.Cu"), fill(2, "B.Cu")];
+        assert_eq!(RefillMode::for_input(&input), Validate);
+        input.zones.push(fill(1, "B.Cu"));
+        assert_eq!(RefillMode::for_input(&input), Measure);
+        input.zones[2].refillable = false;
+        assert_eq!(RefillMode::for_input(&input), Validate);
+        input.zones[2].refillable = true;
+        input
+            .routing_options
+            .get_or_insert_with(Default::default)
+            .net_filters
+            .push("A".into());
+        assert_eq!(RefillMode::for_input(&input), Validate);
+        input.routing_options = None;
+        input.zones[2].layer_fills[0].polygons.clear();
+        assert_eq!(RefillMode::for_input(&input), Validate);
+    }
 
     #[test]
     fn measurement_identifies_the_draft_and_the_cleared_project() {
