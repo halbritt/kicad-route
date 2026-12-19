@@ -106,12 +106,27 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
         r,
     };
     let corners = shape.centers();
-    let d = (r as f64 * FRAC_1_SQRT_2).round() as i64;
+    let diagonal = r as f64 * FRAC_1_SQRT_2;
+    let d = diagonal.round() as i64;
+    // Some generators truncate absolute coordinates instead of rounding
+    // them. Require a single convention on all four corners and keep every
+    // component within 0.7 nm of ideal. The radial error is then at most
+    // sqrt(2) * 0.7 nm, strictly inside KiCad's 1 nm centre snap tolerance.
+    let mut rounded = true;
+    let mut truncated = (0.3..=0.7).contains(&diagonal.fract());
     for (i, &c) in corners.iter().enumerate() {
         let start = offset(c, i, r, 0);
         let end = offset(c, i, 0, r);
         let next = (i + 1) % 4;
-        if arcs.remove(&ordered(start, end)) != Some(offset(c, i, d, d))
+        let mid = arcs.remove(&ordered(start, end)).ok_or_else(fallback)?;
+        rounded &= mid == offset(c, i, d, d);
+        if truncated {
+            let floor = diagonal.floor() as i64;
+            let delta = offset([0, 0], i, floor, floor);
+            // floor(-x) = -floor(x) - 1 for the nonintegral diagonal.
+            truncated = (0..2).all(|j| mid[j] == c[j] + delta[j] - i64::from(delta[j] < 0));
+        }
+        if !(rounded || truncated)
             || !lines.remove(&ordered(end, offset(corners[next], next, r, 0)))
         {
             return Err(fallback());

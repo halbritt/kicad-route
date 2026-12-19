@@ -317,7 +317,54 @@ fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
         assert_eq!(ring.len(), vertices);
         assert_eq!(sha256_hex(&serde_json::to_vec(ring).unwrap()), expected);
     }
+    // A shape generator that truncates absolute coordinates shifts the two
+    // negative diagonals. Check a native 3 mm radius ring in shuffled order.
+    let mut truncated = header.to_owned();
+    for (i, shape) in [
+        "gr_line (start 47 10) (end 13 10)",
+        "gr_arc (start 50 13) (mid 49.121320 10.878679) (end 47 10)",
+        "gr_arc (start 10 37) (mid 10.878679 39.121320) (end 13 40)",
+        "gr_line (start 50 13) (end 50 37)",
+        "gr_line (start 13 40) (end 47 40)",
+        "gr_arc (start 47 40) (mid 49.121320 39.121320) (end 50 37)",
+        "gr_line (start 10 13) (end 10 37)",
+        "gr_arc (start 10 13) (mid 10.878679 10.878679) (end 13 10)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        truncated.push_str(&format!(r#"({shape} (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "20000000-0000-4000-8000-{i:012}"))"#));
+    }
+    truncated.push(')');
+    for (error, expected) in [
+        (
+            "0.005",
+            "105cf9facc24473fd3db50b5a1bedda9322bda0f782152d1496ae8d6874c3c97",
+        ),
+        (
+            "0.001",
+            "5a813652329937a705031159c1bcf35827621db3f53636df311b9a719569ac87",
+        ),
+        (
+            "0.008",
+            "2e96c059798b2af2f869e7812ccbeb4da2f38510471cb8b52e11cacda35503d1",
+        ),
+    ] {
+        let outline = export(&truncated, error)
+            .unwrap()
+            .input
+            .board_outline
+            .unwrap();
+        let ring = &outline.polygons[0].outer;
+        assert_eq!(sha256_hex(&serde_json::to_vec(ring).unwrap()), expected);
+    }
     for other in [
+        // Mixing midpoint conventions or exceeding the snap tolerance
+        // must leave the polygon construction to pcbnew.
+        truncated.replacen("10.878679", "10.878680", 1),
+        board
+            .replace("49.707107", "49.707106")
+            .replace("39.707107", "39.707106"),
         board.replacen("49.707107", "49.707108", 1),
         board.replacen("50 11", "50.000001 11", 1),
         board.replacen("10 39", "10 38", 1),
