@@ -149,20 +149,39 @@ pub fn segment_near_rect(
     } else {
         (hi[1], lo[1])
     };
-    let min = [x0, y0];
-    let max = [x1, y1];
-    let interior = if orientation(a, b, min) > 0 {
-        point_near_segment(min, a, b, gap2, inclusive)
-    } else if orientation(a, b, max) < 0 {
-        point_near_segment(max, a, b, gap2, inclusive)
+    let v = sub(b, a);
+    let min = sub([x0, y0], a);
+    let first = cross(v, min);
+    let (w, area) = if first > 0 {
+        (min, first)
     } else {
-        // Projections overlap on the segment normal. The only remaining
-        // separating axes are the two rectangle normals.
-        (0..2).all(|i| a[i].max(b[i]) >= lo[i] && a[i].min(b[i]) <= hi[i])
+        let max = sub([x1, y1], a);
+        let last = cross(v, max);
+        if last >= 0 {
+            // The infinite line meets the box. Either the segment does
+            // too, or both coordinate gaps are minimized by the same
+            // endpoint in the direction of that intersection.
+            return true;
+        }
+        (max, last)
     };
-    interior
-        || boxes_near(a, a, lo, hi, gap2, inclusive)
-        || boxes_near(b, b, lo, hi, gap2, inclusive)
+    // Distance to a convex set along a line is convex. Clamp the
+    // supporting corner's projection, then evaluate just that minimum.
+    let t = dot(v, w);
+    if t <= 0 {
+        return boxes_near(a, a, lo, hi, gap2, inclusive);
+    }
+    let length = dot(v, v);
+    if t >= length {
+        return boxes_near(b, b, lo, hi, gap2, inclusive);
+    }
+    compare(
+        4 * sq(area),
+        sq(gap2)
+            .checked_mul(length)
+            .expect("validated geometry product"),
+        inclusive,
+    )
 }
 #[inline]
 pub(crate) fn track_near_core(
