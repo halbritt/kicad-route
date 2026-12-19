@@ -40,6 +40,14 @@ fn boxes_near(a: Point, b: Point, lo: Point, hi: Point, gap2: i128, inclusive: b
         i128::from(left.saturating_sub(right).max(0))
     };
     let (x, y) = (delta(0), delta(1));
+    // With all three nonnegative values below 2^30, four times the sum
+    // of two squares is strictly below 2^63. Keep the wide path for
+    // larger clearances and probes well beyond the board.
+    if ((x | y | gap2) as u128) < 1 << 30 {
+        let (x, y, d) = (x as i64, y as i64, gap2 as i64);
+        // Subtracting one implements a strict integer bound even at zero.
+        return 4 * (x * x + y * y) <= d * d - i64::from(!inclusive);
+    }
     compare(4 * (x * x + y * y), sq(gap2), inclusive)
 }
 
@@ -3499,6 +3507,29 @@ mod tests {
                             filled_polygons_overlap(a, ha, &other, &cutouts),
                             exhaustive_overlap(a, ha, &other, &cutouts),
                             "{a:?} {ha:?} {other:?} {cutouts:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box_distances_keep_half_widths_across_narrow_arithmetic_limits() {
+        let lim = 1i64 << 30;
+        for x in [0, 3, lim / 2, lim - 1, lim, lim + 1] {
+            for y in [0, 4, lim - 1, lim, lim + 1] {
+                for gap in [0, 1, 9, 10, 11, lim - 1, lim, lim + 1, 3 * lim] {
+                    for inclusive in [true, false] {
+                        let (a, b, g) = (i128::from(x), i128::from(y), i128::from(gap));
+                        let reference = compare(4 * (a * a + b * b), g * g, inclusive);
+                        assert_eq!(
+                            boxes_near([0, 0], [-10, 0], [x, y], [x + 1, y + 7], g, inclusive),
+                            reference
+                        );
+                        assert_eq!(
+                            boxes_near([x, y], [x, y + 7], [-10, 0], [0, 0], g, inclusive),
+                            reference
                         );
                     }
                 }
