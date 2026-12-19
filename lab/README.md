@@ -23,6 +23,46 @@ job and is stopped, with everything it started, at its deadline. Rounds
 started directly ran beside other agents' tests at a load of 20 to 30 on 12
 processors, which slows every run on the host and theirs most.
 
+## Timing the native Rust router
+
+For a paired Linux comparison, build each revision in release mode with its
+own `tools/rust_engine_kicad.py`. The engine checks the compiled-in bridge
+digest. Mixing versions can change which code runs. From the repository root,
+run the following with a new results directory and the same installed KiCad
+and Python for both versions.
+
+```sh
+mise run host:exec -- --weight 2 --timeout 40m -- /usr/bin/python3 -B -m lab.native_speed \
+  --baseline "$OLD_ENGINE" "$OLD_BRIDGE" --candidate "$NEW_ENGINE" "$NEW_BRIDGE" \
+  --board fixtures/bus_routing/bus.kicad_pcb --repeats 3 --output "$RESULTS"
+```
+
+Repeat `--board` for more cases or use `--panel PATH` for the development
+entries in an RSI panel with their routing arguments. The benchmark stages
+fresh copies of the board, sidecars and referenced local footprint libraries.
+It alternates process order across cases and repetitions. Each run retains its
+commands, operation record, request, logs, replay, timings and any published
+board. Record build flags, source revisions, toolchain versions and machine
+load alongside the results. Keep other CPU and GPU work steady.
+
+* **Native wall time** covers the whole `route-native` process, including
+  export, portfolio search, refill, DRC, validation, publication and cleanup.
+  Phases can overlap or nest. Adding phase durations can count work twice.
+* **Replay throughput** divides expanded states by the elapsed time of a
+  separate single-threaded invocation on the exact retained request. It
+  includes startup and result I/O. The native winning arm's count excludes
+  work by losing arms. Replay and native counts can differ.
+* `summary.json` sums per-case medians and reports process CPU time and the
+  largest individual RSS high-water mark in KiB. An unmatched status, request,
+  work count, expansion count, winner, board or replay prevents grading.
+  `differences.json` lists inconsistent samples, including variation within
+  one build. Only fresh UUIDs of hidden footprint properties are normalized
+  when comparing boards. Raw output hashes are retained.
+
+An exhausted or unroutable solve is eligible only if both builds reproduce
+it consistently. It contributes time but counts as a failed route. This
+comparison leaves the campaign and independent quality checks untouched.
+
 ## What a board is
 
 A designer's board with its own rule files. `add` keeps two copies under

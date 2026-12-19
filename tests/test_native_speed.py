@@ -1,0 +1,92 @@
+"""Native speed comparisons have to be like-for-like even on failures."""
+import json
+import sys
+
+import pytest
+
+from lab import native_speed as speed
+
+
+def sample(wall, states=120):
+    return dict(identity=dict(status="unroutable", threads=4, winner=None,
+                              routing=dict(expanded_states=states, work_used=180,
+                                           request_sha256="same"),
+                              replay_states=states, replay_work=160,
+                              replay_sha256="plan", board_sha256=None),
+                native=dict(wall_s=wall, cpu_s=wall * 2, peak_rss_kib=1000),
+                replay=dict(wall_s=wall / 4, cpu_s=wall / 4, peak_rss_kib=300))
+
+
+def test_median_per_case_then_sum_preserves_failed_cases_and_zero_state_runs():
+    samples = {"one": dict(baseline=[sample(t) for t in (2, 80, 3)],
+                           candidate=[sample(t) for t in (1, 20, 1)]),
+               "two": dict(baseline=[sample(t, 0) for t in (5, 1, 90)],
+                           candidate=[sample(t, 0) for t in (3, 1, 5)])}
+    summary = speed.summarize(samples)
+    assert summary["native_wall_speedup"] == 2
+    assert summary["replay_throughput_speedup"] == 2
+    assert summary["totals"]["candidate"]["replay_states_per_second"] == 120
+    assert summary["totals"]["baseline"]["native_cpu_s"] == 16
+    assert speed.summarize({"two": samples["two"]})["replay_throughput_speedup"] is None
+
+
+@pytest.mark.parametrize("field", ["status", "threads", "winner", "board_sha256", "replay_sha256",
+                                  "replay_work", "work_used", "request_sha256", "expanded_states"])
+@pytest.mark.parametrize("side", ["baseline", "candidate"])
+def test_different_results_and_unstable_reference_are_ineligible(field, side):
+    pairs = {k: [sample(2), sample(1)] for k in ("baseline", "candidate")}
+    record = pairs[side][1]["identity"]
+    if field not in record:
+        record = record["routing"]
+    record[field] = "changed"
+    with pytest.raises(ValueError, match=f"board: {side} repeat 1 changed"):
+        speed.summarize({"board": pairs})
+
+
+def test_only_new_hidden_property_uuids_may_differ():
+    template = (b'(property "Description" ""\n  (at 0 0 0)\n  (layer "F.Fab")\n'
+                b'  (hide yes)\n  (uuid "%s")\n)\n')
+    a = b"0803394b-ebd1-4007-9302-f90c6ee81500"
+    b = b"12b07dfc-ca7e-4e5c-903b-4db803b55455"
+    assert speed.board_digest(template % a, b"") == speed.board_digest(template % b, b"")
+    assert speed.board_digest(template % a, a) != speed.board_digest(template % b, a)
+    for data in (b'(segment (uuid "%s"))', template.replace(b"hide yes", b"hide no")):
+        assert speed.board_digest(data % a, b"") != speed.board_digest(data % b, b"")
+    assert speed.board_digest(template % a, b"") != speed.board_digest(
+        template.replace(b"0 0 0", b"1 0 0") % b, b"")
+
+
+def test_panel_skips_holdouts_and_alternates_orders(tmp_path, monkeypatch):
+    board = tmp_path / "board.kicad_pcb"
+    board.write_text("(kicad_pcb)")
+    cases = [dict(name=name, board=str(board), role="development") for name in ("a", "b")]
+    panel = tmp_path / "cases.json"
+    speed.write(panel, dict(cases=cases + [dict(role="holdout")]))
+    order = []
+
+    def run(directory, engine, bridge, case, *args):
+        order.append(directory.name)
+        return sample(1)
+
+    monkeypatch.setattr(speed, "sample", run)
+    monkeypatch.setattr(speed.subprocess, "check_output", lambda *args, **kwargs: "test")
+    output = tmp_path / "results"
+    builds = ["--baseline", sys.executable, __file__, "--candidate", sys.executable, __file__]
+    speed.main([*builds, "--panel", str(panel), "--output", str(output), "--repeats", "2"])
+    assert order == ["0-0-baseline", "0-0-candidate", "0-1-candidate", "0-1-baseline",
+                     "1-0-candidate", "1-0-baseline", "1-1-baseline", "1-1-candidate"]
+    assert json.loads((output / "summary.json").read_bytes())["native_wall_speedup"] == 1
+
+
+def test_project_footprint_dependencies_are_frozen_and_staged(tmp_path):
+    source = tmp_path / "library.pretty" / "Device.kicad_mod"
+    source.parent.mkdir()
+    source.write_text('(footprint "Device")')
+    (tmp_path / "fp-lib-table").write_text(
+        '(fp_lib_table (lib (name "L")(type "KiCad")(uri "${KIPRJMOD}/library.pretty")))')
+    case = dict(board=str(tmp_path / "board.kicad_pcb"))
+    inventory = speed.libraries(case)
+    assert inventory and speed.libraries(case, tmp_path / "staged") == inventory
+    assert (tmp_path / "staged" / source.relative_to(tmp_path)).read_bytes() == source.read_bytes()
+    source.write_text('(footprint "Other")')
+    assert speed.libraries(case) != inventory
