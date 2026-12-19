@@ -3500,7 +3500,7 @@ fn walk_multilayer(
     let mut via_arena = ViaHistoryArena::new();
     let mut tv_arena = TrackViaBlockedArena::new();
     let mut queue = BinaryHeap::new();
-    let mut best: FxHashMap<State, u64> = FxHashMap::default();
+    let mut best = ForwardRecords::new();
     let track_run_origin = net != 0 && engine.input.rules.same_net_hole_clearance_nm > 0;
     // Compare the subset histories and via counts within each group. All
     // other fields must match, including the origin of a run whose copper
@@ -3511,16 +3511,20 @@ fn walk_multilayer(
         via_count: 0,
         ..s
     };
-    type Settled = FxHashMap<State, Vec<(u32, u32, u16, u64)>>;
+    type Settled = FxHashMap<State, records::History<(u32, u32, u16, u64)>>;
     let mut settled_by_pos = Settled::default();
-    let mut parent: FxHashMap<State, (State, PathEdge)> = FxHashMap::default();
     let can_cache_vias = frontier.is_some() && l_count >= 2;
     let only_through_vias =
         !engine.effective_rules.allow_blind_buried_vias && !engine.effective_rules.allow_microvias;
     let mut via_cache = ViaCache::new(only_through_vias);
     for &(at, layer, via_only) in starts {
         engine.work.search_storage(
-            queue.len() + best.len() + parent.len() + via_arena.total_len + tv_arena.total_len + 2,
+            queue.len()
+                + best.len()
+                + best.parents()
+                + via_arena.total_len
+                + tv_arena.total_len
+                + 2,
         )?;
         engine.work.charge(1)?;
         let initial = State {
@@ -3545,7 +3549,7 @@ fn walk_multilayer(
             },
             initial,
         )));
-        best.insert(initial, 0u64);
+        best.add_root(initial);
     }
 
     let is_dominated_by_settled = |settled: &Settled,
@@ -3556,7 +3560,7 @@ fn walk_multilayer(
                                    work: &WorkBudget|
      -> Result<bool, Failure> {
         if let Some(list) = settled.get(&settled_key(cand)) {
-            for &(v1, tvb1, vc1, g1) in list {
+            for &(v1, tvb1, vc1, g1) in list.as_slice() {
                 work.charge(1)?;
                 if g1 <= cand_g
                     && vc1 <= cand.via_count
@@ -3571,7 +3575,7 @@ fn walk_multilayer(
     };
 
     fn reconstruct_path(
-        parent: &FxHashMap<State, (State, PathEdge)>,
+        best: &ForwardRecords,
         work: &WorkBudget,
         goal_state: State,
         goal_cost: u64,
@@ -3580,7 +3584,7 @@ fn walk_multilayer(
         let mut edges = Vec::new();
         let mut points = vec![goal_state.at];
         let mut s = goal_state;
-        while let Some((previous, edge)) = parent.get(&s) {
+        while let Some((previous, edge)) = best.parent(&s) {
             work.charge(1)?;
             edges.push(*edge);
             s = *previous;
@@ -3640,7 +3644,7 @@ fn walk_multilayer(
                 // full ordinary frontier for cheaper routes and other islands.
                 let tracks = allowed_track_layers(engine, net)?;
                 let occupied = best.len()
-                    + parent.len()
+                    + best.parents()
                     + queue.len()
                     + settled_by_pos.len()
                     + via_cache.len()
@@ -3747,25 +3751,29 @@ fn walk_multilayer(
                 }
             }
         }
-        settled_by_pos.entry(settled_key(state)).or_default().push((
+        let visit = (
             state.via_history,
             state.track_via_blocked,
             state.via_count,
             cost,
-        ));
+        );
+        settled_by_pos
+            .entry(settled_key(state))
+            .and_modify(|entries| entries.push(visit))
+            .or_insert(records::History::One(visit));
 
         if state.is_via_goal
             || (!state.via_only
                 && finished(
                     state.at,
                     state.layer as usize,
-                    parent.get(&state).map(|(_, e)| *e),
+                    best.parent(&state).map(|(_, e)| *e),
                 )?)
         {
             if let Some(path) = mesh_path.take_if(|p| p.steps <= cost) {
                 return Ok(path);
             }
-            return reconstruct_path(&parent, &engine.work, state, cost);
+            return reconstruct_path(&best, &engine.work, state, cost);
         }
 
         let state_run_start = (track_run_origin && state.direction < 4).then(|| {
@@ -3909,9 +3917,9 @@ fn walk_multilayer(
                 };
                 let step_cost = engine.layer_policy.step(state.layer as usize, step_penalty);
                 let g = add_search_cost(cost, step_cost)?;
-                if best.get(&next).is_some_and(|old| *old <= g) {
+                let Some(extra) = best.extra(&next, g, false) else {
                     continue;
-                }
+                };
                 if is_dominated_by_settled(
                     &settled_by_pos,
                     &via_arena,
@@ -3922,21 +3930,18 @@ fn walk_multilayer(
                 )? {
                     continue;
                 }
-                let extra = 1
-                    + usize::from(!best.contains_key(&next))
-                    + usize::from(!parent.contains_key(&next));
                 engine.work.search_storage(
                     queue.len()
                         + best.len()
-                        + parent.len()
+                        + best.parents()
                         + via_arena.total_len
                         + tv_arena.total_len
                         + extra,
                 )?;
                 engine.work.charge(1)?;
-                best.insert(next, g);
-                parent.insert(
+                best.update(
                     next,
+                    g,
                     (
                         state,
                         PathEdge::Track {
@@ -4052,9 +4057,9 @@ fn walk_multilayer(
                 };
                 let total_v_cost = engine.layer_policy.via_step(v_cost, v_penalty)?;
                 let g = add_search_cost(cost, total_v_cost)?;
-                if best.get(&next).is_some_and(|old| *old <= g) {
+                let Some(extra) = best.extra(&next, g, false) else {
                     continue;
-                }
+                };
                 if is_dominated_by_settled(
                     &settled_by_pos,
                     &via_arena,
@@ -4065,20 +4070,16 @@ fn walk_multilayer(
                 )? {
                     continue;
                 }
-                let extra = 1
-                    + usize::from(!best.contains_key(&next))
-                    + usize::from(!parent.contains_key(&next));
                 engine.work.search_storage(
                     queue.len()
                         + best.len()
-                        + parent.len()
+                        + best.parents()
                         + via_arena.total_len
                         + tv_arena.total_len
                         + extra,
                 )?;
                 engine.work.charge(1)?;
-                best.insert(next, g);
-                parent.insert(next, (state, PathEdge::Via(pv)));
+                best.update(next, g, (state, PathEdge::Via(pv)));
                 let h = if is_goal {
                     0
                 } else {

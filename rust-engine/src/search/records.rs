@@ -102,9 +102,40 @@ impl<K: Eq + Hash, P> Records<K, P> {
     }
 }
 
+/// A position normally settles once. Keep an ordered list only if
+/// incomparable path histories or later improvements bring it back.
+pub(super) enum History<T> {
+    One(T),
+    Several(Vec<T>),
+}
+impl<T: Copy> History<T> {
+    pub(super) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::One(v) => std::slice::from_ref(v),
+            Self::Several(entries) => entries,
+        }
+    }
+    pub(super) fn push(&mut self, entry: T) {
+        match self {
+            Self::One(first) => *self = Self::Several(vec![*first, entry]),
+            Self::Several(entries) => entries.push(entry),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_position_keeps_history_and_comparison_order() {
+        let mut visits = History::One(3);
+        assert_eq!(visits.as_slice(), [3]);
+        for visit in [2, 3, 1] {
+            visits.push(visit);
+        }
+        assert_eq!(visits.as_slice(), [3, 2, 3, 1]);
+    }
 
     #[test]
     fn keep_logical_storage_and_settlement_on_replacement_and_stale_pop() {
