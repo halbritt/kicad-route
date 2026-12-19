@@ -14,122 +14,8 @@ use crate::model::Status;
 use crate::negotiate::{RouteUnitId, UnitSpec};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug)]
-struct Node {
-    p: Point,
-    layer: u8,
-    parent: Option<usize>,
-}
-struct Tree {
-    nodes: Vec<Node>,
-    keys: BTreeSet<(Point, u8)>,
-}
-impl Tree {
-    fn new(keys: BTreeSet<(Point, u8)>) -> Self {
-        Self {
-            nodes: keys
-                .iter()
-                .map(|&(p, layer)| Node {
-                    p,
-                    layer,
-                    parent: None,
-                })
-                .collect(),
-            keys,
-        }
-    }
-    fn push(
-        &mut self,
-        engine: &Engine,
-        p: Point,
-        layer: u8,
-        parent: usize,
-    ) -> Result<Option<usize>, Failure> {
-        engine
-            .work
-            .charge(1 + self.keys.len().max(1).ilog2() as u64)?;
-        if !self.keys.insert((p, layer)) {
-            return Ok(None);
-        }
-        let i = self.nodes.len();
-        self.nodes.push(Node {
-            p,
-            layer,
-            parent: Some(parent),
-        });
-        Ok(Some(i))
-    }
-    fn nearest(&self, engine: &Engine, p: Point, l: Option<u8>) -> Result<Option<usize>, Failure> {
-        #[cfg(feature = "route-trace")]
-        let _scan = engine.work.observe(crate::trace::Cost::SampledTree);
-        engine.work.charge(self.nodes.len() as u64)?;
-        Ok(self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| l.is_none_or(|l| l == n.layer))
-            .min_by_key(|(_, n)| distance(n.p, p))
-            .map(|(i, _)| i))
-    }
-    // A nearer vertex behind a pin row must not hide a visible vertex
-    // approaching the same terminal from the other side.
-    fn neighbors(&self, engine: &Engine, p: Point, layer: u8) -> Result<Vec<usize>, Failure> {
-        #[cfg(feature = "route-trace")]
-        let _scan = engine.work.observe(crate::trace::Cost::SampledTree);
-        engine.work.charge(self.nodes.len() as u64)?;
-        let mut sectors = [None; 8];
-        for (i, node) in self.nodes.iter().enumerate() {
-            if node.layer != layer {
-                continue;
-            }
-            let dx = node.p[0] - p[0];
-            let dy = node.p[1] - p[1];
-            let sector = (usize::from(dx < 0) << 2)
-                + (usize::from(dy < 0) << 1)
-                + usize::from(dx.abs() < dy.abs());
-            let key = (distance(node.p, p), i);
-            if sectors[sector].is_none_or(|k| key < k) {
-                sectors[sector] = Some(key)
-            }
-        }
-        let mut choices: Vec<_> = sectors.into_iter().flatten().collect();
-        engine
-            .work
-            .charge(choices.len() as u64 * (1 + choices.len().max(1).ilog2() as u64))?;
-        choices.sort_unstable();
-        Ok(choices.into_iter().map(|(_, i)| i).collect())
-    }
-    fn path(&self, engine: &Engine, mut i: usize, last: u8) -> Result<Vec<PathEdge>, Failure> {
-        let mut edges = Vec::new();
-        while let Some(j) = self.nodes[i].parent {
-            engine.work.charge(1)?;
-            let a = self.nodes[j];
-            let b = self.nodes[i];
-            edges.push(if a.layer == b.layer {
-                track(a.p, b.p, a.layer)
-            } else {
-                PathEdge::Via(PlacedViaKey {
-                    at: b.p,
-                    start_layer: 0,
-                    end_layer: last,
-                    kind: 0,
-                })
-            });
-            i = j;
-        }
-        engine.work.charge(edges.len() as u64)?;
-        edges.reverse();
-        Ok(edges)
-    }
-}
-fn track(start: Point, end: Point, layer: u8) -> PathEdge {
-    PathEdge::Track { start, end, layer }
-}
-fn distance(a: Point, b: Point) -> u64 {
-    let dx = a[0].abs_diff(b[0]);
-    let dy = a[1].abs_diff(b[1]);
-    dx.max(dy) + dx.min(dy) / 2
-}
+use super::sample_tree::{distance, track};
+type Tree = super::sample_tree::Tree<true>;
 /// One coordinate of a deterministic Halton sequence.
 fn radical_inverse(mut k: u64, base: u64) -> f64 {
     let mut x = 0.;
@@ -352,7 +238,18 @@ fn connect(
 }
 type Minimum = (u64, Point, Point, usize);
 
-fn nearest_components(
+pub(super) fn comparison_count(groups: &[BTreeSet<(Point, u8)>]) -> u64 {
+    let mut earlier = 0u64;
+    let mut comparisons = 0u64;
+    for group in groups {
+        let count = group.len() as u64;
+        comparisons = comparisons.saturating_add(earlier.saturating_mul(count));
+        earlier = earlier.saturating_add(count);
+    }
+    comparisons
+}
+
+pub(super) fn nearest_components(
     groups: &[BTreeSet<(Point, u8)>],
     grid: u64,
     work: &crate::budget::WorkBudget,
@@ -417,13 +314,7 @@ fn connect_inner(
     let last = (engine.layer_count() - 1) as u8;
     // A large, already wired power net can expose thousands of terminals.
     // Skip the all-pairs census if it cannot fit in the remaining work share.
-    let mut earlier = 0u64;
-    let mut comparisons = 0u64;
-    for group in groups {
-        let count = group.len() as u64;
-        comparisons = comparisons.saturating_add(earlier.saturating_mul(count));
-        earlier = earlier.saturating_add(count);
-    }
+    let comparisons = comparison_count(groups);
     if comparisons > engine.work.remaining() / 2 {
         return Ok(None);
     }

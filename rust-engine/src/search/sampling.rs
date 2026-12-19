@@ -17,102 +17,8 @@ use crate::model::Status;
 use crate::negotiate::{RouteUnitId, UnitSpec};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug)]
-struct Node {
-    p: Point,
-    layer: u8,
-    parent: Option<usize>,
-}
-struct Tree {
-    nodes: Vec<Node>,
-    keys: BTreeSet<(Point, u8)>,
-}
-impl Tree {
-    fn new(keys: BTreeSet<(Point, u8)>) -> Self {
-        Self {
-            nodes: keys
-                .iter()
-                .map(|&(p, layer)| Node {
-                    p,
-                    layer,
-                    parent: None,
-                })
-                .collect(),
-            keys,
-        }
-    }
-    fn push(&mut self, p: Point, layer: u8, parent: usize) -> Option<usize> {
-        if !self.keys.insert((p, layer)) {
-            return None;
-        }
-        let i = self.nodes.len();
-        self.nodes.push(Node {
-            p,
-            layer,
-            parent: Some(parent),
-        });
-        Some(i)
-    }
-    fn nearest(&self, engine: &Engine, p: Point, l: Option<u8>) -> Result<Option<usize>, Failure> {
-        engine.work.charge(self.nodes.len() as u64)?;
-        Ok(self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| l.is_none_or(|l| l == n.layer))
-            .min_by_key(|(_, n)| dist(n.p, p))
-            .map(|(i, _)| i))
-    }
-    fn neighbors(&self, engine: &Engine, p: Point, layer: u8) -> Result<Vec<usize>, Failure> {
-        engine.work.charge(self.nodes.len() as u64)?;
-        let mut sectors = [None; 8];
-        for (i, node) in self.nodes.iter().enumerate() {
-            if node.layer != layer {
-                continue;
-            }
-            let dx = node.p[0] - p[0];
-            let dy = node.p[1] - p[1];
-            let sector = (usize::from(dx < 0) << 2)
-                + (usize::from(dy < 0) << 1)
-                + usize::from(dx.abs() < dy.abs());
-            let key = (dist(node.p, p), i);
-            if sectors[sector].is_none_or(|k| key < k) {
-                sectors[sector] = Some(key)
-            }
-        }
-        let mut choices: Vec<_> = sectors.into_iter().flatten().collect();
-        choices.sort_unstable();
-        Ok(choices.into_iter().map(|(_, i)| i).collect())
-    }
-    fn path(&self, mut i: usize, last: u8) -> Vec<PathEdge> {
-        let mut edges = Vec::new();
-        while let Some(j) = self.nodes[i].parent {
-            let a = self.nodes[j];
-            let b = self.nodes[i];
-            edges.push(if a.layer == b.layer {
-                track(a.p, b.p, a.layer)
-            } else {
-                PathEdge::Via(PlacedViaKey {
-                    at: b.p,
-                    start_layer: 0,
-                    end_layer: last,
-                    kind: 0,
-                })
-            });
-            i = j;
-        }
-        edges.reverse();
-        edges
-    }
-}
-fn track(start: Point, end: Point, layer: u8) -> PathEdge {
-    PathEdge::Track { start, end, layer }
-}
-fn dist(a: Point, b: Point) -> u64 {
-    let dx = a[0].abs_diff(b[0]);
-    let dy = a[1].abs_diff(b[1]);
-    dx.max(dy) + dx.min(dy) / 2
-}
+use super::sample_tree::{distance as dist, track};
+type Tree = super::sample_tree::Tree<false>;
 fn vdc(mut k: u64, base: u64) -> f64 {
     let mut x = 0.;
     let mut scale = 1.;
@@ -204,25 +110,12 @@ fn connect(
     round: u64,
 ) -> Result<Option<Vec<PathEdge>>, Failure> {
     let last = (engine.layer_count() - 1) as u8;
-    let mut minima = vec![None; groups.len()];
-    for (i, x) in groups.iter().enumerate() {
-        for (j, y) in groups.iter().enumerate().skip(i + 1) {
-            for &(p, l) in x {
-                engine.work.charge(y.len() as u64)?;
-                for &(q, m) in y {
-                    let cost = dist(p, q) + (l != m) as u64 * engine.input.rules.grid_nm as u64;
-                    let k = (cost, p, q, i);
-                    if minima[i].is_none_or(|v| k < v) {
-                        minima[i] = Some(k)
-                    }
-                    let k = (cost, q, p, j);
-                    if minima[j].is_none_or(|v| k < v) {
-                        minima[j] = Some(k)
-                    }
-                }
-            }
-        }
-    }
+    let minima = super::sampled_connections::nearest_components(
+        groups,
+        engine.input.rules.grid_nm as u64,
+        &engine.work,
+        super::sampled_connections::comparison_count(groups),
+    )?;
     let mut pairs: Vec<_> = minima.into_iter().flatten().collect();
     if pairs.is_empty() {
         return Ok(None);
@@ -302,7 +195,7 @@ fn connect(
                 (lo > 0).then(|| at(if k % 4 == 1 { (lo + 1) / 2 } else { lo }))
             };
             if let Some(p) = target {
-                if let Some(j) = tree.push(p, base.layer, from) {
+                if let Some(j) = tree.push(engine, p, base.layer, from)? {
                     active.insert(0, j);
                 }
             }
@@ -319,7 +212,7 @@ fn connect(
         {
             for l in 0..=last {
                 if allowed[l as usize] && l != top.layer {
-                    if let Some(j) = tree.push(top.p, l, site) {
+                    if let Some(j) = tree.push(engine, top.p, l, site)? {
                         active.push(j);
                     }
                 }
@@ -340,14 +233,19 @@ fn connect(
             };
             let dst = opp.nodes[t];
 
-            let mut path = tree.path(j, last);
+            let mut path = tree.path(engine, j, last)?;
             if src.p != dst.p {
                 path.push(track(src.p, dst.p, src.layer));
             }
-            path.extend(opp.path(t, last).into_iter().rev().map(|edge| match edge {
-                PathEdge::Track { start, end, layer } => track(end, start, layer),
-                v => v,
-            }));
+            path.extend(
+                opp.path(engine, t, last)?
+                    .into_iter()
+                    .rev()
+                    .map(|edge| match edge {
+                        PathEdge::Track { start, end, layer } => track(end, start, layer),
+                        v => v,
+                    }),
+            );
 
             if !path.is_empty() {
                 let mut simple = Vec::new();

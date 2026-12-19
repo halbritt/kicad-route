@@ -40,7 +40,7 @@ pub(super) fn launches(
         }
         let layer = mask.trailing_zeros() as u8;
         let p = pad.copper_center();
-        if !tree.keys.contains(&(p, layer)) {
+        if tree.index(p, layer).is_none() {
             continue;
         }
         pads.push((distance(p, toward), p, layer, pad.copper_bounds()));
@@ -49,7 +49,7 @@ pub(super) fn launches(
     }
     for (_, p, layer, (lo, hi)) in pads {
         engine.work.charge(tree.nodes.len() as u64)?;
-        let Some(idx) = tree.nodes.iter().position(|n| n.layer == layer && n.p == p) else {
+        let Some(idx) = tree.index(p, layer) else {
             continue;
         };
         let width = engine

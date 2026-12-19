@@ -37,14 +37,14 @@ pub(super) fn launches(
         }
         let layer = mask.trailing_zeros() as u8;
         let p = pad.copper_center();
-        if !tree.keys.contains(&(p, layer)) {
+        if tree.index(p, layer).is_none() {
             continue;
         }
         pads.push((dist(p, toward), p, layer, pad.copper_bounds()));
     }
     pads.sort_unstable();
     for (_, p, layer, (lo, hi)) in pads.into_iter().take(2) {
-        let Some(idx) = tree.nodes.iter().position(|n| n.layer == layer && n.p == p) else {
+        let Some(idx) = tree.index(p, layer) else {
             continue;
         };
         let width = engine
@@ -90,14 +90,14 @@ pub(super) fn launches(
                     let root = if q == p {
                         idx
                     } else {
-                        match tree.push(q, layer, idx) {
+                        match tree.push(engine, q, layer, idx)? {
                             Some(i) => i,
                             None => break,
                         }
                     };
                     for l in 0..=last {
                         if l != layer as usize && allowed[l] {
-                            tree.push(q, l as u8, root);
+                            tree.push(engine, q, l as u8, root)?;
                         }
                     }
                     break;

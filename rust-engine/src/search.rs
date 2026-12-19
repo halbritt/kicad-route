@@ -1,4 +1,5 @@
 mod bank_seed;
+mod sample_tree;
 pub(crate) mod sampled_connections;
 pub(crate) mod sampling;
 mod zone_dense;
