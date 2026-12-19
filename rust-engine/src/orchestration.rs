@@ -1214,6 +1214,7 @@ fn run_bounded_child(
         stage_lease,
         &[],
         Stdio::null(),
+        None,
     )
 }
 
@@ -1225,6 +1226,7 @@ fn run_bounded_child_with_env(
     _stage_lease: Option<&std::process::ChildStdin>,
     extra_env: &[(&str, &Path)],
     stdin: Stdio,
+    abandoned: Option<&AtomicBool>,
 ) -> ChildRunOutcome {
     let argv: Vec<String> = args
         .iter()
@@ -1325,7 +1327,9 @@ fn run_bounded_child_with_env(
             output_exceeded = true;
             break;
         }
-        if cancellation_signal().is_some() {
+        if cancellation_signal().is_some()
+            || abandoned.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
             cancelled = true;
             break;
         }
@@ -3176,6 +3180,7 @@ fn run_kicad_cli_drc(
         stage_lease,
         &extra_env,
         Stdio::null(),
+        None,
     );
     if outcome.spawn_error.is_some()
         || outcome.record.timed_out
@@ -3959,6 +3964,7 @@ fn try_adopt_portfolio_alternate(
 #[allow(clippy::too_many_arguments)]
 fn run_rust_apply_validate<'scope>(
     scope: &'scope thread::Scope<'scope, '_>,
+    mut prepared: Option<pour::Prepared<'scope>>,
     config: &OperationConfig,
     op_id: &str,
     admitted: &AdmittedInputs,
@@ -4130,7 +4136,6 @@ fn run_rust_apply_validate<'scope>(
 
     let mut request_refill = has_copper_zones;
     let mut attempt = 0usize;
-    let mut prepared = None;
     loop {
         let t_apply = Instant::now();
         if let Err((st, msg)) = check_cancel_or_deadline(deadline) {
@@ -4235,7 +4240,7 @@ fn run_rust_apply_validate<'scope>(
         let after_report_path = after_dir.join("after-drc.json");
         let need_before = saved_before_drc.is_none();
         let before_dir = attempt_dir.join("before");
-        if attempt == 0 && has_copper_zones && config.threads >= 2 {
+        if attempt == 0 && has_copper_zones && config.threads >= 2 && prepared.is_none() {
             let before_path = saved_before_drc.as_ref().map_or_else(
                 || {
                     before_dir.join(
@@ -4271,7 +4276,7 @@ fn run_rust_apply_validate<'scope>(
             std::thread::scope(|s| {
                 let b_handle = if need_before {
                     Some(s.spawn(|| {
-                        prepare_before_drc_in_dir(
+                        let saved = prepare_before_drc_in_dir(
                             &before_dir,
                             admitted,
                             drc_pro_bytes.as_deref(),
@@ -4280,7 +4285,11 @@ fn run_rust_apply_validate<'scope>(
                             deadline,
                             config.max_child_output_bytes,
                             stage_lease,
-                        )
+                        )?;
+                        if let Some(worker) = &mut prepared {
+                            worker.ready();
+                        }
+                        Ok(saved)
                     }))
                 } else {
                     None
@@ -4366,9 +4375,6 @@ fn run_rust_apply_validate<'scope>(
             match res {
                 Ok(saved) => {
                     *saved_before_drc = Some(saved);
-                    if let Some(worker) = &mut prepared {
-                        worker.ready();
-                    }
                 }
                 Err((st, msg, child)) => return fail(result, t_apply, st, msg, child),
             }
@@ -4722,7 +4728,7 @@ fn execute_staged_phases(
     let mut saved_before_drc: Option<SavedBeforeDrc> = None;
     let mut run_python_export = !use_rust_bridge;
 
-    let (mut staged_request, mut request_bytes, published_table, mut input_has_zones) =
+    let (mut staged_request, mut request_bytes, mut published_table, mut input_has_zones) =
         if use_rust_bridge {
             let t_exp = Instant::now();
             match run_rust_export(
@@ -4955,13 +4961,35 @@ fn execute_staged_phases(
             detail: result.export_fallback_reason.clone(),
             child: Some(exp_outcome.record),
         });
-        let _ = published_table;
-        // Bind python-exported published_table cleanly:
-        let req_sha = sha256_hex(&request_bytes);
-        result.request.request_sha256 = Some(req_sha.clone());
-        result.request.request_bytes = Some(request_bytes.len() as u64);
-        result.request.request_json = String::from_utf8(request_bytes.clone()).ok();
+        published_table = py_pub_table;
+    }
 
+    let req_sha = sha256_hex(&request_bytes);
+    result.request.request_sha256 = Some(req_sha.clone());
+    result.request.request_bytes = Some(request_bytes.len() as u64);
+    result.request.request_json = String::from_utf8(request_bytes.clone()).ok();
+
+    thread::scope(|scope| {
+        // The saved export reference is immutable. Computing its pour
+        // contacts does not require a route or a candidate yet. If search
+        // exits without a publishable plan, drop cancels the worker.
+        let prepared = if use_rust_bridge && input_has_zones && config.threads >= 2 {
+            saved_before_drc.as_ref().and_then(|saved| {
+                let mut worker = pour::Prepared::start(
+                    scope,
+                    config,
+                    &admitted.bridge_path,
+                    saved.board_path.clone(),
+                    staging_dir,
+                    deadline,
+                    stage_lease,
+                )?;
+                worker.ready();
+                Some(worker)
+            })
+        } else {
+            None
+        };
         // Phase 4: rust_route
         let (mut route_output, staged_plan, alternates) = phase_rust_route_with_hook(
             &request_bytes,
@@ -4982,7 +5010,9 @@ fn execute_staged_phases(
             result,
             None,
         )?;
-        return execute_phase5_and_publish(
+        execute_phase5_and_publish(
+            scope,
+            prepared,
             config,
             op_id,
             deadline,
@@ -4994,7 +5024,7 @@ fn execute_staged_phases(
             &request_bytes,
             &req_sha,
             &footprint_options,
-            py_pub_table,
+            published_table,
             input_has_zones,
             use_rust_bridge,
             &mut saved_before_drc,
@@ -5003,66 +5033,20 @@ fn execute_staged_phases(
             staged_plan,
             result,
             hooks,
-        );
-    }
-
-    let req_sha = sha256_hex(&request_bytes);
-    result.request.request_sha256 = Some(req_sha.clone());
-    result.request.request_bytes = Some(request_bytes.len() as u64);
-    result.request.request_json = String::from_utf8(request_bytes.clone()).ok();
-
-    // Phase 4: rust_route
-    let (mut route_output, staged_plan, alternates) = phase_rust_route_with_hook(
-        &request_bytes,
-        &req_sha,
-        &admitted.source_sha256,
-        NativeRouteStage {
-            dir: staging_dir,
-            measurement: Some((
-                admitted,
-                &config.python,
-                config.max_child_output_bytes,
-                stage_lease,
-                &mut saved_before_drc,
-            )),
-        },
-        deadline,
-        config.threads,
-        result,
-        None,
-    )?;
-    execute_phase5_and_publish(
-        config,
-        op_id,
-        deadline,
-        admitted,
-        staging_dir,
-        stage_lease,
-        staged_source,
-        &staged_request,
-        &request_bytes,
-        &req_sha,
-        &footprint_options,
-        published_table,
-        input_has_zones,
-        use_rust_bridge,
-        &mut saved_before_drc,
-        &mut route_output,
-        &alternates,
-        staged_plan,
-        result,
-        hooks,
-    )
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_phase5_and_publish(
+fn execute_phase5_and_publish<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    prepared: Option<pour::Prepared<'scope>>,
     config: &OperationConfig,
     op_id: &str,
     deadline: Instant,
     admitted: &AdmittedInputs,
     staging_dir: &Path,
-    stage_lease: Option<&std::process::ChildStdin>,
+    stage_lease: Option<&'scope std::process::ChildStdin>,
     staged_source: &Path,
     staged_request: &Path,
     request_bytes: &[u8],
@@ -5105,25 +5089,24 @@ fn execute_phase5_and_publish(
     }
     let candidate_bytes = if use_rust_apply {
         result.apply_backend = Some("rust".to_owned());
-        thread::scope(|scope| {
-            run_rust_apply_validate(
-                scope,
-                config,
-                op_id,
-                admitted,
-                staging_dir,
-                deadline,
-                stage_lease,
-                request_bytes,
-                req_sha,
-                published_table.as_deref(),
-                route_output,
-                alternates,
-                &staged_plan,
-                saved_before_drc,
-                result,
-            )
-        })?
+        run_rust_apply_validate(
+            scope,
+            prepared,
+            config,
+            op_id,
+            admitted,
+            staging_dir,
+            deadline,
+            stage_lease,
+            request_bytes,
+            req_sha,
+            published_table.as_deref(),
+            route_output,
+            alternates,
+            &staged_plan,
+            saved_before_drc,
+            result,
+        )?
     } else {
         result.apply_backend = Some("python".to_owned());
         let drc_timeout_secs = ((remaining_ms as f64) / 1000.0).max(0.05);
@@ -6790,6 +6773,71 @@ elif cmd == "apply":
     }
 
     static UNIT_SIGNAL_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_pour_sends_one_candidate_and_retains_child_failures() {
+        use std::os::unix::ffi::OsStringExt;
+        let _guard = UNIT_SIGNAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = test_dir("pour-pipe");
+        let bridge = dir.join("pipe.py");
+        let config = base_config(&dir, &bridge);
+        let candidate = dir.join(OsString::from_vec(b"new\nboard-\xff.kicad_pcb".to_vec()));
+        for code in [0, 2] {
+            fs::write(
+                &bridge,
+                if code == 0 {
+                    "import sys, pathlib\nassert sys.argv[-1] == '--wait-for-boards'\npathlib.Path(sys.argv[4]).write_bytes(sys.stdin.buffer.read())"
+                } else {
+                    "import sys\nsys.exit(2)"
+                },
+            )
+            .unwrap();
+            let (outcome, output) = thread::scope(|scope| {
+                let mut worker = pour::Prepared::start(
+                    scope,
+                    &config,
+                    &bridge,
+                    config.source.clone(),
+                    &dir,
+                    Instant::now() + Duration::from_secs(10),
+                    None,
+                )
+                .unwrap();
+                worker.ready();
+                worker.finish(&config.source, &candidate).unwrap()
+            });
+            assert_eq!(outcome.record.exit_code, Some(code));
+            if code == 0 {
+                let expected = [b"R".as_slice(), candidate.as_os_str().as_encoded_bytes()].concat();
+                assert_eq!(fs::read(&output).unwrap(), expected);
+                fs::remove_file(output).unwrap();
+            } else {
+                assert!(!output.exists());
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abandoned_pour_stops_even_if_the_child_does_not_read_stdin() {
+        let _guard = UNIT_SIGNAL_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let abandoned = AtomicBool::new(true);
+        let result = run_bounded_child_with_env(
+            Path::new("/usr/bin/python3"),
+            &["-c".into(), "import signal; signal.pause()".into()],
+            Instant::now() + Duration::from_secs(10),
+            DEFAULT_MAX_CHILD_OUTPUT_BYTES,
+            None,
+            &[],
+            Stdio::null(),
+            Some(&abandoned),
+        );
+        assert!(result.record.cancelled);
+        assert!(!result.record.timed_out);
+        assert!(cancellation_signal().is_none());
+    }
 
     #[test]
     fn operation_ids_are_unique_nonces() {

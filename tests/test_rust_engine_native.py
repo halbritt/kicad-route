@@ -5767,6 +5767,20 @@ def test_route_native_decoupled_python_export_rust_apply_on_copper_text(native_b
     assert out.exists()
 
 
+@pytest.mark.parametrize('payload', [b'', b'X', b'R', b'Rbad\0path', b'R' + b'x' * 65537],
+                         ids=['eof', 'wrong-signal', 'no-candidate', 'nul', 'oversized'])
+def test_pour_worker_rejects_incomplete_parent_input(tmp_path, monkeypatch, payload):
+    import io
+    before = tmp_path / 'reference.kicad_pcb'
+    before.write_bytes(b'(kicad_pcb)')
+    stream = io.TextIOWrapper(io.BytesIO(payload))
+    monkeypatch.setattr(sys, 'stdin', stream)
+    with patch.object(bridge, '_extract_pour_facts', return_value={}) as extract:
+        with pytest.raises(bridge.NativeValidationError, match='refilled'):
+            bridge.pour_facts(before, None)
+        assert extract.call_count == int(payload.startswith(b'R'))
+
+
 def test_pour_facts_cli_and_zoned_route_native(native_board, guarded_cli, tmp_path):
     run, audit_log = guarded_cli
     engine = _built_rust_engine(run)

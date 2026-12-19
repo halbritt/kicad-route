@@ -29,7 +29,18 @@ pub(super) fn args(
     args
 }
 
+// The worker can still be importing pcbnew when an unsuccessful solve
+// returns. Closing stdin alone would leave us waiting for that import.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub(super) struct Prepared<'scope> {
+    _cancel: CancelOnDrop,
     before: PathBuf,
     output: PathBuf,
     writer: std::io::PipeWriter,
@@ -57,6 +68,8 @@ impl<'scope> Prepared<'scope> {
         argv.push("--wait-for-boards".into());
         let program = config.python.clone();
         let limit = config.max_child_output_bytes;
+        let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+        let abandoned = Arc::clone(&cancel.0);
         let handle = thread::Builder::new()
             .spawn_scoped(scope, move || {
                 run_bounded_child_with_env(
@@ -67,10 +80,12 @@ impl<'scope> Prepared<'scope> {
                     lease,
                     &[],
                     reader.into(),
+                    Some(&abandoned),
                 )
             })
             .ok()?;
         Some(Self {
+            _cancel: cancel,
             before,
             output,
             writer,
