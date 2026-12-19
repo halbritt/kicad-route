@@ -17,6 +17,7 @@ libc = "=0.2.191"
 opt-level = 1
 
 [features]
+cuda = []
 route-trace = []
 blocker-experiment = []
 refill-experiment = []

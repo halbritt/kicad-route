@@ -2,6 +2,8 @@
 //! Search nodes retain their layer, parent and full continuous copper edge.
 #[cfg(test)]
 mod channel_tests;
+#[cfg(feature = "cuda")]
+mod device;
 mod displaced;
 pub(crate) mod drill_grid;
 mod elastic;
@@ -348,6 +350,61 @@ fn connect(
     }
     path
 }
+type Minimum = (u64, Point, Point, usize);
+
+fn nearest_components(
+    groups: &[BTreeSet<(Point, u8)>],
+    grid: u64,
+    work: &crate::budget::WorkBudget,
+    _comparisons: u64,
+) -> Result<Vec<Option<Minimum>>, Failure> {
+    #[cfg(feature = "cuda")]
+    if let Some(minima) = device::accelerate(groups, grid, work, _comparisons) {
+        if !work.try_replay(_comparisons) {
+            // Reproduce the CPU's charge boundaries for polling and exhaustion.
+            for (i, x) in groups.iter().enumerate() {
+                for y in groups.iter().skip(i + 1) {
+                    let units = y.len() as u64;
+                    if !work.try_replay(units * x.len() as u64) {
+                        for _ in x {
+                            work.charge(units)?;
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(minima);
+    }
+    scalar_minima(groups, grid, work)
+}
+
+fn scalar_minima(
+    groups: &[BTreeSet<(Point, u8)>],
+    grid: u64,
+    work: &crate::budget::WorkBudget,
+) -> Result<Vec<Option<Minimum>>, Failure> {
+    let mut minima = vec![None; groups.len()];
+    for (i, x) in groups.iter().enumerate() {
+        for (j, y) in groups.iter().enumerate().skip(i + 1) {
+            for &(p, l) in x {
+                work.charge(y.len() as u64)?;
+                for &(q, m) in y {
+                    let cost = distance(p, q) + (l != m) as u64 * grid;
+                    let k = (cost, p, q, i);
+                    if minima[i].is_none_or(|v| k < v) {
+                        minima[i] = Some(k)
+                    }
+                    let k = (cost, q, p, j);
+                    if minima[j].is_none_or(|v| k < v) {
+                        minima[j] = Some(k)
+                    }
+                }
+            }
+        }
+    }
+    Ok(minima)
+}
+
 fn connect_inner(
     engine: &Engine,
     net: u32,
@@ -370,25 +427,12 @@ fn connect_inner(
     if comparisons > engine.work.remaining() / 2 {
         return Ok(None);
     }
-    let mut minima = vec![None; groups.len()];
-    for (i, x) in groups.iter().enumerate() {
-        for (j, y) in groups.iter().enumerate().skip(i + 1) {
-            for &(p, l) in x {
-                engine.work.charge(y.len() as u64)?;
-                for &(q, m) in y {
-                    let cost = distance(p, q) + (l != m) as u64 * engine.input.rules.grid_nm as u64;
-                    let k = (cost, p, q, i);
-                    if minima[i].is_none_or(|v| k < v) {
-                        minima[i] = Some(k)
-                    }
-                    let k = (cost, q, p, j);
-                    if minima[j].is_none_or(|v| k < v) {
-                        minima[j] = Some(k)
-                    }
-                }
-            }
-        }
-    }
+    let minima = nearest_components(
+        groups,
+        engine.input.rules.grid_nm as u64,
+        &engine.work,
+        comparisons,
+    )?;
     engine
         .work
         .charge(groups.len() as u64 * (1 + groups.len().max(1).ilog2() as u64))?;
