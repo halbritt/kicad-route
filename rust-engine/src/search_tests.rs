@@ -646,6 +646,25 @@ fn contact_bound_contains_caps_and_is_consistent_on_shortened_edges() {
 }
 
 #[test]
+fn circular_contact_limits_follow_each_requested_width() {
+    let circle = pad(1, 1, [11, 12], Shape::Circle { radius_nm: 13 });
+    let copper = Copper::Pad(&circle);
+    let work = WorkBudget::new(Limits::default());
+    for widths in [[40, 80, 18, 80, 40, 41], [18, 40, 80, 41, 18, 80]] {
+        let bounds = TargetBounds::new(copper, &["F.Cu".into()], &work).unwrap();
+        for width in widths {
+            for point in [[111, 112], [-54, -61], [33, 34], [11, 12]] {
+                // A fresh target has no cached radius from the previous layer.
+                assert_eq!(
+                    bounds.contact_steps(point, width, 3),
+                    contact_steps(point, copper, width, 3)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn polygon_goal_bounds_charge_outer_and_inner_vertices_before_search() {
     let graphic = CopperGraphic {
         id: id(100),

@@ -59,7 +59,7 @@ pub(super) struct TargetBounds<'a> {
     pub(super) hi: Point,
     pub(super) mask: u32,
     slanted: Option<SlantedCapsule>,
-    circle_limit: std::sync::OnceLock<(i64, u64)>,
+    circle_limit: [std::sync::OnceLock<(i64, u64)>; 2],
     fill_rows: std::sync::OnceLock<Box<geometry::PolygonRows>>,
 }
 
@@ -217,9 +217,8 @@ impl<'a> TargetBounds<'a> {
             })
             .sum();
         if let Some((center, rad)) = circle {
-            // Boards with one trace width share the exact same radial
-            // bound for every expansion. Recompute for a different layer
-            // width instead of applying a possibly tighter bound there.
+            // The heuristic considers the widest legal contact and the track on
+            // this layer. Cache both radii, computing any others exactly.
             let compute = || {
                 let r = (rad.max(0) + route_radius) as u128;
                 let d = 2 * r * r;
@@ -227,11 +226,17 @@ impl<'a> TargetBounds<'a> {
                     .map(u64::isqrt)
                     .unwrap_or_else(|_| d.isqrt() as u64)
             };
-            let &(radius, cached) = self.circle_limit.get_or_init(|| (route_radius, compute()));
+            let &(radius, cached) = self.circle_limit[0].get_or_init(|| (route_radius, compute()));
             let limit = if radius == route_radius {
                 cached
             } else {
-                compute()
+                let &(other, limit) =
+                    self.circle_limit[1].get_or_init(|| (route_radius, compute()));
+                if other == route_radius {
+                    limit
+                } else {
+                    compute()
+                }
             };
             let distance = p[0].abs_diff(center[0]) + p[1].abs_diff(center[1]);
             return aabb_steps.max(distance.saturating_sub(limit).div_ceil(grid as u64));

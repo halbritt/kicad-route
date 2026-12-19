@@ -1444,6 +1444,19 @@ fn search_component_path(
         }
     }
 
+    let mut track_widths = [None; 32];
+    let mut max_net_track_width = 0i64;
+    for (layer, l_name) in stackup.iter().enumerate() {
+        match engine.effective_rules.track_width_for(net, l_name) {
+            Ok(w) => {
+                track_widths[layer] = Some(w);
+                max_net_track_width = max_net_track_width.max(w);
+            }
+            Err(e) if e.status == Status::Unroutable => {}
+            Err(e) => return Err(e),
+        }
+    }
+
     let attachment_from = |layer_idx: usize,
                            anchor: Point,
                            a: Point,
@@ -1454,10 +1467,8 @@ fn search_component_path(
             return Ok(None);
         };
         let l_name = engine.layer_name(layer_idx);
-        let width_nm = match engine.effective_rules.track_width_for(net, l_name) {
-            Ok(w) => w,
-            Err(e) if e.status == Status::Unroutable => return Ok(None),
-            Err(e) => return Err(e),
+        let Some(width_nm) = track_widths[layer_idx] else {
+            return Ok(None);
         };
         let route_radius = (width_nm + 1) / 2;
         let edge_lo = [a[0].min(b[0]) - route_radius, a[1].min(b[1]) - route_radius];
@@ -1568,18 +1579,6 @@ fn search_component_path(
     } else {
         (0, 0)
     };
-    let mut track_widths = [None; 32];
-    let mut max_net_track_width = 0i64;
-    for (layer, l_name) in stackup.iter().enumerate() {
-        match engine.effective_rules.track_width_for(net, l_name) {
-            Ok(w) => {
-                track_widths[layer] = Some(w);
-                max_net_track_width = max_net_track_width.max(w);
-            }
-            Err(e) if e.status == Status::Unroutable => {}
-            Err(e) => return Err(e),
-        }
-    }
     let max_eff_width = max_net_track_width.max(max_via_diam);
 
     let max_h2h = engine.effective_rules.max_hole_to_hole_nm;
