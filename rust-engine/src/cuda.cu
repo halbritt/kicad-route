@@ -51,7 +51,64 @@ extern "C" int route_nearest(const Terminal *host, unsigned n, unsigned grid,
             status = cudaMemcpyAsync(output, indices, n * sizeof(unsigned), cudaMemcpyDeviceToHost, stream);
         const auto sync = cudaStreamSynchronize(stream);
         if (status == cudaSuccess) status = sync;
-        cudaFree(points);
+        const auto released = cudaFree(points);
+        if (status == cudaSuccess) status = released;
+    }
+    cudaStreamDestroy(stream);
+    return status;
+}
+
+extern "C" int route_warm() {
+    return cudaFree(nullptr);
+}
+
+// Each warp ranks up to 31 overlapping copper boxes for one query.
+// Dense rows are marked for scalar processing. Ties stay in copper order.
+static __global__ void contacts(const int4 *boxes, unsigned n, unsigned short *out) {
+    const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const unsigned lane = threadIdx.x % 32;
+    if (i >= n) return;
+    const int4 a = boxes[i];
+    unsigned count = 0;
+    for (unsigned start = 0; start < n; start += 32) {
+        const unsigned j = start + lane;
+        const int4 b = boxes[min(j, n - 1)];
+        const bool hit = j < n && j != i && a.x <= b.z && b.x <= a.z && a.y <= b.w && b.y <= a.w;
+        const unsigned word = __ballot_sync(0xffffffffu, hit);
+        if (word) {
+            const unsigned pos = count + __popc(word & ((1u << lane) - 1u));
+            if (hit && pos < 31) out[i * 32 + 1 + pos] = j;
+            count += __popc(word);
+            if (count >= 32) break;
+        }
+    }
+    if (lane == 0) out[i * 32] = count;
+}
+
+extern "C" int route_contacts(const int32_t *host, unsigned n, unsigned short *out) {
+    if (!n || n > 65535) return cudaErrorInvalidValue;
+    cudaStream_t stream;
+    auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (status != cudaSuccess) return status;
+    const unsigned bytes = 32 * n * sizeof(unsigned short);
+    int4 *boxes = nullptr;
+    status = cudaMalloc(&boxes, n * sizeof(int4) + bytes);
+    if (status == cudaSuccess) {
+        auto *words = reinterpret_cast<unsigned short*>(boxes + n);
+        status = cudaMemcpyAsync(boxes, host, n * sizeof(int4), cudaMemcpyHostToDevice, stream);
+        if (status == cudaSuccess) {
+            status = cudaMemsetAsync(words, 0, bytes, stream);
+        }
+        if (status == cudaSuccess) {
+            contacts<<<(n + 7) / 8, 256, 0, stream>>>(boxes, n, words);
+            status = cudaGetLastError();
+        }
+        if (status == cudaSuccess)
+            status = cudaMemcpyAsync(out, words, bytes, cudaMemcpyDeviceToHost, stream);
+        const auto sync = cudaStreamSynchronize(stream);
+        const auto released = cudaFree(boxes);
+        if (status == cudaSuccess) status = sync;
+        if (status == cudaSuccess) status = released;
     }
     cudaStreamDestroy(stream);
     return status;

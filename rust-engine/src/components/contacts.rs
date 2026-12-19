@@ -1,0 +1,293 @@
+//! Ordered broad phase for copper connectivity. The caller always checks
+//! exact overlaps and applies the native copper contact predicate.
+use super::{Failure, WorkBudget};
+use crate::spatial::CopperAabb;
+
+pub(super) struct Properties {
+    pub layers: u32,
+    pub bounds: CopperAabb,
+    pub parts: u64,
+}
+
+pub(super) struct Contacts {
+    count: usize,
+    bins: Option<Bins>,
+    #[cfg(feature = "cuda")]
+    device: Option<DeviceContacts>,
+}
+
+impl Contacts {
+    pub fn build(props: &[Properties], work: &WorkBudget, geometric_only: bool) -> Self {
+        let count = props.len();
+        // Preparing an index is useful only if the remaining budget can
+        // pay at least the full set of pair inspections.
+        let prepare = geometric_only
+            && (32..=32_768).contains(&count)
+            && work.remaining() >= (count as u64).pow(2);
+        #[cfg(feature = "cuda")]
+        let device = prepare
+            .then(|| DeviceContacts::build(props, work))
+            .flatten();
+        #[cfg(feature = "cuda")]
+        let prepare = prepare && device.is_none();
+        Self {
+            count,
+            bins: if prepare {
+                Bins::build(props, work)
+            } else {
+                None
+            },
+            #[cfg(feature = "cuda")]
+            device,
+        }
+    }
+
+    pub fn visit(
+        &self,
+        i: usize,
+        paid: bool,
+        mut f: impl FnMut(usize) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        if paid {
+            #[cfg(feature = "cuda")]
+            if let Some(row) = self.device.as_ref().and_then(|d| d.row(i)) {
+                return row.iter().try_for_each(|&j| f(j as usize));
+            }
+            if let Some(bins) = &self.bins {
+                for (idx, mut bits) in bins.row(i).enumerate() {
+                    while bits != 0 {
+                        f(idx * 64 + bits.trailing_zeros() as usize)?;
+                        bits &= bits - 1;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        // No index, dense device row, jumpers or a partial charge.
+        (0..self.count).try_for_each(f)
+    }
+}
+
+/// For each axis store bit sets for the two inequalities making up
+/// box overlap. Quantize outwards to a fixed number of bins, so the
+/// index stays linear in the number of items. Check the exact bounds
+/// on every hit. Bits follow input order, including ties on a boundary.
+struct Bins {
+    data: Vec<u64>,
+    offsets: Vec<[usize; 4]>,
+    stride: usize,
+}
+impl Bins {
+    fn build(props: &[Properties], work: &WorkBudget) -> Option<Self> {
+        const BINS: usize = 64;
+        let n = props.len();
+        let stride = n.div_ceil(64);
+        if n < 72 || 4 * BINS * stride + 4 * n > work.limits.max_search_entries {
+            return None;
+        }
+        let bounds = props.iter().map(|p| p.bounds).reduce(CopperAabb::union)?;
+        let mut data = vec![0; 4 * BINS * stride];
+        let mut offsets = vec![[0; 4]; n];
+        for axis in 0..2 {
+            let origin = bounds.min[axis];
+            let block = (bounds.max[axis].abs_diff(origin) / BINS as u64) + 1;
+            let bin = |coord: i64| (coord.abs_diff(origin) / block) as usize;
+            let first = 2 * axis * BINS;
+            let last = first + 2 * BINS - 1;
+            for (i, p) in props.iter().enumerate() {
+                let b = p.bounds;
+                let lo = bin(b.min[axis]);
+                let hi = bin(b.max[axis]);
+                data[(first + lo) * stride + i / 64] |= 1u64 << (i % 64);
+                data[(last - hi) * stride + i / 64] |= 1u64 << (i % 64);
+                offsets[i][2 * axis] = (first + hi) * stride;
+                offsets[i][2 * axis + 1] = (last - lo) * stride;
+            }
+        }
+        for axis in data.chunks_exact_mut(BINS * stride) {
+            for i in stride..axis.len() {
+                axis[i] |= axis[i - stride];
+            }
+        }
+        Some(Self {
+            data,
+            offsets,
+            stride,
+        })
+    }
+    fn row(&self, i: usize) -> impl Iterator<Item = u64> + '_ {
+        let [a, b, c, d] = self.offsets[i];
+        let rows = [a, b, c, d].map(|base| &self.data[base..base + self.stride]);
+        (0..self.stride).map(move |k| rows[0][k] & rows[1][k] & rows[2][k] & rows[3][k])
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct DeviceContacts(Vec<[u16; 32]>);
+
+#[cfg(feature = "cuda")]
+impl DeviceContacts {
+    fn build(props: &[Properties], work: &WorkBudget) -> Option<Self> {
+        let n = props.len();
+        // Budget the flat box and the 32 output words per item in
+        // machine words. The device allocation mirrors the host buffers.
+        if n > 16_384
+            || n * 20 > work.limits.max_search_entries
+            || !crate::cuda::use_device(n >= 3072 && crate::cuda::warm())
+        {
+            return None;
+        }
+        Self::run(props)
+    }
+    fn run(props: &[Properties]) -> Option<Self> {
+        let n = props.len();
+        if n == 0 || n > 16384 {
+            return None;
+        }
+        let boxes = props
+            .iter()
+            .map(|p| {
+                let bb = p.bounds;
+                Some([
+                    i32::try_from(bb.min[0]).ok()?,
+                    i32::try_from(bb.min[1]).ok()?,
+                    i32::try_from(bb.max[0]).ok()?,
+                    i32::try_from(bb.max[1]).ok()?,
+                ])
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut masks = vec![[0; 32]; n];
+        unsafe extern "C" {
+            fn route_contacts(b: *const [i32; 4], n: u32, out: *mut [u16; 32]) -> i32;
+        }
+        // SAFETY: Each array has n initialized rows of the declared size.
+        // The device synchronizes before returning and retains no pointers.
+        let status = unsafe { route_contacts(boxes.as_ptr(), n as u32, masks.as_mut_ptr()) };
+        if std::env::var_os("KICAD_ROUTE_CUDA_TRACE").is_some() {
+            eprintln!(
+                "route_contacts points={n} comparisons={} device_status={status}",
+                n * n
+            );
+        }
+        if status != 0 {
+            return None;
+        }
+        // Reject invalid indices or out-of-order sparse rows before
+        // walking them. A count beyond capacity denotes CPU fallback.
+        for (i, row) in masks.iter().enumerate() {
+            if let Some(ids) = row[1..].get(..row[0] as usize) {
+                if ids.iter().any(|&j| j as usize >= n || j as usize == i)
+                    || ids.windows(2).any(|w| w[0] >= w[1])
+                {
+                    return None;
+                }
+            }
+        }
+        crate::cuda::mark_warm();
+        Some(Self(masks))
+    }
+    fn row(&self, i: usize) -> Option<&[u16]> {
+        let row = &self.0[i];
+        // Larger counts mark a truncated row. Recompute it on the CPU.
+        row[1..].get(..row[0] as usize)
+    }
+}
+
+#[test]
+fn binned_rows_cover_tangency_and_visit_in_input_order() {
+    use crate::model::Limits;
+    let work = WorkBudget::new(Limits::default());
+    for n in [72, 127, 128, 129, 511] {
+        let props: Vec<_> = (0..n as i64)
+            .map(|i| {
+                let x = i * 37 % 71 - 35;
+                let y = i * 11 % 29 - 14;
+                Properties {
+                    layers: 1,
+                    bounds: CopperAabb {
+                        min: [x, y],
+                        max: [x + i % 17, y + i % 5],
+                    },
+                    parts: 1,
+                }
+            })
+            .collect();
+        let index = Contacts {
+            count: n,
+            bins: Some(Bins::build(&props, &work).unwrap()),
+            #[cfg(feature = "cuda")]
+            device: None,
+        };
+        for i in 0..n {
+            let exact = |&j: &usize| props[i].bounds.overlaps(props[j].bounds);
+            let expected: Vec<_> = (0..n).filter(exact).collect();
+            let mut row = Vec::new();
+            index
+                .visit(i, true, |j| {
+                    row.push(j);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(row.windows(2).all(|w| w[0] < w[1]));
+            assert_eq!(row.into_iter().filter(exact).collect::<Vec<_>>(), expected);
+            let mut full = Vec::new();
+            index
+                .visit(i, false, |j| {
+                    full.push(j);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(full, (0..n).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn device_contacts_match_ordered_overlaps_and_detect_overflow() {
+    for n in [9, 32, 33, 64, 65, 193, 300, 511, 2048, 4096, 8192, 16384] {
+        let props: Vec<_> = (0..n as i64)
+            .map(|i| {
+                let x = (i * 13203) % 44043 - 12000;
+                let y = (i * 50149) % 67853 - 3789;
+                // Dense rows at the beginning and interior of warps, plus
+                // shared edges at multiples of x and y in the first row.
+                let bounds = if i % 125 == 0 {
+                    CopperAabb {
+                        min: [-20_000; 2],
+                        max: [90_000; 2],
+                    }
+                } else if i < 32 {
+                    CopperAabb {
+                        min: [i * 30, 0],
+                        max: [i * 30 + 30, 10],
+                    }
+                } else {
+                    CopperAabb {
+                        min: [x, y],
+                        max: [x + 930, y + 930],
+                    }
+                };
+                Properties {
+                    layers: 1,
+                    bounds,
+                    parts: 1,
+                }
+            })
+            .collect();
+        let actual = DeviceContacts::run(&props).unwrap();
+        for i in 0..n {
+            let expected: Vec<_> = (0..n)
+                .filter(|&j| j != i && props[i].bounds.overlaps(props[j].bounds))
+                .take(32)
+                .map(|j| j as u16)
+                .collect();
+            assert_eq!(
+                (expected.len() < 32).then_some(expected.as_slice()),
+                actual.row(i),
+                "n={n} i={i}"
+            );
+        }
+    }
+}

@@ -1,8 +1,8 @@
 //! Exact batched nearest-neighbour search for disconnected components.
 //! Keep the CUDA workspace linear even though the comparison count is quadratic.
 use super::{distance, BTreeSet, Minimum, Point};
+use crate::cuda;
 use crate::{budget::WorkBudget, model::MAX_NM};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -16,7 +16,6 @@ struct Terminal {
 const _: () = assert!(std::mem::size_of::<Terminal>() == 16);
 const _: () = assert!(MAX_NM <= i32::MAX as i64 / 4);
 const MAX_POINTS: usize = 16_384;
-static WARM: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "C" {
     fn route_nearest(host: *const Terminal, n: u32, grid: u32, output: *mut u32) -> i32;
@@ -30,16 +29,8 @@ pub(super) fn accelerate(
 ) -> Option<Vec<Option<Minimum>>> {
     // Avoid paying context startup for a handful of terminals. The force
     // setting is useful to exercise the real kernel on smaller workloads.
-    let mode = std::env::var_os("KICAD_ROUTE_CUDA");
-    let threshold = if WARM.load(Ordering::Relaxed) {
-        65_536
-    } else {
-        32_000_000
-    };
-    if comparisons == 0
-        || mode.as_deref() == Some("off".as_ref())
-        || (comparisons < threshold && mode.as_deref() != Some("force".as_ref()))
-    {
+    let threshold = if cuda::warm() { 65_536 } else { 32_000_000 };
+    if comparisons == 0 || !cuda::use_device(comparisons >= threshold) {
         return None;
     }
     let n = groups.iter().map(BTreeSet::len).sum::<usize>();
@@ -90,7 +81,7 @@ fn run(groups: &[BTreeSet<(Point, u8)>], grid: u64, n: usize) -> Result<Vec<Opti
     if status != 0 {
         return Err(status);
     }
-    WARM.store(true, Ordering::Relaxed);
+    cuda::mark_warm();
     let mut minima = vec![None; groups.len()];
     for (source, j) in points.iter().zip(indices) {
         let target = points.get(j as usize).ok_or(-2)?;

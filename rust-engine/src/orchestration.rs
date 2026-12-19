@@ -3407,16 +3407,21 @@ fn run_rust_export(
         let drc_pro_bytes = prepare_drc_pro_bytes(admitted.project_bytes.as_deref())
             .map_err(|(st, msg)| (st, msg, None))?;
         let before_dir = staging_dir.join("before-drc");
-        let saved = prepare_before_drc_in_dir(
-            &before_dir,
-            admitted,
-            drc_pro_bytes.as_deref(),
-            true,
-            None,
-            deadline,
-            config.max_child_output_bytes,
-            stage_lease,
-        )?;
+        let reference = || {
+            prepare_before_drc_in_dir(
+                &before_dir,
+                admitted,
+                drc_pro_bytes.as_deref(),
+                true,
+                None,
+                deadline,
+                config.max_child_output_bytes,
+                stage_lease,
+            )
+        };
+        #[cfg(feature = "cuda")]
+        let reference = || crate::cuda::during_reference(config.threads, reference);
+        let saved = reference()?;
         export_child = saved.child.clone();
         *saved_before_drc = Some(saved);
         &saved_before_drc

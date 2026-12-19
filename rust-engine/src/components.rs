@@ -13,6 +13,9 @@ use crate::{
 
 use std::collections::BTreeMap;
 
+mod contacts;
+use contacts::{Contacts, Properties};
+
 pub(crate) fn layer_bit(stackup: &[String], layer: &str) -> u32 {
     stackup
         .iter()
@@ -251,7 +254,11 @@ impl<'a> Copper<'a> {
         if (self.layer_mask(stackup) & layer_bit(stackup, &route.layer)) == 0 {
             return Ok(false);
         }
-        Ok(match self {
+        Ok(self.route_contact_on_layer(route, pad_contact))
+    }
+
+    fn route_contact_on_layer(self, route: &Track, pad_contact: PadContact) -> bool {
+        match self {
             Self::Pad(p) if pad_contact == PadContact::ClippedApproach => {
                 geometry::track_connects_pad(route, p)
             }
@@ -262,7 +269,7 @@ impl<'a> Copper<'a> {
             Self::ZoneFill { poly, .. } => {
                 geometry::track_lands_on_filled_polygon(route, &poly.outer, &poly.holes)
             }
-        })
+        }
     }
 
     pub(crate) fn touches_via(
@@ -319,32 +326,36 @@ impl<'a> Copper<'a> {
             p[k] += distance * (b[k] - a[k]).signum();
             p
         };
-        let route = |start, end| Track {
-            id: String::new(),
-            net,
-            start,
-            end,
-            width_nm: width,
-            locked: false,
-            layer: layer.to_owned(),
+        // Layer membership is fixed for all prefix and cap probes.
+        let parts = self.primitive_count();
+        let contact = |start, end| -> Result<bool, Failure> {
+            work.charge(parts)?;
+            let probe = Track {
+                id: String::new(),
+                net,
+                start,
+                end,
+                width_nm: width,
+                locked: false,
+                layer: String::new(),
+            };
+            Ok(self.route_contact_on_layer(&probe, pad_contact))
         };
-        if !self.route_contact(&route(a, b), stackup, work, pad_contact)? {
+        if !contact(a, b)? {
             return Ok(None);
         }
         let mut lo = 1;
         let mut hi = length;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.route_contact(&route(a, point(mid)), stackup, work, pad_contact)? {
+            if contact(a, point(mid))? {
                 hi = mid;
             } else {
                 lo = mid + 1;
             }
         }
         let p = point(lo);
-        Ok(self
-            .route_contact(&route(p, p), stackup, work, pad_contact)?
-            .then_some(p))
+        Ok(contact(p, p)?.then_some(p))
     }
     pub(crate) fn anchors(self, bounds_min: Point, grid_nm: i64) -> Vec<Point> {
         let grid_box_around = |c: Point, extra: Option<Point>| {
@@ -534,46 +545,68 @@ pub(crate) fn partition<'a>(
     // are electrical connections independent of geometry and layer.
     let properties: Vec<_> = items
         .iter()
-        .map(|item| {
-            (
-                item.layer_mask(stackup),
-                crate::spatial::CopperAabb::from_bounds(item.copper_bounds()),
-                item.primitive_count(),
-            )
+        .map(|item| Properties {
+            layers: item.layer_mask(stackup),
+            bounds: crate::spatial::CopperAabb::from_bounds(item.copper_bounds()),
+            parts: item.primitive_count(),
         })
         .collect();
+    let contacts = Contacts::build(&properties, work, group_ids.is_empty());
     let mut seen = vec![false; items.len()];
     let mut groups = Vec::new();
+    let mut pending = Vec::new();
+    let mut remaining: u64 = properties.iter().map(|v| v.parts).sum();
+    let unit_cost = properties.iter().all(|v| v.parts == 1);
     for root in 0..items.len() {
         work.charge(1)?;
         if seen[root] {
             continue;
         }
         seen[root] = true;
-        let mut pending = vec![root];
+        remaining -= properties[root].parts;
+        pending.push(root);
         let mut group = Vec::new();
         while let Some(i) = pending.pop() {
             work.charge(1)?;
             group.push(items[i]);
-            let (layers, bounds, parts) = properties[i];
-            for j in 0..items.len() {
-                work.charge(1)?;
-                if seen[j] {
-                    continue;
+            let a = &properties[i];
+            // Each row inspects every item, and compares primitives only
+            // for unseen items. Discovering j never marks a later column.
+            // For compound pads, replay each charge at a budget boundary.
+            let cost = items.len() as u64 + a.parts * remaining;
+            let paid = if unit_cost {
+                work.charge_each(cost)?;
+                true
+            } else {
+                work.try_replay(cost)
+            };
+            if paid && remaining == 0 {
+                continue;
+            }
+            contacts.visit(i, paid, |j| {
+                if !paid {
+                    work.charge(1)?;
                 }
-                let (other_layers, other_bounds, other_parts) = properties[j];
-                work.charge(parts * other_parts)?;
+                if seen[j] {
+                    return Ok(());
+                }
+                let b = &properties[j];
+                if !paid {
+                    work.charge(a.parts * b.parts)?;
+                }
                 let linked =
                     !group_ids.is_empty() && group_ids[i].is_some() && group_ids[i] == group_ids[j];
                 if linked
-                    || (layers & other_layers != 0
-                        && bounds.overlaps(other_bounds)
+                    || (a.layers & b.layers != 0
+                        && a.bounds.overlaps(b.bounds)
                         && items[i].touches_on_shared_layer(items[j], &both_from_input))
                 {
                     seen[j] = true;
+                    remaining -= b.parts;
                     pending.push(j);
                 }
-            }
+                Ok(())
+            })?;
         }
         groups.push(group);
     }

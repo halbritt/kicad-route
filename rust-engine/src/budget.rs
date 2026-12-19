@@ -86,9 +86,28 @@ impl WorkBudget {
     /// the next control poll or work limit.
     #[inline]
     pub(crate) fn charge_each(&self, units: u64) -> Result<(), Failure> {
-        if !self.try_replay(units) {
-            for _ in 0..units {
-                self.charge(1)?;
+        if self.try_replay(units) {
+            return Ok(());
+        }
+        self.charge_through_poll(units)
+    }
+
+    #[inline(never)]
+    fn charge_through_poll(&self, mut left: u64) -> Result<(), Failure> {
+        while left != 0 {
+            let span = self
+                .next_poll
+                .get()
+                .saturating_sub(self.used())
+                .saturating_sub(1)
+                .min(self.remaining());
+            if span > 0 {
+                self.used.set(self.used() + span);
+            }
+            self.charge(1)?;
+            left -= span + 1;
+            if self.try_replay(left) {
+                break;
             }
         }
         Ok(())
@@ -203,5 +222,53 @@ mod tests {
             Status::OperationTimeout
         );
         assert_eq!(expired.used(), 0);
+    }
+    #[test]
+    fn charging_a_run_matches_each_poll_and_partial_exhaustion() {
+        thread_local! { static POLLS: Cell<u8> = const { Cell::new(0) }; }
+        let run = |bulk: bool, starting: u64, allowance: u64, units: u64, polls: u8| {
+            POLLS.set(polls);
+            let limits = Limits {
+                max_work: starting + allowance,
+                ..Limits::default()
+            };
+            let work = WorkBudget::with_control(
+                limits,
+                Some(RouteControl {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    cancelled: || {
+                        let remaining = POLLS.get();
+                        POLLS.set(remaining.saturating_sub(1));
+                        remaining == 0
+                    },
+                }),
+            );
+            if starting > 0 {
+                work.charge(starting).unwrap();
+            }
+            let result = if bulk {
+                work.charge_each(units)
+            } else {
+                (0..units).try_for_each(|_| work.charge(1))
+            };
+            (
+                result.map_err(|e| (e.status, e.work_used)),
+                work.used(),
+                work.next_poll.get(),
+                POLLS.get(),
+            )
+        };
+        for starting in [0, 97] {
+            for allowance in [0, 1, 8191, 8192, 8193, 24581] {
+                for units in [0, 1, 8191, 8192, 8193, 24580] {
+                    for polls in [1, 2, 4] {
+                        assert_eq!(
+                            run(true, starting, allowance, units, polls),
+                            run(false, starting, allowance, units, polls)
+                        );
+                    }
+                }
+            }
+        }
     }
 }

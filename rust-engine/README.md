@@ -178,7 +178,7 @@ PTX for compatible devices. Set `CUDA_HOME` for a toolkit outside
 ```sh
 cargo build --manifest-path rust-engine/Cargo.toml --locked --offline --release --features cuda
 cargo test --manifest-path rust-engine/Cargo.toml --locked --offline --release \
-  --features cuda --lib device_matches_scalar -- --ignored --nocapture
+  --features cuda --lib device_ -- --ignored --nocapture
 ```
 
 Large sampled component searches can compute nearest terminal pairs on
@@ -187,6 +187,16 @@ Rust retains the work accounting, exact contact checks and route selection.
 Small batches, unsupported inputs and device failures use the CPU. The
 first dispatch has to cover the cost of initializing a CUDA context, so
 even a large board can take the CPU path throughout.
+
+With a warm device, the engine can also find overlapping copper bounds
+for large connected-component searches. Each GPU row returns up to 31
+neighbors in input order. Dense rows go through the full CPU scan.
+The CPU index uses ordered bitsets when the batch and remaining budget
+justify building them. Both paths run the same exact copper tests.
+
+For large zoned boards, `KICAD_ROUTE_CUDA=prewarm` can overlap device
+initialization with KiCad's source refill during Rust export. This needs
+at least two threads. It still uses the ordinary batch thresholds.
 
 Use `KICAD_ROUTE_CUDA_TRACE=1` to log actual dispatches and status codes to
 stderr. `KICAD_ROUTE_CUDA=off` disables dispatch. For device testing,

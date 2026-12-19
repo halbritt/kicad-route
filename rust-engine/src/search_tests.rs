@@ -7234,3 +7234,139 @@ fn position_codes_preserve_every_priority_tie_and_meeting_class() {
         assert_eq!(BackwardRecords::new().extra(&outside, 4, false), Some(3));
     }
 }
+
+#[test]
+fn component_neighbors_preserve_dfs_order_and_partial_pair_charges() {
+    use crate::components::{partition, Copper};
+    use std::collections::BTreeMap;
+    // Independent walk with individual inspection and primitive charges.
+    fn reference(
+        items: &[Copper<'_>],
+        stack: &[String],
+        links: &BTreeMap<String, usize>,
+        work: &WorkBudget,
+    ) -> Result<Vec<Vec<usize>>, Failure> {
+        let jumper = |item| {
+            if let Copper::Pad(p) = item {
+                links.get(&p.id).copied()
+            } else {
+                None
+            }
+        };
+        work.charge(items.len() as u64)?;
+        if !links.is_empty() {
+            work.charge(items.len() as u64)?;
+        }
+        let mut groups = vec![];
+        let mut seen = vec![false; items.len()];
+        for root in 0..items.len() {
+            work.charge(1)?;
+            if seen[root] {
+                continue;
+            }
+            seen[root] = true;
+            let mut pending = vec![root];
+            let mut group = vec![];
+            while let Some(i) = pending.pop() {
+                work.charge(1)?;
+                group.push(i);
+                for (j, &other) in items.iter().enumerate() {
+                    work.charge(1)?;
+                    if seen[j] {
+                        continue;
+                    }
+                    work.charge(items[i].primitive_count() * other.primitive_count())?;
+                    let connected = jumper(items[i]).is_some_and(|k| jumper(other) == Some(k));
+                    if connected || items[i].touches(other, stack, |_, _| true) {
+                        seen[j] = true;
+                        pending.push(j);
+                    }
+                }
+            }
+            groups.push(group);
+        }
+        Ok(groups)
+    }
+
+    let layers = vec!["F.Cu".to_owned(), "B.Cu".to_owned()];
+    let mut pads = Vec::new();
+    let mut tracks = Vec::new();
+    for i in 0..67 {
+        let at = [(i * 37 % 67) * 20 - 720, 0];
+        let mut p = pad(i as u64, 1, at, Shape::Circle { radius_nm: 10 });
+        p.layers = vec![layers[(i % 3 == 0) as usize].clone()];
+        pads.push(p);
+        tracks.push(track(100 + i as u64, 1, at, [at[0] + 21, 0], 3));
+    }
+    let via = Via {
+        id: id(500),
+        net: 1,
+        at: [-720, 0],
+        diameter_nm: 14,
+        drill_nm: 4,
+        start_layer: layers[0].clone(),
+        end_layer: layers[1].clone(),
+        kind: ViaKind::Through,
+        locked: true,
+    };
+    for composite in [false, true] {
+        if composite {
+            pads[0].shape = Shape::Union {
+                shapes: vec![
+                    Shape::Circle { radius_nm: 10 },
+                    Shape::Rect {
+                        half_size_nm: [11, 7],
+                    },
+                ],
+            };
+        }
+        let items: Vec<_> = pads
+            .iter()
+            .map(Copper::Pad)
+            .chain([Copper::Via(&via)])
+            .chain(tracks.iter().map(Copper::Track))
+            .collect();
+        let key = |item: Copper<'_>| match item {
+            Copper::Pad(p) => p.id.clone(),
+            Copper::Track(t) => t.id.clone(),
+            Copper::Via(v) => v.id.clone(),
+            _ => unreachable!(),
+        };
+        let ordinals: BTreeMap<_, _> = items.iter().copied().map(key).zip(0..).collect();
+        let ordinal = |item| ordinals[&key(item)];
+        for links in [BTreeMap::new(), BTreeMap::from([(id(0), 1), (id(65), 1)])] {
+            let full = WorkBudget::new(Limits::default());
+            let group = reference(&items, &layers, &links, &full).unwrap();
+            assert!(group.iter().any(|g| g.len() > 20));
+            for limit in (0..470).chain([
+                1048,
+                2381,
+                8192,
+                full.used() - 1,
+                full.used(),
+                full.used() + 1,
+            ]) {
+                let limits = Limits {
+                    max_work: limit,
+                    ..Limits::default()
+                };
+                let a = WorkBudget::new(limits);
+                let b = WorkBudget::new(limits);
+                let expected =
+                    reference(&items, &layers, &links, &a).map_err(|e| (e.status, e.work_used));
+                let actual = partition(items.clone(), &layers, &b, &links, |_, _| true)
+                    .map(|gs| {
+                        gs.into_iter()
+                            .map(|g| g.into_iter().map(ordinal).collect::<Vec<_>>())
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|e| (e.status, e.work_used));
+                assert_eq!(
+                    actual, expected,
+                    "limit={limit} compound={composite} links={links:?}"
+                );
+                assert_eq!(a.used(), b.used());
+            }
+        }
+    }
+}

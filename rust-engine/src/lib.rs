@@ -7,6 +7,8 @@ pub use budget::RouteControl;
 mod bus;
 mod components;
 mod corners;
+#[cfg(feature = "cuda")]
+mod cuda;
 pub mod diff_pair;
 mod edge_cache;
 pub mod geometry;
