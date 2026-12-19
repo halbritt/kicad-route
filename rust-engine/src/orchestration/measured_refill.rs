@@ -108,6 +108,7 @@ pub(super) fn initial(
     let Some(faces) = measured_faces(&original) else {
         return Ok(None);
     };
+    let writer = apply::CopperWriter::new(&admitted.source_bytes, bytes);
     let source = &original.source_id;
     let project = prepare_drc_pro_bytes(admitted.project_bytes.as_deref())?;
     let mut request = original.clone();
@@ -201,8 +202,7 @@ pub(super) fn initial(
         output.work_used = work;
         output.status = Status::BudgetExhausted;
         result.routing = Some(summarize_routing(&output));
-        let board = apply::serialize_copper_for_measurement(&admitted.source_bytes, &output, bytes)
-            .map_err(format_error_to_op_status)?;
+        let board = writer.draft(&output).map_err(format_error_to_op_status)?;
         let dir = stage.join(format!("measured-fill-{round}"));
         create_dir_0700(&dir).map_err(io_error)?;
         let path = dir.join(admitted.source_path.file_name().unwrap());
@@ -474,9 +474,7 @@ pub(super) fn initial(
             plan.added_tracks = tracks.clone();
             plan.added_vias = vias.clone();
             let restore = |p: &Output| {
-                let board =
-                    apply::serialize_copper_for_measurement(&admitted.source_bytes, p, bytes)
-                        .map_err(format_error_to_op_status)?;
+                let board = writer.draft(p).map_err(format_error_to_op_status)?;
                 let dir = stage.join(format!(
                     "pair-refill-{}",
                     OP_SEQ.fetch_add(1, Ordering::Relaxed)

@@ -3,7 +3,7 @@
 
 use super::{
     export::{
-        check_pcb_text_variables, node_layer_name, parse_at_node, parse_board_copper_snapshot,
+        check_pcb_text_variables, copper_snapshot_from_root, node_layer_name, parse_at_node,
         parse_xy_pair, transform_pt, verify_added_copper_sizes,
     },
     format_nm_as_mm,
@@ -13,13 +13,13 @@ use super::{
 };
 use crate::{
     model::{
-        canonical_uuid, Input, Output, Point, RoutingOptions, Status, Track, Via, ViaKind,
-        RESULT_VERSION,
+        canonical_uuid, Input, Output, Point, RoutingOptions, Status, ViaKind, RESULT_VERSION,
     },
     rules::resolve_effective_rules,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 pub const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
@@ -551,79 +551,179 @@ pub fn apply_edits_to_pcb_bytes(
     plan: &Output,
     expected_request_bytes: &[u8],
 ) -> Result<AppliedBoard, FormatError> {
-    if plan.version != RESULT_VERSION || plan.status != Status::Complete {
-        return Err(FormatError::invalid(
-            "only a complete version3 Rust result can be written",
-        ));
-    }
-    serialize_copper_for_measurement(source_bytes, plan, expected_request_bytes)
+    CopperWriter::new(source_bytes, expected_request_bytes).apply(plan)
 }
 
-pub(crate) fn serialize_copper_for_measurement(
-    source_bytes: &[u8],
-    plan: &Output,
-    expected_request_bytes: &[u8],
-) -> Result<AppliedBoard, FormatError> {
-    if plan.version != RESULT_VERSION
-        || !matches!(plan.status, Status::Complete | Status::BudgetExhausted)
-    {
-        return Err(FormatError::invalid(
-            "unexpected copper draft version or status",
-        ));
-    }
-    let req_digest = sha256_hex(expected_request_bytes);
-    if plan.request_sha256.as_deref() != Some(req_digest.as_str()) {
-        return Err(FormatError::invalid(
-            "Rust plan request_sha256 does not match the expected request",
-        ));
-    }
-    let source_digest = sha256_hex(source_bytes);
-    if plan.source_id != source_digest {
-        return Err(FormatError::invalid(
-            "Rust plan does not match the input board",
-        ));
-    }
-    if !plan.removed_track_ids.is_empty() {
-        return Err(FormatError::unsupported(
-            "this slice cannot remove input copper",
-        ));
-    }
+// One writer is bound to the immutable source and request of one operation.
+// Initial and alternative plans may share preparation, but each gets a new
+// set of item IDs, full edit validation and its own board bytes.
+pub(crate) struct CopperWriter<'a> {
+    source_bytes: &'a [u8],
+    request_bytes: &'a [u8],
+    source_digest: String,
+    req_digest: String,
+    input: OnceLock<Result<Input, FormatError>>,
+    layout: OnceLock<Result<SourceLayout, FormatError>>,
+}
 
-    // Strict duplicate-key JSON rejection on expected_request.
-    check_json_object_no_dup_keys(expected_request_bytes)?;
-    let mut req_input: Input = serde_json::from_slice(expected_request_bytes)
-        .map_err(|e| FormatError::invalid(format!("expected request is invalid Input: {e}")))?;
-    if (0..2).any(|k| {
-        !(req_input.bounds.min[k] >= -ENGINE_MAX_NM
-            && req_input.bounds.min[k] < req_input.bounds.max[k]
-            && req_input.bounds.max[k] <= ENGINE_MAX_NM)
-    }) {
-        return Err(FormatError::invalid(
-            "Rust plan expected_request bounds are invalid",
-        ));
-    }
+struct SourceLayout {
+    req_input: Input,
+    eff_rules: crate::rules::EffectiveRules,
+    req_net_names: BTreeMap<u32, String>,
+    selected: Option<BTreeSet<u32>>,
+    board_layer_idx: HashMap<String, usize>,
+    layer_count: usize,
+    used_ids: HashSet<String>,
+    legacy_nets: bool,
+    board_net_by_name: HashMap<String, u32>,
+    shift: Point,
+    insert_pos: usize,
+}
 
-    let source_text = std::str::from_utf8(source_bytes)
-        .map_err(|e| FormatError::invalid(format!("source board is not valid UTF-8: {e}")))?;
-    let root = parse_single_root(source_text, false)?;
-    if root.head() != Some("kicad_pcb") {
-        return Err(FormatError::invalid("expected (kicad_pcb ...) root"));
-    }
-    check_pcb_text_variables(&root, None)?;
-
-    let snap = parse_board_copper_snapshot(source_bytes)?;
-    let shift = compute_centering_shift(&root, &snap, &req_input)?;
-
-    let eff_rules =
-        resolve_effective_rules(&mut req_input).map_err(|f| FormatError::invalid(f.reason))?;
-    let mut req_net_names: BTreeMap<u32, String> = BTreeMap::new();
-    for n in &req_input.nets {
-        if n.id > 0 {
-            req_net_names.insert(n.id, n.name.clone());
+impl<'a> CopperWriter<'a> {
+    pub(crate) fn new(source_bytes: &'a [u8], request_bytes: &'a [u8]) -> Self {
+        Self {
+            source_bytes,
+            request_bytes,
+            source_digest: sha256_hex(source_bytes),
+            req_digest: sha256_hex(request_bytes),
+            input: OnceLock::new(),
+            layout: OnceLock::new(),
         }
     }
-    let selected = selected_net_codes(&req_net_names, req_input.routing_options.as_ref())?;
 
+    pub(crate) fn request(&self) -> Result<&Input, FormatError> {
+        self.input
+            .get_or_init(|| {
+                check_json_object_no_dup_keys(self.request_bytes)?;
+                serde_json::from_slice(self.request_bytes).map_err(|e| {
+                    FormatError::invalid(format!("expected request is invalid Input: {e}"))
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn prepare(&self) -> Result<SourceLayout, FormatError> {
+        let source_bytes = self.source_bytes;
+        let mut req_input = self.request()?.clone();
+        if (0..2).any(|k| {
+            !(req_input.bounds.min[k] >= -ENGINE_MAX_NM
+                && req_input.bounds.min[k] < req_input.bounds.max[k]
+                && req_input.bounds.max[k] <= ENGINE_MAX_NM)
+        }) {
+            return Err(FormatError::invalid(
+                "Rust plan expected_request bounds are invalid",
+            ));
+        }
+
+        let source_text = std::str::from_utf8(source_bytes)
+            .map_err(|e| FormatError::invalid(format!("source board is not valid UTF-8: {e}")))?;
+        let root = parse_single_root(source_text, false)?;
+        if root.head() != Some("kicad_pcb") {
+            return Err(FormatError::invalid("expected (kicad_pcb ...) root"));
+        }
+        check_pcb_text_variables(&root, None)?;
+
+        let snap = copper_snapshot_from_root(&root)?;
+        let shift = compute_centering_shift(&root, &snap, &req_input)?;
+
+        let eff_rules =
+            resolve_effective_rules(&mut req_input).map_err(|f| FormatError::invalid(f.reason))?;
+        let mut req_net_names: BTreeMap<u32, String> = BTreeMap::new();
+        for n in &req_input.nets {
+            if n.id > 0 {
+                req_net_names.insert(n.id, n.name.clone());
+            }
+        }
+        let selected = selected_net_codes(&req_net_names, req_input.routing_options.as_ref())?;
+
+        let mut board_layer_idx: HashMap<String, usize> = HashMap::new();
+        for (idx, l) in snap.layers.iter().enumerate() {
+            board_layer_idx.insert(l.clone(), idx);
+        }
+        let used_ids = collect_board_used_ids(&root);
+        let (legacy_nets, _, board_net_by_name) = collect_board_net_table(&root);
+
+        let insert_pos = root
+            .span
+            .end
+            .checked_sub(1)
+            .ok_or_else(|| FormatError::invalid("malformed (kicad_pcb ...) closing span"))?;
+
+        Ok(SourceLayout {
+            req_input,
+            eff_rules,
+            req_net_names,
+            selected,
+            board_layer_idx,
+            layer_count: snap.layers.len(),
+            used_ids,
+            legacy_nets,
+            board_net_by_name,
+            shift,
+            insert_pos,
+        })
+    }
+
+    pub(crate) fn apply(&self, plan: &Output) -> Result<AppliedBoard, FormatError> {
+        if plan.version != RESULT_VERSION || plan.status != Status::Complete {
+            return Err(FormatError::invalid(
+                "only a complete version3 Rust result can be written",
+            ));
+        }
+        self.draft(plan)
+    }
+
+    pub(crate) fn draft(&self, plan: &Output) -> Result<AppliedBoard, FormatError> {
+        if plan.version != RESULT_VERSION
+            || !matches!(plan.status, Status::Complete | Status::BudgetExhausted)
+        {
+            return Err(FormatError::invalid(
+                "unexpected copper draft version or status",
+            ));
+        }
+        if plan.request_sha256.as_deref() != Some(self.req_digest.as_str()) {
+            return Err(FormatError::invalid(
+                "Rust plan request_sha256 does not match the expected request",
+            ));
+        }
+        if plan.source_id != self.source_digest {
+            return Err(FormatError::invalid(
+                "Rust plan does not match the input board",
+            ));
+        }
+        if !plan.removed_track_ids.is_empty() {
+            return Err(FormatError::unsupported(
+                "this slice cannot remove input copper",
+            ));
+        }
+
+        let layout = self
+            .layout
+            .get_or_init(|| self.prepare())
+            .as_ref()
+            .map_err(Clone::clone)?;
+        write_copper(self.source_bytes, layout, plan)
+    }
+}
+
+fn write_copper(
+    source_bytes: &[u8],
+    layout: &SourceLayout,
+    plan: &Output,
+) -> Result<AppliedBoard, FormatError> {
+    let SourceLayout {
+        req_input,
+        eff_rules,
+        req_net_names,
+        selected,
+        board_layer_idx,
+        board_net_by_name,
+        ..
+    } = layout;
+    let (shift, legacy_nets, insert_pos) = (layout.shift, layout.legacy_nets, layout.insert_pos);
+    let mut used_ids = HashSet::new();
     // Validate diff_pairs and bus_groups against request nets & --nets selection.
     for pair in &plan.diff_pairs {
         for (code, name) in [
@@ -637,8 +737,8 @@ pub(crate) fn serialize_copper_for_measurement(
             };
             if selected.as_ref().is_some_and(|s| !s.contains(&code)) {
                 return Err(FormatError::native_validation(format!(
-                    "Rust output differential pair references net {expected_name:?} outside --nets selection"
-                )));
+                "Rust output differential pair references net {expected_name:?} outside --nets selection"
+            )));
             }
             if expected_name != name {
                 return Err(FormatError::invalid(
@@ -667,8 +767,8 @@ pub(crate) fn serialize_copper_for_measurement(
             };
             if selected.as_ref().is_some_and(|s| !s.contains(&code)) {
                 return Err(FormatError::native_validation(format!(
-                    "Rust output bus group references net {expected_name:?} outside --nets selection"
-                )));
+                "Rust output bus group references net {expected_name:?} outside --nets selection"
+            )));
             }
             if !seen_lanes.insert(code) {
                 return Err(FormatError::invalid(
@@ -677,13 +777,6 @@ pub(crate) fn serialize_copper_for_measurement(
             }
         }
     }
-
-    let mut board_layer_idx: HashMap<String, usize> = HashMap::new();
-    for (idx, l) in snap.layers.iter().enumerate() {
-        board_layer_idx.insert(l.clone(), idx);
-    }
-    let mut used_ids = collect_board_used_ids(&root);
-    let (legacy_nets, _, board_net_by_name) = collect_board_net_table(&root);
 
     let min_track_width = req_input
         .board_design_settings
@@ -704,7 +797,10 @@ pub(crate) fn serialize_copper_for_measurement(
 
     let mut insertions = String::new();
     for t in &plan.added_tracks {
-        if !canonical_uuid(&t.id) || !used_ids.insert(t.id.clone()) {
+        if !canonical_uuid(&t.id)
+            || layout.used_ids.contains(&t.id)
+            || !used_ids.insert(t.id.as_str())
+        {
             return Err(FormatError::invalid(
                 "Rust output item identity must be canonical, nonzero and unique",
             ));
@@ -754,19 +850,22 @@ pub(crate) fn serialize_copper_for_measurement(
         let net_expr = format_net_expr(t.net)?;
         let locked_str = if t.locked { " (locked yes)" } else { "" };
         insertions.push_str(&format!(
-            "\t(segment (start {} {}) (end {} {}) (width {}) (layer {}) (net {net_expr}){locked_str} (uuid \"{}\"))\n",
-            format_nm_as_mm(orig_start[0]),
-            format_nm_as_mm(orig_start[1]),
-            format_nm_as_mm(orig_end[0]),
-            format_nm_as_mm(orig_end[1]),
-            format_nm_as_mm(t.width_nm),
-            escape_sexpr_str(&t.layer),
-            t.id,
-        ));
+        "\t(segment (start {} {}) (end {} {}) (width {}) (layer {}) (net {net_expr}){locked_str} (uuid \"{}\"))\n",
+        format_nm_as_mm(orig_start[0]),
+        format_nm_as_mm(orig_start[1]),
+        format_nm_as_mm(orig_end[0]),
+        format_nm_as_mm(orig_end[1]),
+        format_nm_as_mm(t.width_nm),
+        escape_sexpr_str(&t.layer),
+        t.id,
+    ));
     }
 
     for v in &plan.added_vias {
-        if !canonical_uuid(&v.id) || !used_ids.insert(v.id.clone()) {
+        if !canonical_uuid(&v.id)
+            || layout.used_ids.contains(&v.id)
+            || !used_ids.insert(v.id.as_str())
+        {
             return Err(FormatError::invalid(
                 "Rust output via identity must be canonical, nonzero and unique",
             ));
@@ -804,7 +903,7 @@ pub(crate) fn serialize_copper_for_measurement(
         let kind_tok = match v.kind {
             ViaKind::Through => "",
             ViaKind::BlindBuried => {
-                if s_idx == 0 || e_idx + 1 == snap.layers.len() {
+                if s_idx == 0 || e_idx + 1 == layout.layer_count {
                     "blind "
                 } else {
                     "buried "
@@ -821,31 +920,26 @@ pub(crate) fn serialize_copper_for_measurement(
         let net_expr = format_net_expr(v.net)?;
         let locked_str = if v.locked { " (locked yes)" } else { "" };
         insertions.push_str(&format!(
-            "\t(via {kind_tok}(at {} {}) (size {}) (drill {}) (layers {} {}) (net {net_expr}){locked_str} (uuid \"{}\"))\n",
-            format_nm_as_mm(orig_at[0]),
-            format_nm_as_mm(orig_at[1]),
-            format_nm_as_mm(v.diameter_nm),
-            format_nm_as_mm(v.drill_nm),
-            escape_sexpr_str(&v.start_layer),
-            escape_sexpr_str(&v.end_layer),
-            v.id,
-        ));
+        "\t(via {kind_tok}(at {} {}) (size {}) (drill {}) (layers {} {}) (net {net_expr}){locked_str} (uuid \"{}\"))\n",
+        format_nm_as_mm(orig_at[0]),
+        format_nm_as_mm(orig_at[1]),
+        format_nm_as_mm(v.diameter_nm),
+        format_nm_as_mm(v.drill_nm),
+        escape_sexpr_str(&v.start_layer),
+        escape_sexpr_str(&v.end_layer),
+        v.id,
+    ));
     }
 
     // Verify added copper sizes against resolved EffectiveRules + DpCoupledNet semantics.
     verify_added_copper_sizes(
-        &req_input,
-        &eff_rules,
+        req_input,
+        eff_rules,
         &plan.added_tracks,
         &plan.added_vias,
         &plan.diff_pairs,
     )?;
 
-    let insert_pos = root
-        .span
-        .end
-        .checked_sub(1)
-        .ok_or_else(|| FormatError::invalid("malformed (kicad_pcb ...) closing span"))?;
     let mut out = Vec::with_capacity(source_bytes.len() + insertions.len() + 2);
     out.extend_from_slice(&source_bytes[..insert_pos]);
     if !source_bytes[..insert_pos].ends_with(b"\n") {
@@ -854,32 +948,83 @@ pub(crate) fn serialize_copper_for_measurement(
     out.extend_from_slice(insertions.as_bytes());
     out.extend_from_slice(&source_bytes[insert_pos..]);
 
-    let _ = Track {
-        id: String::new(),
-        net: 0,
-        start: [0, 0],
-        end: [0, 0],
-        width_nm: 0,
-        locked: false,
-        layer: String::new(),
-    };
-    let _ = Via {
-        id: String::new(),
-        net: 0,
-        at: [0, 0],
-        diameter_nm: 0,
-        drill_nm: 0,
-        start_layer: String::new(),
-        end_layer: String::new(),
-        kind: ViaKind::Through,
-        locked: false,
-    };
-
     Ok(AppliedBoard {
         bytes: out,
         centering_shift: shift,
     })
 }
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+    use crate::kicad_format::export::{export_snapshot_from_bytes, ExportOptions};
+    use crate::model::Track;
+
+    #[test]
+    fn preparing_one_source_keeps_alternatives_independent_and_validated() {
+        let board = br#"(kicad_pcb (version 20260206) (generator "pcbnew")
+          (general (thickness 1.6))
+          (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+          (setup (pad_to_mask_clearance 0.05))
+          (gr_line (start 0 0) (end 40 0) (stroke (width 0.1) (type solid))
+            (layer "Edge.Cuts") (uuid "50000000-0000-4000-8000-000000000001"))
+          (gr_line (start 40 0) (end 40 30) (stroke (width 0.1) (type solid))
+            (layer "Edge.Cuts") (uuid "50000000-0000-4000-8000-000000000002"))
+          (gr_line (start 40 30) (end 0 30) (stroke (width 0.1) (type solid))
+            (layer "Edge.Cuts") (uuid "50000000-0000-4000-8000-000000000003"))
+          (gr_line (start 0 30) (end 0 0) (stroke (width 0.1) (type solid))
+            (layer "Edge.Cuts") (uuid "50000000-0000-4000-8000-000000000004"))
+          (footprint "R1" (layer "F.Cu") (at 10 10) (uuid "50000000-0000-4000-8000-000000000010")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")
+              (net "SIG") (uuid "50000000-0000-4000-8000-000000000011"))))"#;
+        let input = export_snapshot_from_bytes(board, None, None, ExportOptions::default())
+            .unwrap()
+            .input;
+        let bytes = serde_json::to_vec(&input).unwrap();
+        let writer = CopperWriter::new(board, &bytes);
+        let mut plan = Output {
+            version: RESULT_VERSION,
+            status: Status::Complete,
+            source_id: input.source_id.clone(),
+            request_sha256: Some(sha256_hex(&bytes)),
+            diff_pairs: vec![],
+            bus_groups: vec![],
+            removed_track_ids: vec![],
+            added_vias: vec![],
+            expanded_states: 0,
+            work_used: 0,
+            reason: None,
+            added_tracks: vec![Track {
+                id: "50000000-0000-4000-8000-000000000101".into(),
+                net: input.nets.iter().find(|n| n.name == "SIG").unwrap().id,
+                start: [10_000_000, 10_000_000],
+                end: [15_000_000, 10_000_000],
+                width_nm: 250_000,
+                layer: "F.Cu".into(),
+                locked: false,
+            }],
+        };
+        let reference = writer.apply(&plan).unwrap().bytes;
+        let mut other = plan.clone();
+        other.added_tracks[0].end[0] += 1024;
+        std::thread::scope(|s| {
+            let first = s.spawn(|| writer.apply(&plan).unwrap().bytes);
+            assert_ne!(reference, writer.apply(&other).unwrap().bytes);
+            assert_eq!(reference, first.join().unwrap());
+        });
+        other.added_tracks.push(other.added_tracks[0].clone());
+        assert!(writer.apply(&other).is_err());
+        other.added_tracks.pop();
+        other.added_tracks[0].id = "50000000-0000-4000-8000-000000000011".into();
+        assert!(writer.apply(&other).is_err());
+        plan.status = Status::BudgetExhausted;
+        assert!(writer.apply(&plan).is_err());
+        assert_eq!(reference, writer.draft(&plan).unwrap().bytes);
+        plan.request_sha256 = None;
+        assert!(writer.draft(&plan).is_err());
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DruProbe {
     pub board_bytes: Vec<u8>,
@@ -902,7 +1047,7 @@ pub fn generate_dru_probe(
     if root.head() != Some("kicad_pcb") {
         return Err(FormatError::invalid("expected (kicad_pcb ...) root"));
     }
-    let snap = parse_board_copper_snapshot(candidate_bytes)?;
+    let snap = copper_snapshot_from_root(&root)?;
     let mut used_codes: BTreeSet<u32> = snap.nets.iter().map(|n| n.id).collect();
     let mut used_names: HashSet<String> = snap.nets.iter().map(|n| n.name.clone()).collect();
     let (legacy_nets, by_code, _) = collect_board_net_table(&root);

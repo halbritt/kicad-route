@@ -4918,8 +4918,14 @@ pub fn parse_board_copper_snapshot(board_bytes: &[u8]) -> Result<CopperSnapshot,
     let text = std::str::from_utf8(board_bytes)
         .map_err(|e| FormatError::invalid(format!("board is not valid UTF-8: {e}")))?;
     let root = parse_single_root(text, false)?;
-    let layers = parse_layers(&root)?;
-    let mut net_table = NetTable::new(&root)?;
+    copper_snapshot_from_root(&root)
+}
+
+pub(super) fn copper_snapshot_from_root(
+    root: &SexprNode<'_>,
+) -> Result<CopperSnapshot, FormatError> {
+    let layers = parse_layers(root)?;
+    let mut net_table = NetTable::new(root)?;
 
     let mut pads = Vec::new();
     let mut tracks = Vec::new();

@@ -3682,7 +3682,7 @@ fn try_adopt_portfolio_alternate(
     staging_dir: &Path,
     deadline: Instant,
     stage_lease: Option<&std::process::ChildStdin>,
-    request_bytes: &[u8],
+    writer: &apply::CopperWriter<'_>,
     parsed_input: &Input,
     rules_input: &Input,
     eff_rules: &crate::rules::EffectiveRules,
@@ -3737,9 +3737,7 @@ fn try_adopt_portfolio_alternate(
         {
             return Ok(None);
         }
-        let Ok(applied) =
-            apply::apply_edits_to_pcb_bytes(&admitted.source_bytes, cand_out, request_bytes)
-        else {
+        let Ok(applied) = writer.apply(cand_out) else {
             return Ok(None);
         };
         let alt_dir = staging_dir.join(format!("apply-validate-alt-{alt_idx}-{sub_attempt}"));
@@ -4101,20 +4099,12 @@ fn run_rust_apply_validate<'scope>(
             None,
         );
     }
-    if let Err(err) = check_json_object_no_dup_keys(request_bytes) {
-        let (st, msg) = format_error_to_op_status(err);
-        return fail(result, t_phase, st, msg, None);
-    }
-    let parsed_input: Input = match serde_json::from_slice(request_bytes) {
-        Ok(i) => i,
-        Err(e) => {
-            return fail(
-                result,
-                t_phase,
-                OperationStatus::Invalid,
-                format!("expected request is not valid Input JSON: {e}"),
-                None,
-            );
+    let writer = apply::CopperWriter::new(&admitted.source_bytes, request_bytes);
+    let parsed_input = match writer.request() {
+        Ok(input) => input,
+        Err(err) => {
+            let (st, msg) = format_error_to_op_status(err);
+            return fail(result, t_phase, st, msg, None);
         }
     };
     let mut rules_input = parsed_input.clone();
@@ -4183,11 +4173,7 @@ fn run_rust_apply_validate<'scope>(
         .unwrap_or_else(|| OsStr::new("candidate.kicad_pcb"));
     let pub_dir = parent_dir_or_dot(&config.output);
 
-    let mut applied = match apply::apply_edits_to_pcb_bytes(
-        &admitted.source_bytes,
-        route_output,
-        request_bytes,
-    ) {
+    let mut applied = match writer.apply(route_output) {
         Ok(a) => a,
         Err(err) => {
             let (st, msg) = format_error_to_op_status(err);
@@ -4592,8 +4578,8 @@ fn run_rust_apply_validate<'scope>(
                         staging_dir,
                         deadline,
                         stage_lease,
-                        request_bytes,
-                        &parsed_input,
+                        &writer,
+                        parsed_input,
                         &rules_input,
                         &eff_rules,
                         selected_names.as_ref(),
@@ -4613,11 +4599,7 @@ fn run_rust_apply_validate<'scope>(
                     }
                     return Err((st, msg));
                 }
-                applied = match apply::apply_edits_to_pcb_bytes(
-                    &admitted.source_bytes,
-                    route_output,
-                    request_bytes,
-                ) {
+                applied = match writer.apply(route_output) {
                     Ok(a) => a,
                     Err(err) => {
                         let (st, msg) = format_error_to_op_status(err);
@@ -4646,8 +4628,8 @@ fn run_rust_apply_validate<'scope>(
                         staging_dir,
                         deadline,
                         stage_lease,
-                        request_bytes,
-                        &parsed_input,
+                        &writer,
+                        parsed_input,
                         &rules_input,
                         &eff_rules,
                         selected_names.as_ref(),
@@ -4767,8 +4749,8 @@ fn run_rust_apply_validate<'scope>(
                     staging_dir,
                     deadline,
                     stage_lease,
-                    request_bytes,
-                    &parsed_input,
+                    &writer,
+                    parsed_input,
                     &rules_input,
                     &eff_rules,
                     selected_names.as_ref(),
