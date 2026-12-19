@@ -19,6 +19,7 @@ mod octilinear_exit;
 mod octilinear_terminal;
 mod pad_field;
 mod pad_forest;
+pub(crate) use pad_forest::Forests;
 mod prewired_trees;
 mod terminal_forest;
 pub(crate) mod thermal_stitch;

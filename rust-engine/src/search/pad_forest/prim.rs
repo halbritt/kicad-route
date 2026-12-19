@@ -2,7 +2,9 @@
 //! remain with the caller, which may stop before the forest is complete.
 use super::Point;
 use crate::{budget::WorkBudget, model::Failure};
+mod shared;
 mod spatial;
+pub(crate) use shared::Forests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Choice {
@@ -26,11 +28,29 @@ struct Indexed {
 
 enum Order {
     Spatial(spatial::Tree),
-    #[cfg(feature = "cuda")]
-    Device(std::vec::IntoIter<Choice>),
+    Prefix(std::vec::IntoIter<Choice>),
+}
+
+// Each new tree consumes a previously unused layer. Every incoming
+// span consumes an expansion or terminates the search. Include the
+// final attempt even if this arm has already used its allowance.
+pub(super) fn prefix_len(groups: usize, share: u64) -> usize {
+    groups.min(share.saturating_add(33).min(8192) as usize)
 }
 
 impl<'a, T> Prim<'a, T> {
+    pub fn planned(
+        shared: &Forests,
+        pins: &'a [Vec<(Point, u32, T)>],
+        share: u64,
+        spare: usize,
+    ) -> Self {
+        match shared.order(pins, share, spare) {
+            Some(order) => Self::with_order(pins, order),
+            None => Self::new(pins, share, spare),
+        }
+    }
+
     pub fn new(pins: &'a [Vec<(Point, u32, T)>], share: u64, spare: usize) -> Self {
         #[cfg(feature = "cuda")]
         if let Some(order) = super::device::order(pins, share, spare) {
@@ -45,9 +65,8 @@ impl<'a, T> Prim<'a, T> {
         Self::cpu(pins)
     }
 
-    #[cfg(feature = "cuda")]
     fn with_order(pins: &'a [Vec<(Point, u32, T)>], order: Vec<Choice>) -> Self {
-        Self::indexed(pins, Order::Device(order.into_iter()))
+        Self::indexed(pins, Order::Prefix(order.into_iter()))
     }
 
     fn indexed(pins: &'a [Vec<(Point, u32, T)>], order: Order) -> Self {
@@ -77,8 +96,7 @@ impl<'a, T> Prim<'a, T> {
         if let Some(indexed) = &mut self.indexed {
             return Ok(match &mut indexed.order {
                 Order::Spatial(tree) => tree.next(),
-                #[cfg(feature = "cuda")]
-                Order::Device(choices) => choices
+                Order::Prefix(choices) => choices
                     .next()
                     .expect("forest covers the expansion allowance"),
             });
@@ -113,8 +131,7 @@ impl<'a, T> Prim<'a, T> {
             }
             match &mut indexed.order {
                 Order::Spatial(tree) => tree.advance(i, &self.pins[i]),
-                #[cfg(feature = "cuda")]
-                Order::Device(_) => {}
+                Order::Prefix(_) => {}
             }
             return Ok(());
         }
@@ -177,6 +194,40 @@ mod tests {
             Ok(())
         })();
         (path, result.map_err(|e| e.status), work.used())
+    }
+
+    #[test]
+    fn shared_prefix_preserves_order_membership_and_each_work_boundary() {
+        let cache = Forests::default();
+        let mut pins: Vec<Group> = (0..256)
+            .map(|i| vec![([i * 11, 0], 1, ()), ([i * 11, 5], 2, ())])
+            .collect();
+        for variant in 0..5 {
+            match variant {
+                1 => pins[1][0].0[0] = 9999,
+                2 => pins[0][1].1 = 4,
+                3 => {
+                    let pin = pins[1].remove(0);
+                    pins[0].push(pin);
+                }
+                4 => pins[0].reverse(),
+                _ => {}
+            }
+            for share in [64, 111] {
+                let n = prefix_len(pins.len(), share);
+                let order = cache.order(&pins, share, 100_000).unwrap();
+                assert_eq!(order.len(), n);
+                for cap in [0, 257, 513, 1029, 15_000, 100_000_000] {
+                    assert_eq!(
+                        collect(&mut Prim::planned(&cache, &pins, share, 100_000), n, cap),
+                        collect(&mut Prim::cpu(&pins), n, cap)
+                    );
+                }
+            }
+        }
+        assert!(cache.order(&pins, 64, 10).is_none());
+        pins[0].clear();
+        assert!(cache.order(&pins, 64, 100_000).is_none());
     }
 
     #[test]

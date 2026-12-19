@@ -41,10 +41,7 @@ pub(super) fn dispatch<T>(
 ) -> Option<Vec<Choice>> {
     let n: usize = pins.iter().map(Vec::len).sum();
     let groups = pins.len();
-    // Every new tree without an incoming edge uses at least one previously
-    // unseen layer. An incoming edge consumes at least one expansion or
-    // terminates the search. Include the last attempted edge, too.
-    let steps = groups.min(share.saturating_add(33).min(8192) as usize);
+    let steps = super::prim::prefix_len(groups, share);
     if n == 0
         || n > 8192
         || groups == 0

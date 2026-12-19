@@ -7,6 +7,7 @@ use super::three_pad_branch::Length;
 use super::{allowed_track_layers, Copper, Engine, Failure, PathEdge, Point, TargetBounds};
 use crate::diff_pair::octilinear_elbow_paths;
 use crate::negotiate::{BlockedFrontier, TrialBudget};
+pub(crate) use prim::Forests;
 use prim::{Choice, Prim};
 
 // The distance to a point along an octilinear trace changes slope only on
@@ -184,7 +185,8 @@ pub(super) fn between(
     // Prim's algorithm gives each component at most one incoming span. A blocked
     // span leaves two independent copper islands for the ordinary search.
     let deadline = expanded.saturating_add(share).min(budget.current_limit);
-    let mut forest = Prim::new(
+    let mut forest = Prim::planned(
+        &engine.shared_forests,
         &pins,
         deadline - *expanded,
         work.limits().max_search_entries - storage,

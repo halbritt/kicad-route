@@ -21,6 +21,7 @@ mod net_scope;
 pub mod orchestration;
 pub mod rules;
 pub mod search;
+mod shared;
 mod spatial;
 pub mod state;
 mod thermal_access;
@@ -203,6 +204,7 @@ pub struct BoardModel {
     mask_group_id: Vec<usize>,
     mask_groups: Vec<Vec<usize>>,
     max_mask_expansion: i64,
+    shared_forests: search::Forests,
     setup_work: u64,
 }
 
@@ -1285,6 +1287,7 @@ impl BoardModel {
             mask_group_id,
             mask_groups,
             max_mask_expansion,
+            shared_forests: search::Forests::default(),
             setup_work,
         })
     }
