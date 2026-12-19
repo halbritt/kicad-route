@@ -264,6 +264,84 @@ fn explicit_unfilled_rectangle_keeps_kicad_outline_and_falls_back_for_mixed_cuts
 }
 
 #[test]
+fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    // The bottom-right and top-left arcs and two sides run in reverse.
+    let drawings = [
+        "gr_arc (start 49 40) (mid 49.707107 39.707107) (end 50 39)",
+        "gr_arc (start 49 10) (mid 49.707107 10.292893) (end 50 11)",
+        "gr_line (start 50 11) (end 50 39)",
+        "gr_line (start 11 40) (end 49 40)",
+        "gr_arc (start 11 10) (mid 10.292893 10.292893) (end 10 11)",
+        "gr_line (start 10 39) (end 10 11)",
+        "gr_line (start 49 10) (end 11 10)",
+        "gr_arc (start 11 40) (mid 10.292893 39.707107) (end 10 39)",
+    ];
+    let mut board = header.to_owned();
+    for (i, shape) in drawings.iter().enumerate() {
+        board.push_str(&format!(r#"({shape} (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-{i:012}"))"#));
+    }
+    board.push(')');
+    let export = |source: &str, error: &str| {
+        let pro =
+            format!(r#"{{"board":{{"design_settings":{{"rules":{{"max_error":{error}}}}}}}}}"#);
+        export_snapshot_from_bytes(
+            source.as_bytes(),
+            Some(pro.as_bytes()),
+            None,
+            ExportOptions::default(),
+        )
+    };
+    // Hash the compact JSON of the complete ring from KiCad 10.0.9's
+    // GetBoardPolygonOutlines, including its start vertex and winding.
+    for (error, vertices, expected) in [
+        (
+            "0.005",
+            40,
+            "d7f02c9d0c79d3d681a9ab53e6cb89d3d99870da901678d445b1afadee851817",
+        ),
+        (
+            "0.001",
+            80,
+            "4551b6815568e9dee1dfbb1a68aa61a4932f491be83bbf70d3d6f20c439a9a98",
+        ),
+        (
+            "0.008",
+            32,
+            "58a296927ac9e086a8a7314f950b7352f6ce29466d91aabb6fd3783587b4810a",
+        ),
+    ] {
+        let input = export(&board, error).unwrap().input;
+        let outline = input.board_outline.unwrap();
+        let ring = &outline.polygons[0].outer;
+        assert_eq!(ring.len(), vertices);
+        assert_eq!(sha256_hex(&serde_json::to_vec(ring).unwrap()), expected);
+    }
+    for other in [
+        board.replacen("49.707107", "49.707108", 1),
+        board.replacen("50 11", "50.000001 11", 1),
+        board.replacen("10 39", "10 38", 1),
+        board.replace("10 11", "10 11.000001"),
+        board.replacen("gr_arc", "gr_circle", 1),
+    ] {
+        assert!(matches!(
+            export(&other, "0.005"),
+            Err(FormatError::Fallback(
+                FallbackReason::ComplexEdgeCutsOutline,
+                _
+            ))
+        ));
+    }
+    assert!(matches!(
+        export(&board, "0.2"),
+        Err(FormatError::Fallback(
+            FallbackReason::ComplexEdgeCutsOutline,
+            _
+        ))
+    ));
+}
+
+#[test]
 fn validate_native_pad_scalars_and_fallback_triggers() {
     assert!(validate_native_pad_scalars(
         br#"(kicad_pcb (property "note" "(pad x (size 0 1) (roundrect_rratio 9))"))"#

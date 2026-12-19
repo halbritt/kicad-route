@@ -19,6 +19,7 @@ use crate::{
     rules::{parse_kicad_pro, BoardDesignSettings, DruItemKind, EffectiveRules, NetClassDef},
 };
 use sha2::{Digest, Sha256};
+mod rounded;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
@@ -794,6 +795,7 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
     }
     check_pcb_text_variables(root, None)?;
 
+    let mut checked_arcs = false;
     for child in root.children() {
         let tag = child.head().unwrap_or("");
         match tag {
@@ -846,7 +848,13 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
             "gr_rect" if node_layer_name(child) == Some("Edge.Cuts") => {
                 rectangular_primitive(root, child)?;
             }
-            "gr_arc" | "gr_circle" | "gr_poly" | "gr_bezier" | "gr_curve"
+            "gr_arc" if node_layer_name(child) == Some("Edge.Cuts") => {
+                if !checked_arcs {
+                    rounded::parse(root)?;
+                    checked_arcs = true;
+                }
+            }
+            "gr_circle" | "gr_poly" | "gr_bezier" | "gr_curve"
                 if node_layer_name(child) == Some("Edge.Cuts") =>
             {
                 return Err(FormatError::fallback(
@@ -1219,7 +1227,14 @@ fn rectangular_primitive(
 
 fn parse_board_bounds_and_outline(
     root: &SexprNode<'_>,
+    max_error: Option<i64>,
 ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
+    if root
+        .find_children("gr_arc")
+        .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
+    {
+        return rounded::parse(root)?.outline(max_error);
+    }
     if let Some(rect) = root
         .find_children("gr_rect")
         .find(|n| node_layer_name(n) == Some("Edge.Cuts"))
@@ -3776,9 +3791,9 @@ pub(crate) fn export_with_original(
     let pro_text_vars = apply_pro_to_bds(&mut bds, pro_bytes, setup_mask)?;
     check_pcb_text_variables(root, Some(&pro_text_vars))?;
 
-    let (bounds, board_outline) = parse_board_bounds_and_outline(root)?;
+    let (bounds, board_outline) = parse_board_bounds_and_outline(root, bds.max_error_nm)?;
     let mut net_table = NetTable::new(root)?;
-    // A rectangle primitive previously went through pcbnew, which keeps
+    // Rounded and graphic rectangles went through pcbnew, which keeps
     // explicit source codes. KiCad 10 saves older boards with name-only net
     // references. Recover the original codes without interpreting numeric
     // names as codes, keeping the established line-outline export unchanged.
@@ -3786,6 +3801,7 @@ pub(crate) fn export_with_original(
         options.zones_refilled
             && !net_table.legacy_explicit_nets
             && s.find_children("gr_rect")
+                .chain(s.find_children("gr_arc"))
                 .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
     }) {
         net_table = NetTable::new(source)?;
