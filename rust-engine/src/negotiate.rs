@@ -3976,10 +3976,12 @@ mod tests {
                 end: shift(end),
                 ..proposal.clone()
             };
+            let mut batch = crate::centerlines::Batch::new(&engine.copper, &engine.work, 3);
+            for t in [narrower, backside, parallel] {
+                batch.push(t);
+            }
             assert_eq!(
-                engine
-                    .covered_centerline_intervals(&proposal, &[narrower, backside, parallel])
-                    .unwrap(),
+                batch.covered(&proposal).unwrap(),
                 vec![(
                     existing.start.min(existing.end),
                     existing.start.max(existing.end)

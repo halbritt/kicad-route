@@ -5,6 +5,7 @@ mod barrier_bound;
 mod budget;
 pub use budget::RouteControl;
 mod bus;
+mod centerlines;
 mod components;
 mod corners;
 #[cfg(feature = "cuda")]
@@ -3672,7 +3673,7 @@ impl Engine {
         }
         let _ = pending_vias.len();
         self.work.charge(raw_tracks.len() as u64)?;
-        let mut normalized = Vec::new();
+        let mut normalized = centerlines::Batch::new(&self.copper, &self.work, raw_tracks.len());
         for t in raw_tracks {
             let l_idx = self.layer_index(&t.layer).expect("validated layer");
             if self.input.rules.same_net_hole_clearance_nm > 0 {
@@ -3689,7 +3690,7 @@ impl Engine {
                     net,
                     l_idx,
                     &t,
-                    &normalized,
+                    &mut normalized,
                     &prior_vias,
                 )? {
                     if piece.start == piece.end {
@@ -3701,7 +3702,7 @@ impl Engine {
                     normalized.push(piece);
                 }
             } else {
-                for piece in self.subtract_collinear_overlaps(&t, &normalized)? {
+                for piece in self.subtract_collinear_overlaps(&t, &mut normalized)? {
                     if piece.start == piece.end
                         || !self.legal_edge_on(net, l_idx, piece.start, piece.end)?
                     {
@@ -3714,7 +3715,7 @@ impl Engine {
                 }
             }
         }
-        for t in normalized {
+        for t in normalized.into_tracks() {
             self.copper.insert_joined_track(t, &self.work)?;
         }
         for (_, v) in pending_vias {
@@ -3722,41 +3723,12 @@ impl Engine {
         }
         Ok(())
     }
-    /// Endpoints on a straight line are ordered lexicographically, including
-    /// vertical lines. Clipping at existing endpoints preserves exact integer
-    /// coordinates without projecting or rounding an angled centreline.
-    fn covered_centerline_intervals(
-        &self,
-        seg: &Track,
-        accepted: &[Track],
-    ) -> Result<Vec<(Point, Point)>, Failure> {
-        let mut intervals = Vec::new();
-        for existing in self.copper.tracks().chain(accepted) {
-            self.work.charge(1)?;
-            if existing.net != seg.net
-                || existing.layer != seg.layer
-                || existing.width_nm < seg.width_nm
-            {
-                continue;
-            }
-            let lo = seg.start.min(seg.end).max(existing.start.min(existing.end));
-            let hi = seg.start.max(seg.end).min(existing.start.max(existing.end));
-            if lo < hi
-                && geometry::orientation(seg.start, seg.end, existing.start) == 0
-                && geometry::orientation(seg.start, seg.end, existing.end) == 0
-            {
-                intervals.push((lo, hi));
-            }
-        }
-        Ok(intervals)
-    }
-
     fn subtract_collinear_overlaps_legal(
         &self,
         net: u32,
         layer_idx: usize,
         seg: &Track,
-        accepted: &[Track],
+        accepted: &mut centerlines::Batch<'_>,
         prior_vias: &[search::PlacedViaKey],
     ) -> Result<Vec<Track>, Failure> {
         let pieces = self.subtract_collinear_overlaps(seg, accepted)?;
@@ -3784,7 +3756,7 @@ impl Engine {
         }
         let s_lo = seg.start.min(seg.end);
         let s_hi = seg.start.max(seg.end);
-        let mut overlaps = self.covered_centerline_intervals(seg, accepted)?;
+        let mut overlaps = accepted.covered(seg)?;
         overlaps.sort_unstable();
         let mut merged: Vec<(Point, Point)> = Vec::new();
         for (c_lo, c_hi) in overlaps {
@@ -3875,11 +3847,11 @@ impl Engine {
     fn subtract_collinear_overlaps(
         &self,
         seg: &Track,
-        accepted: &[Track],
+        accepted: &mut centerlines::Batch<'_>,
     ) -> Result<Vec<Track>, Failure> {
         let s_lo = seg.start.min(seg.end);
         let s_hi = seg.start.max(seg.end);
-        let mut overlaps = self.covered_centerline_intervals(seg, accepted)?;
+        let mut overlaps = accepted.covered(seg)?;
         if overlaps.is_empty() {
             return Ok(vec![seg.clone()]);
         }
