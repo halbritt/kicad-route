@@ -253,8 +253,34 @@ fn binned_rows_cover_tangency_and_visit_in_input_order() {
 #[cfg(all(test, feature = "cuda"))]
 #[test]
 #[ignore = "requires a CUDA device"]
+fn device_contacts_count_sparse_hits_across_batches() {
+    // Row zero touches one box per 16 entries, straddling the 256-box boundary.
+    let mut props: Vec<_> = (0..=512)
+        .map(|i| {
+            let p = if i % 16 == 0 { [0, 0] } else { [i, i] };
+            Properties {
+                layers: 1,
+                bounds: CopperAabb { min: p, max: p },
+                parts: 1,
+            }
+        })
+        .collect();
+    let expected: Vec<u16> = (16..512).step_by(16).collect();
+    let full = DeviceContacts::run(&props).unwrap();
+    assert_eq!(full.row(0), None);
+    props.pop();
+    let sparse = DeviceContacts::run(&props).unwrap();
+    assert_eq!(sparse.row(0), Some(expected.as_slice()));
+    assert_eq!(sparse.row(255), Some(&[][..]));
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA device"]
 fn device_contacts_match_ordered_overlaps_and_detect_overflow() {
-    for n in [9, 32, 33, 64, 65, 193, 300, 511, 2048, 4096, 8192, 16384] {
+    for n in [
+        9, 32, 33, 64, 65, 193, 255, 256, 257, 300, 511, 512, 513, 2048, 4096, 8192, 16384,
+    ] {
         let props: Vec<_> = (0..n as i64)
             .map(|i| {
                 let x = (i * 13203) % 44043 - 12000;

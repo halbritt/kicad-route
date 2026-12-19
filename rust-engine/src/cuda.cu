@@ -97,17 +97,34 @@ static __global__ void contacts(const int4 *boxes, unsigned n, unsigned short *o
     if (i >= n) return;
     const int4 a = boxes[i];
     unsigned count = 0;
-    for (unsigned start = 0; start < n; start += 32) {
-        const unsigned j = start + lane;
-        const int4 b = boxes[min(j, n - 1)];
-        const bool hit = j < n && j != i && a.x <= b.z && b.x <= a.z && a.y <= b.w && b.y <= a.w;
-        const unsigned word = __ballot_sync(0xffffffffu, hit);
-        if (word) {
-            const unsigned pos = count + __popc(word & ((1u << lane) - 1u));
-            if (hit && pos < 31) out[i * 32 + 1 + pos] = j;
-            count += __popc(word);
-            if (count >= 32) break;
+    // Issue independent box loads before ranking any hits. Sparse rows
+    // can skip a whole batch with a single warp-uniform branch.
+    constexpr unsigned groups = 8;
+    for (unsigned start = 0; start < n; start += 32 * groups) {
+        unsigned hits[groups];
+        unsigned combined = 0;
+        #pragma unroll
+        for (unsigned k = 0; k < groups; ++k) {
+            const unsigned j = start + 32 * k + lane;
+            const int4 b = boxes[min(j, n - 1)];
+            const bool hit = j < n && j != i && a.x <= b.z && b.x <= a.z
+                             && a.y <= b.w && b.y <= a.w;
+            hits[k] = __ballot_sync(0xffffffffu, hit);
+            combined |= hits[k];
         }
+        if (!combined) continue;
+
+        // Rank in copper order, including hits in earlier groups.
+        #pragma unroll
+        for (unsigned k = 0; k < groups; ++k) {
+            const unsigned word = hits[k];
+            if (!word) continue;
+            const unsigned pos = count + __popc(word & ((1u << lane) - 1u));
+            if ((word & (1u << lane)) && pos < 31)
+                out[i * 32 + 1 + pos] = start + 32 * k + lane;
+            count += __popc(word);
+        }
+        if (count >= 32) break;
     }
     if (lane == 0) out[i * 32] = count;
 }
