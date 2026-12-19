@@ -67,6 +67,26 @@ boards where both the native run and the single-threaded replay completed.
 It is null if no board passed both. A mismatch anywhere prevents all scores.
 This comparison leaves the campaign and independent quality checks untouched.
 
+### Timing the solver separately
+
+Use the same `rust-engine/examples/time_solve.rs` in both revisions. Build
+each example with its engine's release flags and features in a separate target
+directory. For instance, with `CARGO_TARGET_DIR` set for the current build,
+
+```sh
+cargo build --locked --offline --release --manifest-path rust-engine/Cargo.toml --example time_solve
+sample="$RESULTS/0-0-baseline"
+"$CARGO_TARGET_DIR/release/examples/time_solve" "$sample/request.json" "$sample/replay.json"
+```
+
+The timer covers board initialization and one single-threaded solve. Reading
+and decoding the input, hashing the request, encoding the result and checking
+it against the saved replay all happen outside the timer. A mismatch produces
+no timing. Alternate the two builds on the same samples. For a panel, divide
+the total expanded states by the sum of per-case median `solve_ns` converted
+to seconds. Keep the completion breakdown and report native wall time alongside
+this rate. The solver alone omits KiCad validation and publication.
+
 ### Public timing panels
 
 Generate the inputs once and pass each panel separately to the paired
