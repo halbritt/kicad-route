@@ -6432,6 +6432,15 @@ fn generated_via_needs_a_supported_layer_and_surface_copper_outside_its_bore() {
             routed
         );
         assert_eq!(target.touches_via(&via, &stack, &work).unwrap(), routed);
+        let bounds = TargetBounds::new(target, &stack, &work).unwrap();
+        let before = work.used();
+        assert_eq!(
+            bounds
+                .touches_via_span(&via, span_mask(0, 1), &work)
+                .unwrap(),
+            routed
+        );
+        assert_eq!(work.used() - before, 1);
     }
     // A small pad can lie wholly within the wall away from its midpoint.
     // Move it into the bore until less than its radius remains on copper.
@@ -6458,6 +6467,25 @@ fn generated_via_needs_a_supported_layer_and_surface_copper_outside_its_bore() {
     assert!(Copper::Pad(&compound)
         .touches_via(&via, &stack, &work)
         .unwrap());
+    let bounds = TargetBounds::new(Copper::Pad(&compound), &stack, &work).unwrap();
+    for d in [39, 40, 41] {
+        let mut probe = via.clone();
+        probe.diameter_nm = d;
+        for x in -50..=90 {
+            probe.at = [x, x / 6];
+            let expected = Copper::Pad(&compound)
+                .touches_via(&probe, &stack, &work)
+                .unwrap();
+            let before = work.used();
+            assert_eq!(
+                bounds
+                    .touches_via_span(&probe, span_mask(0, 1), &work)
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(work.used() - before, 2);
+        }
+    }
     let bore_stub = track(74, 1, [-2, 0], [2, 0], 4);
     assert!(!Copper::Track(&bore_stub)
         .touches_via(&via, &stack, &work)
@@ -6937,6 +6965,159 @@ fn rotated_surface_land_with_only_diagonal_exits_is_constrained() {
     assert_eq!(pad_escape_rank(&engine, &engine.input.pads[0]).unwrap(), 2);
 }
 
+// Independent per-target, per-layer reference for the prepared and summary bounds.
+#[allow(clippy::too_many_arguments)]
+fn reference_component_estimate(
+    p: Point,
+    layer_idx: usize,
+    stackup: &[String],
+    targets: &[TargetBounds<'_>],
+    rules: &EffectiveRules,
+    net: u32,
+    max_eff_width: i64,
+    minimum_step: u64,
+    via_cost: u64,
+    grid: i64,
+    disallow_smd_via_in_pad: bool,
+    work: &WorkBudget,
+) -> Result<u64, Failure> {
+    let l_name = &stackup[layer_idx];
+    let track_width = match rules.track_width_for(net, l_name) {
+        Ok(w) => Some(w),
+        Err(e) if e.status == Status::Unroutable => None,
+        Err(e) => return Err(e),
+    };
+    let eff_width = track_width.map_or(max_eff_width, |w| w.max(max_eff_width));
+    let my_bit = 1u32 << layer_idx;
+    let mut lower_bound: Option<u64> = None;
+    for target in targets {
+        work.charge(1)?;
+        let t_mask = target.mask;
+        let smd_no_via = disallow_smd_via_in_pad
+            && net != 0
+            && matches!(target.copper, Copper::Pad(pad) if pad.drill.is_none());
+        let d_via_bound = if smd_no_via {
+            let mut d_pad_track: Option<u64> = None;
+            for (t_idx, t_layer) in stackup.iter().enumerate() {
+                if (t_mask & (1u32 << t_idx)) == 0 {
+                    continue;
+                }
+                match rules.track_width_for(net, t_layer) {
+                    Ok(w_l) => {
+                        let d = target.contact_steps(p, w_l, grid);
+                        d_pad_track = Some(d_pad_track.map_or(d, |best| best.min(d)));
+                    }
+                    Err(e) if e.status == Status::Unroutable => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            d_pad_track.unwrap_or_else(|| target.contact_steps(p, eff_width, grid))
+        } else {
+            target.contact_steps(p, eff_width, grid)
+        };
+        let d_via_bound = d_via_bound.saturating_mul(minimum_step);
+        let steps = if let Some(width) = track_width {
+            if (t_mask & my_bit) != 0 {
+                let d_track = target
+                    .contact_steps(p, width, grid)
+                    .saturating_mul(minimum_step);
+                d_track.min(d_via_bound.saturating_add(via_cost))
+            } else {
+                d_via_bound.saturating_add(via_cost)
+            }
+        } else {
+            d_via_bound.saturating_add(via_cost)
+        };
+        lower_bound = Some(lower_bound.map_or(steps, |best| best.min(steps)));
+    }
+    lower_bound.ok_or_else(|| {
+        Failure::new(
+            Status::Unroutable,
+            "component join requires at least one target item",
+        )
+    })
+}
+
+#[test]
+fn prepared_component_estimate_preserves_widths_and_work_at_the_limit() {
+    use crate::rules::{DruConstraint, DruRule, DruSeverity};
+    let stack = ["F.Cu".to_string(), "In1.Cu".into(), "B.Cu".into()];
+    let base: Rules = serde_json::from_value(serde_json::json!({
+        "width_nm": 40, "grid_nm": 10, "clearance_nm": 2, "edge_clearance_nm": 1
+    }))
+    .unwrap();
+    let mut rules = EffectiveRules::from_uniform_rules(
+        base,
+        &[Net {
+            id: 1,
+            name: "tree".into(),
+        }],
+    );
+    for (layer, min_nm, max_nm) in [("In1.Cu", 2, Some(30)), ("B.Cu", 81, None)] {
+        rules.dru_rules.push(DruRule {
+            name: layer.into(),
+            layer: Some(layer.into()),
+            condition: None,
+            constraint: DruConstraint::TrackWidth { min_nm, max_nm },
+            severity: DruSeverity::Error,
+        });
+    }
+    let mut widths = [None; 32];
+    for (i, layer) in stack.iter().enumerate() {
+        widths[i] = rules.track_width_for(1, layer).ok();
+    }
+    assert_eq!(&widths[..3], &[Some(40), None, Some(81)]);
+    let mut a = pad(1, 1, [70, 80], Shape::Circle { radius_nm: 13 });
+    a.layers = stack.to_vec();
+    let mut b = pad(
+        2,
+        1,
+        [10, 300],
+        Shape::Rect {
+            half_size_nm: [15, 25],
+        },
+    );
+    b.layers = vec![stack[1].clone()];
+    let c = track(3, 1, [175, 250], [400, 17], 19);
+    let setup = WorkBudget::new(Limits::default());
+    let bounds = [Copper::Pad(&a), Copper::Pad(&b), Copper::Track(&c)]
+        .map(|target| TargetBounds::new(target, &stack, &setup).unwrap());
+    for layer in 0..stack.len() {
+        for forbid in [false, true] {
+            for x in (-100..500).step_by(7) {
+                let p = [x, 90 + x / 3];
+                for targets in [
+                    &bounds[..],
+                    &bounds[..1],
+                    &bounds[1..2],
+                    &bounds[2..],
+                    &bounds[..0],
+                ] {
+                    for max_work in 0..=targets.len() as u64 {
+                        let budget = || {
+                            WorkBudget::new(Limits {
+                                max_work,
+                                ..Limits::default()
+                            })
+                        };
+                        let reference = budget();
+                        let actual = budget();
+                        let old = reference_component_estimate(
+                            p, layer, &stack, targets, &rules, 1, 137, 3, 7, 10, forbid, &reference,
+                        )
+                        .map_err(|e| e.status);
+                        let new = component_estimate_multilayer(
+                            p, layer, &widths, targets, 1, 137, 3, 7, 10, forbid, &actual,
+                        )
+                        .map_err(|e| e.status);
+                        assert_eq!((new, actual.used()), (old, reference.used()));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn target_quadrant_summary_is_admissible_across_grid_and_layers() {
     let mut input: Input = serde_json::from_value(serde_json::json!({
@@ -6984,7 +7165,7 @@ fn target_quadrant_summary_is_admissible_across_grid_and_layers() {
     for l in 0..3usize {
         for gx in (0..=2000).step_by(200) {
             for gy in (0..=2000).step_by(200) {
-                let exact = component_estimate_multilayer(
+                let exact = reference_component_estimate(
                     [gx, gy],
                     l,
                     stackup,

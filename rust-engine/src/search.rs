@@ -1562,10 +1562,14 @@ fn search_component_path(
     } else {
         (0, 0)
     };
+    let mut track_widths = [None; 32];
     let mut max_net_track_width = 0i64;
-    for l_name in stackup {
+    for (layer, l_name) in stackup.iter().enumerate() {
         match engine.effective_rules.track_width_for(net, l_name) {
-            Ok(w) => max_net_track_width = max_net_track_width.max(w),
+            Ok(w) => {
+                track_widths[layer] = Some(w);
+                max_net_track_width = max_net_track_width.max(w);
+            }
             Err(e) if e.status == Status::Unroutable => {}
             Err(e) => return Err(e),
         }
@@ -1741,9 +1745,8 @@ fn search_component_path(
                 component_estimate_multilayer(
                     p,
                     layer_idx,
-                    stackup,
+                    &track_widths,
                     &goal_bounds,
-                    &engine.effective_rules,
                     net,
                     max_eff_width,
                     minimum_step,
@@ -2017,7 +2020,7 @@ fn search_component_path(
                         {
                             if zone.refillable {
                                 if (1u32 << layer_idx) & via_mask != 0
-                                    && goal.touches_via(&probe_via, stackup, &engine.work)?
+                                    && goal.touches_via_span(&probe_via, via_mask, &engine.work)?
                                     && landings
                                         .borrow_mut()
                                         .on_segment(poly, pv.at, pv.at, &engine.work)?
@@ -2029,7 +2032,7 @@ fn search_component_path(
                             }
                         }
                         if (goal.mask & via_mask) != 0
-                            && goal.touches_via(&probe_via, stackup, &engine.work)?
+                            && goal.touches_via_span(&probe_via, via_mask, &engine.work)?
                         {
                             return Ok(true);
                         }
@@ -2895,7 +2898,14 @@ fn target_escape_reachable(
                                             kind,
                                             locked: false,
                                         };
-                                        if target.touches_via(&probe_via, stackup, &engine.work)? {
+                                        if target.touches_via_span(
+                                            &probe_via,
+                                            span_mask(
+                                                pv.start_layer as usize,
+                                                pv.end_layer as usize,
+                                            ),
+                                            &engine.work,
+                                        )? {
                                             let vkey = (p, prev_l);
                                             if start_set.contains(&vkey) {
                                                 return Ok(true);
@@ -3290,9 +3300,8 @@ impl TargetQuadrantSummary {
 fn component_estimate_multilayer(
     p: Point,
     layer_idx: usize,
-    stackup: &[String],
+    widths: &[Option<i64>; 32],
     targets: &[TargetBounds<'_>],
-    rules: &EffectiveRules,
     net: u32,
     max_eff_width: i64,
     minimum_step: u64,
@@ -3301,61 +3310,57 @@ fn component_estimate_multilayer(
     disallow_smd_via_in_pad: bool,
     work: &WorkBudget,
 ) -> Result<u64, Failure> {
-    let l_name = &stackup[layer_idx];
-    let track_width = match rules.track_width_for(net, l_name) {
-        Ok(w) => Some(w),
-        Err(e) if e.status == Status::Unroutable => None,
-        Err(e) => return Err(e),
-    };
-    let eff_width = track_width.map_or(max_eff_width, |w| w.max(max_eff_width));
+    let track_width = widths[layer_idx];
     let my_bit = 1u32 << layer_idx;
-    let mut lower_bound: Option<u64> = None;
-    for target in targets {
-        work.charge(1)?;
-        let t_mask = target.mask;
-        let smd_no_via = disallow_smd_via_in_pad
-            && net != 0
-            && matches!(target.copper, Copper::Pad(pad) if pad.drill.is_none());
-        let d_via_bound = if smd_no_via {
-            let mut d_pad_track: Option<u64> = None;
-            for (t_idx, t_layer) in stackup.iter().enumerate() {
-                if (t_mask & (1u32 << t_idx)) == 0 {
-                    continue;
-                }
-                match rules.track_width_for(net, t_layer) {
-                    Ok(w_l) => {
-                        let d = target.contact_steps(p, w_l, grid);
-                        d_pad_track = Some(d_pad_track.map_or(d, |best| best.min(d)));
-                    }
-                    Err(e) if e.status == Status::Unroutable => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            d_pad_track.unwrap_or_else(|| target.contact_steps(p, eff_width, grid))
-        } else {
-            target.contact_steps(p, eff_width, grid)
-        };
-        let d_via_bound = d_via_bound.saturating_mul(minimum_step);
-        let steps = if let Some(width) = track_width {
-            if (t_mask & my_bit) != 0 {
-                let d_track = target
-                    .contact_steps(p, width, grid)
-                    .saturating_mul(minimum_step);
-                d_track.min(d_via_bound.saturating_add(via_cost))
-            } else {
-                d_via_bound.saturating_add(via_cost)
-            }
-        } else {
-            d_via_bound.saturating_add(via_cost)
-        };
-        lower_bound = Some(lower_bound.map_or(steps, |best| best.min(steps)));
-    }
-    lower_bound.ok_or_else(|| {
-        Failure::new(
+    // Width resolution was completed for every layer before search.
+    // The loop has no other charges or fallible operations.
+    work.charge_each(targets.len() as u64)?;
+    if targets.is_empty() {
+        return Err(Failure::new(
             Status::Unroutable,
             "component join requires at least one target item",
-        )
-    })
+        ));
+    }
+    let mut best = u64::MAX;
+    for target in targets {
+        let mut via_width = max_eff_width;
+        if disallow_smd_via_in_pad
+            && net != 0
+            && matches!(target.copper, Copper::Pad(pad) if pad.drill.is_none())
+        {
+            // All three bounds are nonincreasing in contact radius.
+            // The widest legal target-layer track gives their minimum.
+            let mut mask = target.mask;
+            let mut widest = None;
+            while mask != 0 {
+                let index = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                widest = widest.max(widths[index]);
+            }
+            via_width = widest.unwrap_or(max_eff_width);
+        }
+        let distance = |width| {
+            target
+                .contact_steps(p, width, grid)
+                .saturating_mul(minimum_step)
+        };
+        let via_steps = distance(via_width);
+        let mut steps = via_steps.saturating_add(via_cost);
+        if let Some(width) = track_width {
+            if target.mask & my_bit != 0 {
+                steps = if width == via_width {
+                    via_steps
+                } else {
+                    steps.min(distance(width))
+                };
+            }
+        }
+        best = best.min(steps);
+        if best == 0 {
+            break;
+        }
+    }
+    Ok(best)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4510,7 +4515,14 @@ fn seed_backward_a_star(
                                             kind,
                                             locked: false,
                                         };
-                                        if target.touches_via(&probe_via, stackup, &engine.work)? {
+                                        if target.touches_via_span(
+                                            &probe_via,
+                                            span_mask(
+                                                pv.start_layer as usize,
+                                                pv.end_layer as usize,
+                                            ),
+                                            &engine.work,
+                                        )? {
                                             let v_pen = match history {
                                                 Some(hist) if !hist.is_empty() => {
                                                     engine.work.charge(1)?;

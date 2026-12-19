@@ -115,7 +115,7 @@ impl<'a> Copper<'a> {
         }
     }
 
-    fn primitive_count(self) -> u64 {
+    pub(crate) fn primitive_count(self) -> u64 {
         match self {
             Self::Pad(p) => p.shape.parts().len() as u64,
             _ => 1,
@@ -275,7 +275,12 @@ impl<'a> Copper<'a> {
         if (self.layer_mask(stackup) & Copper::Via(via).layer_mask(stackup)) == 0 {
             return Ok(false);
         }
-        Ok(match self {
+        Ok(self.via_contact(via))
+    }
+
+    // Caller has charged the primitives and checked for a shared layer.
+    pub(crate) fn via_contact(self, via: &Via) -> bool {
+        match self {
             Self::Pad(p) => geometry::via_lands_on_pad(via, p),
             Self::Track(t) => geometry::via_anchored_on_track(via, t),
             Self::Graphic(g) => geometry::via_lands_on_graphic(via, g),
@@ -283,7 +288,7 @@ impl<'a> Copper<'a> {
             Self::ZoneFill { poly, .. } => {
                 geometry::via_lands_on_filled_polygon(via, &poly.outer, &poly.holes)
             }
-        })
+        }
     }
     /// First integer endpoint in the convex contact interval along an edge.
     /// A prefix capsule touches iff the edge has entered that interval, so the

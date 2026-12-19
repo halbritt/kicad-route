@@ -4,20 +4,6 @@ use crate::components::Copper;
 use crate::geometry;
 use crate::model::{Failure, Point};
 
-fn isqrt_u128(n: u128) -> u128 {
-    if n < 2 {
-        return n;
-    }
-    let mut x = 1u128 << ((128 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let next = (x + n / x) >> 1;
-        if next >= x {
-            return x;
-        }
-        x = next;
-    }
-}
-
 /// The supporting line of a slanted trace or oval. A cardinal grid step
 /// changes the signed cross product by at most grid * max(|dx|, |dy|).
 struct SlantedCapsule {
@@ -46,7 +32,7 @@ impl SlantedCapsule {
             return None;
         }
         let squared = delta.iter().map(|v| i128::from(*v).pow(2) as u128).sum();
-        let length = isqrt_u128(squared);
+        let length = u128::isqrt(squared);
         Some(Self {
             origin: start,
             delta,
@@ -73,6 +59,7 @@ pub(super) struct TargetBounds<'a> {
     pub(super) hi: Point,
     pub(super) mask: u32,
     slanted: Option<SlantedCapsule>,
+    circle_limit: std::sync::OnceLock<(i64, u64)>,
     fill_rows: std::sync::OnceLock<Box<geometry::PolygonRows>>,
 }
 
@@ -118,29 +105,34 @@ impl<'a> TargetBounds<'a> {
             hi,
             mask: copper.layer_mask(stackup),
             slanted,
+            circle_limit: Default::default(),
             fill_rows: Default::default(),
         })
     }
-    pub(super) fn touches_via(
+    pub(super) fn touches_via_span(
         &self,
         via: &crate::model::Via,
-        stackup: &[String],
+        mask: u32,
         work: &WorkBudget,
     ) -> Result<bool, Failure> {
+        work.charge(self.copper.primitive_count())?;
+        // Even a tangent contact needs intersecting closed envelopes.
+        // Round the via radius outward for odd diameters.
+        let r = (via.diameter_nm + 1) / 2;
+        if self.mask & mask == 0
+            || (0..2).any(|i| via.at[i] + r < self.lo[i] || via.at[i] - r > self.hi[i])
+        {
+            return Ok(false);
+        }
         if let Copper::ZoneFill { poly, .. } = self.copper {
             if poly.outer.len() >= 64 {
-                // Same primitive charge and layer guard as Copper::touches_via.
-                work.charge(1)?;
-                if self.mask & Copper::Via(via).layer_mask(stackup) == 0 {
-                    return Ok(false);
-                }
                 let rows = self
                     .fill_rows
                     .get_or_init(|| Box::new(geometry::PolygonRows::new(poly)));
                 return Ok(geometry::via_lands_on_indexed_fill(via, poly, rows));
             }
         }
-        self.copper.touches_via(via, stackup, work)
+        Ok(self.copper.via_contact(via))
     }
 
     /// Native center contact used by both fanout and coarse routing candidates.
@@ -225,15 +217,21 @@ impl<'a> TargetBounds<'a> {
             })
             .sum();
         if let Some((center, rad)) = circle {
-            let r_sum = u128::try_from(rad.max(0) + route_radius.max(0)).unwrap_or(0);
-            let l1_limit = isqrt_u128(2 * r_sum * r_sum);
-            let l1_dist = (p[0] - center[0]).abs() as u128 + (p[1] - center[1]).abs() as u128;
-            if l1_dist > l1_limit {
-                let gap = l1_dist - l1_limit;
-                let g = grid as u128;
-                let diag_steps = ((gap + g - 1) / g) as u64;
-                return aabb_steps.max(diag_steps);
-            }
+            // Boards with one trace width share the exact same radial
+            // bound for every expansion. Recompute for a different layer
+            // width instead of applying a possibly tighter bound there.
+            let compute = || {
+                let r = (rad.max(0) + route_radius) as u128;
+                (2 * r * r).isqrt() as u64
+            };
+            let &(radius, cached) = self.circle_limit.get_or_init(|| (route_radius, compute()));
+            let limit = if radius == route_radius {
+                cached
+            } else {
+                compute()
+            };
+            let distance = p[0].abs_diff(center[0]) + p[1].abs_diff(center[1]);
+            return aabb_steps.max(distance.saturating_sub(limit).div_ceil(grid as u64));
         }
         self.slanted.as_ref().map_or(aabb_steps, |line| {
             aabb_steps.max(line.steps(p, route_radius, grid))
@@ -247,6 +245,7 @@ pub(super) fn contact_steps(p: Point, target: Copper<'_>, width: i64, grid: i64)
     TargetBounds {
         copper: target,
         slanted: SlantedCapsule::for_copper(target),
+        circle_limit: Default::default(),
         fill_rows: Default::default(),
         lo,
         hi,

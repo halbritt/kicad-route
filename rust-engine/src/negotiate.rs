@@ -206,7 +206,10 @@ struct HistoryCheckpoint {
 pub struct CongestionHistory {
     #[cfg(feature = "congestion-experiment")]
     experiment: congestion_experiment::Experiment,
-    cells: BTreeMap<(u8, i64, i64), u64>,
+    // Queue expansion makes many point lookups, most of them misses.
+    // Range probes still need the same ordered keys and charge sequence.
+    cells: rustc_hash::FxHashMap<(u8, i64, i64), u64>,
+    ordered: BTreeSet<(u8, i64, i64)>,
     eviction_index: BTreeSet<(u64, u8, i64, i64)>,
     peak_cells: usize,
     evictions: u64,
@@ -228,7 +231,8 @@ impl CongestionHistory {
         Self {
             #[cfg(feature = "congestion-experiment")]
             experiment: congestion_experiment::Experiment::configured(),
-            cells: BTreeMap::new(),
+            cells: rustc_hash::FxHashMap::default(),
+            ordered: BTreeSet::new(),
             eviction_index: BTreeSet::new(),
             peak_cells: 0,
             evictions: 0,
@@ -254,7 +258,9 @@ impl CongestionHistory {
 
     #[cfg(test)]
     fn index_consistent(&self) -> bool {
-        self.cells.len() == self.eviction_index.len()
+        self.cells.len() == self.ordered.len()
+            && self.ordered.iter().all(|k| self.cells.contains_key(k))
+            && self.cells.len() == self.eviction_index.len()
             && self
                 .cells
                 .iter()
@@ -273,10 +279,12 @@ impl CongestionHistory {
     fn rollback(&mut self, ckpt: HistoryCheckpoint) {
         for (key, prev_opt) in ckpt.undo.into_iter().rev() {
             if let Some(cur_w) = self.cells.remove(&key) {
+                self.ordered.remove(&key);
                 let removed = self.eviction_index.remove(&(cur_w, key.0, key.1, key.2));
                 debug_assert!(removed);
             }
             if let Some(prev_w) = prev_opt {
+                self.ordered.insert(key);
                 self.cells.insert(key, prev_w);
                 self.eviction_index.insert((prev_w, key.0, key.1, key.2));
             }
@@ -318,13 +326,12 @@ impl CongestionHistory {
         let ys = ay.min(by)..=ay.max(by);
         let diagonal = a != b && a[0].abs_diff(b[0]) == a[1].abs_diff(b[1]);
         engine.charge_work(1)?;
-        for (&(_, x, y), &weight) in self
-            .cells
+        for &(_, x, y) in self
+            .ordered
             .range((layer, ax.min(bx), *ys.start())..=(layer, ax.max(bx), *ys.end()))
         {
             engine.charge_work(1)?;
-            #[cfg(feature = "congestion-experiment")]
-            let weight = self.experiment.effective((layer, x, y), weight);
+            let weight = self.effective_weight((layer, x, y));
             if weight == 0 || !ys.contains(&y) {
                 continue;
             }
@@ -472,6 +479,7 @@ impl CongestionHistory {
                 }
                 #[cfg(feature = "congestion-experiment")]
                 self.experiment.evict(evict_key);
+                self.ordered.remove(&evict_key);
                 let removed = self.cells.remove(&evict_key);
                 debug_assert_eq!(removed, Some(evict_w));
                 self.evictions = self.evictions.saturating_add(1);
@@ -485,6 +493,7 @@ impl CongestionHistory {
         }
         #[cfg(feature = "congestion-experiment")]
         self.experiment.increment(key, init_w);
+        self.ordered.insert(key);
         self.cells.insert(key, init_w);
         self.eviction_index.insert((init_w, key.0, key.1, key.2));
         self.peak_cells = self.peak_cells.max(self.cells.len());
