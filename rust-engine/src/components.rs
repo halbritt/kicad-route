@@ -257,7 +257,7 @@ impl<'a> Copper<'a> {
         Ok(self.route_contact_on_layer(route, pad_contact))
     }
 
-    fn route_contact_on_layer(self, route: &Track, pad_contact: PadContact) -> bool {
+    pub(crate) fn route_contact_on_layer(self, route: &Track, pad_contact: PadContact) -> bool {
         match self {
             Self::Pad(p) if pad_contact == PadContact::ClippedApproach => {
                 geometry::track_connects_pad(route, p)

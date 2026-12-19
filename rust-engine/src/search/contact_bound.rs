@@ -222,7 +222,10 @@ impl<'a> TargetBounds<'a> {
             // width instead of applying a possibly tighter bound there.
             let compute = || {
                 let r = (rad.max(0) + route_radius) as u128;
-                (2 * r * r).isqrt() as u64
+                let d = 2 * r * r;
+                u64::try_from(d)
+                    .map(u64::isqrt)
+                    .unwrap_or_else(|_| d.isqrt() as u64)
             };
             let &(radius, cached) = self.circle_limit.get_or_init(|| (route_radius, compute()));
             let limit = if radius == route_radius {

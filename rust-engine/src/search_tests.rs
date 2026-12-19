@@ -7082,11 +7082,32 @@ fn prepared_component_estimate_preserves_widths_and_work_at_the_limit() {
     let setup = WorkBudget::new(Limits::default());
     let bounds = [Copper::Pad(&a), Copper::Pad(&b), Copper::Track(&c)]
         .map(|target| TargetBounds::new(target, &stack, &setup).unwrap());
+    let more = (-5..=5)
+        .map(|i| {
+            let mut p = pad(
+                (6 + i) as u64,
+                1,
+                [i * 66, 2 * i * i + 30],
+                Shape::Circle {
+                    radius_nm: 4 + i * i,
+                },
+            );
+            p.layers = vec![stack[i.unsigned_abs() as usize % 3].clone()];
+            p
+        })
+        .collect::<Vec<_>>();
+    let many = more
+        .iter()
+        .map(Copper::Pad)
+        .chain([Copper::Track(&c), Copper::Pad(&a), Copper::Pad(&b)])
+        .map(|target| TargetBounds::new(target, &stack, &setup).unwrap())
+        .collect::<Vec<_>>();
     for layer in 0..stack.len() {
         for forbid in [false, true] {
             for x in (-100..500).step_by(7) {
                 let p = [x, 90 + x / 3];
                 for targets in [
+                    &many[..],
                     &bounds[..],
                     &bounds[..1],
                     &bounds[1..2],
@@ -7366,6 +7387,127 @@ fn component_neighbors_preserve_dfs_order_and_partial_pair_charges() {
                     "limit={limit} compound={composite} links={links:?}"
                 );
                 assert_eq!(a.used(), b.used());
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_origin_probes_match_full_copper_scans_at_every_work_boundary() {
+    use source_contacts::SourceContacts;
+    let layers = ["F.Cu".to_owned(), "In1.Cu".to_owned(), "B.Cu".to_owned()];
+    let mut plated = pad(1, 1, [10, 11], Shape::Circle { radius_nm: 7 });
+    plated.layers = vec![layers[0].clone(), layers[2].clone(), layers[1].clone()];
+    let mut compound = pad(
+        2,
+        1,
+        [67, 9],
+        Shape::Union {
+            shapes: vec![
+                Shape::Circle { radius_nm: 6 },
+                Shape::Rect {
+                    half_size_nm: [8, 3],
+                },
+            ],
+        },
+    );
+    compound.layers = vec![layers[2].clone()];
+    let oval = pad(
+        3,
+        1,
+        [32, 9],
+        Shape::Capsule {
+            start_nm: [28, 6],
+            end_nm: [36, 12],
+            width_nm: 5,
+        },
+    );
+    let offset = pad(
+        4,
+        1,
+        [45, 9],
+        Shape::BoxExact {
+            center_2x: [97, 19],
+            half_size_2x: [5, 11],
+            radius_2x: 3,
+        },
+    );
+    let via = Via {
+        id: id(5),
+        net: 1,
+        at: [-3, 9],
+        diameter_nm: 7,
+        drill_nm: 3,
+        start_layer: layers[1].clone(),
+        end_layer: layers[2].clone(),
+        kind: ViaKind::BlindBuried,
+        locked: true,
+    };
+    let slant = track(6, 1, [78, 2], [85, 17], 7);
+    let wire = track(7, 1, [34, 26], [60, 26], 11);
+    let narrow = pad(
+        8,
+        1,
+        [-14, 11],
+        Shape::Rect {
+            half_size_nm: [3, 4],
+        },
+    );
+    let source = [
+        Copper::Pad(&plated),
+        Copper::Pad(&compound),
+        Copper::Pad(&oval),
+        Copper::Via(&via),
+        Copper::Pad(&offset),
+        Copper::Track(&slant),
+        Copper::Track(&wire),
+        Copper::Pad(&narrow),
+    ];
+    let mut t = track(9, 1, [0, 0], [0, 0], 9);
+    let mut v = via.clone();
+    for max_search_entries in [0, source.len()] {
+        for layer in 0..layers.len() {
+            t.layer = layers[layer].clone();
+            for mode in [PadContact::ClippedApproach, PadContact::Landing] {
+                for max_work in (0..=20).chain([30, 1000]) {
+                    let limits = Limits {
+                        max_work,
+                        max_search_entries,
+                        ..Limits::default()
+                    };
+                    let work = WorkBudget::new(limits);
+                    let reference = WorkBudget::new(limits);
+                    let mut contacts = SourceContacts::new(&source, &layers, &work);
+                    for x in (-21..=95).rev() {
+                        t.start = [x, 10];
+                        t.end = t.start;
+                        v.at = t.start;
+                        let want = (|| {
+                            for c in source {
+                                if c.route_contact(&t, &layers, &reference, mode)? {
+                                    return Ok(true);
+                                }
+                            }
+                            Ok(false)
+                        })()
+                        .map_err(|e: Failure| e.status);
+                        let got = contacts.track(&t, layer, mode).map_err(|e| e.status);
+                        assert_eq!((got, work.used()), (want, reference.used()));
+                        let want = (|| {
+                            for c in source {
+                                if c.layer_mask(&layers) & (1 << layer) != 0
+                                    && c.touches_via(&v, &layers, &reference)?
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                            Ok(false)
+                        })()
+                        .map_err(|e: Failure| e.status);
+                        let got = contacts.via(&v, layer).map_err(|e| e.status);
+                        assert_eq!((got, work.used()), (want, reference.used()));
+                    }
+                }
             }
         }
     }

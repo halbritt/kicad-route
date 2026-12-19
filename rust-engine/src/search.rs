@@ -13,6 +13,7 @@ mod contact_bound;
 mod graphic_start;
 mod layer_crossing;
 mod monotone_trunk;
+mod source_contacts;
 pub(crate) use monotone_trunk::clear_span;
 mod octilinear_exit;
 mod octilinear_terminal;
@@ -1206,6 +1207,7 @@ fn component_starts(
     let mut via_seed_buf: Vec<(u8, PlacedViaKey, u64)> = Vec::new();
     let mut seed_blocked_vias: Vec<(u8, u8, bool)> = Vec::new();
     let mut pad_axes = None;
+    let mut contacts = source_contacts::SourceContacts::new(source, stackup, &engine.work);
     for interior_only in [false, true] {
         if interior_only && (!track_starts.is_empty() || !via_only_starts.is_empty()) {
             break;
@@ -1260,12 +1262,7 @@ fn component_starts(
                                 locked: false,
                                 layer: l_name.to_owned(),
                             };
-                            for s in source {
-                                if s.route_contact(&probe, stackup, &engine.work, pad_contact)? {
-                                    track_ok = true;
-                                    break;
-                                }
-                            }
+                            track_ok = contacts.track(&probe, l_idx, pad_contact)?;
                         }
                     }
                     let track_block_generated = !track_ok && engine.last_block_generated();
@@ -1318,13 +1315,9 @@ fn component_starts(
                                     kind,
                                     locked: false,
                                 };
-                                for s in source {
-                                    if (s.layer_mask(stackup) & (1u32 << l_idx)) != 0
-                                        && s.touches_via(&probe_via, stackup, &engine.work)?
-                                    {
-                                        via_ok = true;
-                                        break 'via_seed;
-                                    }
+                                if contacts.via(&probe_via, l_idx)? {
+                                    via_ok = true;
+                                    break 'via_seed;
                                 }
                             }
                         }
@@ -3334,7 +3327,20 @@ fn component_estimate_multilayer(
         ));
     }
     let mut best = u64::MAX;
+    let mut budget_nm = u64::MAX;
+    let prune = targets.len() >= 8 && minimum_step > 0;
+    let radius = (max_eff_width + 1) / 2;
     for target in targets {
+        if prune {
+            // Ignoring the layer change and inflating the envelope by
+            // the largest possible radius can only shorten the walk.
+            // Even an unrounded L1 distance must fit the remaining steps.
+            let gap =
+                |i: usize| ((target.lo[i] - p[i]).max(p[i] - target.hi[i]) - radius).max(0) as u64;
+            if gap(0) + gap(1) > budget_nm {
+                continue;
+            }
+        }
         let mut via_width = max_eff_width;
         if disallow_smd_via_in_pad
             && net != 0
@@ -3367,9 +3373,14 @@ fn component_estimate_multilayer(
                 };
             }
         }
-        best = best.min(steps);
-        if best == 0 {
-            break;
+        if steps < best {
+            best = steps;
+            if best == 0 {
+                break;
+            }
+            if prune {
+                budget_nm = ((best - 1) / minimum_step).saturating_mul(grid as u64);
+            }
         }
     }
     Ok(best)
