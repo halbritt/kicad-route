@@ -207,6 +207,14 @@ neighbors in input order. Dense rows go through the full CPU scan.
 The CPU index uses ordered bitsets when the batch and remaining budget
 justify building them. Both paths run the same exact copper tests.
 
+The warm GPU can also select branches for large pad forests. A single
+block grows a prefix of Prim's spanning forest over connected groups of
+pads, comparing squared distances and breaking ties in CPU order. The
+prefix covers the trial's expansion allowance and possible disconnected
+roots. Rust checks each proposed span and accounts for every inspection.
+Automatic dispatch requires 2,048 to 8,192 contacts, at least 64 planned
+steps and enough unused search storage. Other forests use the CPU.
+
 For large zoned boards, `KICAD_ROUTE_CUDA=prewarm` can overlap device
 initialization with KiCad's source refill during Rust export. This needs
 at least two threads. It still uses the ordinary batch thresholds.

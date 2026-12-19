@@ -1,9 +1,13 @@
 //! Route the unobstructed edges of a geometric spanning forest before asking
 //! the maze search to connect the remaining pad groups.
+#[cfg(feature = "cuda")]
+mod device;
+mod prim;
 use super::three_pad_branch::Length;
 use super::{allowed_track_layers, Copper, Engine, Failure, PathEdge, Point, TargetBounds};
 use crate::diff_pair::octilinear_elbow_paths;
 use crate::negotiate::{BlockedFrontier, TrialBudget};
+use prim::{Choice, Prim};
 
 // The distance to a point along an octilinear trace changes slope only on
 // its axial and diagonal projections. Emit exact integer centerline contacts.
@@ -151,20 +155,17 @@ pub(super) fn between(
     // Prim's algorithm gives each component at most one incoming span. A blocked
     // span leaves two independent copper islands for the ordinary search.
     let deadline = expanded.saturating_add(share).min(budget.current_limit);
-    let mut in_tree = vec![false; n];
-    let mut nearest = vec![None::<(u128, usize, usize, usize)>; n];
+    let mut forest = Prim::new(
+        &pins,
+        deadline - *expanded,
+        work.limits.max_search_entries - storage,
+    );
     let mut edges: Vec<(usize, PathEdge)> = Vec::new();
     let mut cluster: Vec<_> = (0..n).collect();
     let mut joins = 0;
     'tree: for _ in 0..n {
-        work.charge(n as u64)?;
-        let next = (0..n)
-            .filter(|&i| !in_tree[i])
-            .min_by_key(|&i| (nearest[i].is_none(), nearest[i], i));
-        let Some(i) = next else {
-            break;
-        };
-        if let Some((_, origin, source_pin, destination_pin)) = nearest[i] {
+        let Choice { group: i, edge } = forest.next(work)?;
+        if let Some((origin, source_pin, destination_pin)) = edge {
             let (a, mask, pad) = pins[i][destination_pin];
             let (b, layers, previous_pad) = pins[origin][source_pin];
             'span: for layer in 0..allowed.len() {
@@ -244,27 +245,7 @@ pub(super) fn between(
                 }
             }
         }
-        in_tree[i] = true;
-        work.charge(n as u64)?;
-        for (k, other) in pins.iter().enumerate() {
-            if in_tree[k] {
-                continue;
-            }
-            for (source_pin, &(a, mask, _)) in pins[i].iter().enumerate() {
-                work.charge(other.len() as u64)?;
-                for (destination_pin, &(b, layers, _)) in other.iter().enumerate() {
-                    if mask & layers == 0 {
-                        continue;
-                    }
-                    let distance = u128::from(a[0].abs_diff(b[0])).pow(2)
-                        + u128::from(a[1].abs_diff(b[1])).pow(2);
-                    let value = (distance, i, source_pin, destination_pin);
-                    if nearest[k].is_none_or(|old| value < old) {
-                        nearest[k] = Some(value);
-                    }
-                }
-            }
-        }
+        forest.advance(i, work)?;
     }
     if joins < 2 {
         return Ok(None);

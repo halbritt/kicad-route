@@ -113,3 +113,138 @@ extern "C" int route_contacts(const int32_t *host, unsigned n, unsigned short *o
     cudaStreamDestroy(stream);
     return status;
 }
+
+// Grow a forest over components containing one or more layer-constrained
+// contacts. Source indices follow (component, pin), destination ranks
+// follow (pin, component). Unreachable sites sort after every real edge.
+struct ForestPin {
+    int x, y;
+    unsigned layers, rank;
+};
+static_assert(sizeof(ForestPin) == 16 && sizeof(uint2) == 8);
+
+struct Choice {
+    unsigned long long distance;
+    unsigned origin, dest;
+};
+
+static __device__ __forceinline__ Choice least(Choice a, Choice b) {
+    if (b.distance != a.distance) return b.distance < a.distance ? b : a;
+    if (b.origin != a.origin) return b.origin < a.origin ? b : a;
+    return b.dest < a.dest ? b : a;
+}
+
+static __device__ __forceinline__ Choice warp_min(Choice best) {
+    for (int d = 16; d; d >>= 1) {
+        Choice other = {
+            __shfl_down_sync(~0u, best.distance, d),
+            __shfl_down_sync(~0u, best.origin, d),
+            __shfl_down_sync(~0u, best.dest, d)
+        };
+        best = least(best, other);
+    }
+    return best;
+}
+
+// One synchronized block per independent forest. A thread owns up to
+// N destinations and only updates them from the latest selected group.
+constexpr unsigned forest_threads = 512;
+template<unsigned N>
+static __global__ void __launch_bounds__(forest_threads)
+prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups,
+     unsigned steps, uint2 *order) {
+    constexpr Choice none{~0ull, ~0u, ~0u};
+    __shared__ Choice group[forest_threads / 32];
+    __shared__ uint2 range;
+    const unsigned tid = threadIdx.x;
+    Choice choices[N];
+    ForestPin sites[N];
+
+    #pragma unroll
+    for (unsigned k = 0; k < N; ++k) {
+        const unsigned j = tid + k * forest_threads;
+        sites[k] = pins[min(j, n - 1)];
+        choices[k] = none;
+        if (j < n) choices[k].dest = sites[k].rank;
+    }
+    if (tid == 0) {
+        order[0] = make_uint2(0, ~0u);
+        range = make_uint2(0, offsets[1]);
+    }
+    for (unsigned step = 1; step < steps; ++step) {
+        __syncthreads();
+        const auto src = range;
+        auto best = none;
+        #pragma unroll
+        for (unsigned k = 0; k < N; ++k) {
+            auto c = choices[k];
+            const auto p = sites[k];
+            const unsigned j = tid + k * forest_threads;
+            if (j >= src.x && j < src.y) c = none;
+            if (c.dest != ~0u) {
+                for (unsigned index = src.x; index < src.y; ++index) {
+                    const auto source = pins[index];
+                    if (source.layers & p.layers) {
+                        // Coordinates are within +/- 100,000,000 nm.
+                        const long long dx = p.x - source.x, dy = p.y - source.y;
+                        Choice alt{static_cast<unsigned long long>(dx * dx + dy * dy),
+                                   index, c.dest};
+                        c = least(c, alt);
+                    }
+                }
+            }
+            choices[k] = c;
+            best = least(best, c);
+        }
+        best = warp_min(best);
+        if (tid % 32 == 0) group[tid / 32] = best;
+        __syncthreads();
+        if (tid < 32) {
+            best = warp_min(tid < forest_threads / 32 ? group[tid] : none);
+            if (tid == 0) {
+                order[step] = make_uint2(best.dest, best.origin);
+                const unsigned g = best.dest % groups;
+                range = make_uint2(offsets[g], offsets[g + 1]);
+            }
+        }
+    }
+}
+
+extern "C" int route_forest(const ForestPin *host, const uint32_t *starts,
+                            unsigned n, unsigned groups, unsigned steps, uint32_t *output) {
+    if (!n || n > 8192 || !steps || steps > groups || groups > n) return cudaErrorInvalidValue;
+    cudaStream_t stream;
+    auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (status != cudaSuccess) return status;
+    uint2 *order = nullptr;
+    const unsigned bytes = steps * sizeof(uint2) + n * sizeof(ForestPin)
+                           + (groups + 1) * sizeof(unsigned);
+    status = cudaMalloc(&order, bytes);
+    if (status == cudaSuccess) {
+        auto *pins = reinterpret_cast<ForestPin*>(order + steps);
+        auto *offsets = reinterpret_cast<unsigned*>(pins + n);
+        status = cudaMemcpyAsync(pins, host, n * sizeof(ForestPin), cudaMemcpyHostToDevice, stream);
+        if (status == cudaSuccess)
+            status = cudaMemcpyAsync(offsets, starts, (groups + 1) * sizeof(unsigned),
+                                     cudaMemcpyHostToDevice, stream);
+        if (status == cudaSuccess) {
+            const auto launch = [&](auto kernel) {
+                kernel<<<1, forest_threads, 0, stream>>>(pins, offsets, n, groups, steps, order);
+                return cudaGetLastError();
+            };
+            if (n <= 512) status = launch(prim<1>);
+            else if (n <= 1024) status = launch(prim<2>);
+            else if (n <= 2048) status = launch(prim<4>);
+            else if (n <= 4096) status = launch(prim<8>);
+            else status = launch(prim<16>);
+        }
+        if (status == cudaSuccess)
+            status = cudaMemcpyAsync(output, order, steps * sizeof(uint2), cudaMemcpyDeviceToHost, stream);
+        const auto sync = cudaStreamSynchronize(stream);
+        const auto released = cudaFree(order);
+        if (status == cudaSuccess) status = sync;
+        if (status == cudaSuccess) status = released;
+    }
+    cudaStreamDestroy(stream);
+    return status;
+}
