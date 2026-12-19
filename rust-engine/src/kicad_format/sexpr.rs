@@ -161,8 +161,29 @@ pub fn unescape_sexpr_str(raw_inner: &str) -> Cow<'_, str> {
 /// Tokenize KiCad S-expressions, optionally skipping `# ... \n` comments (used in
 /// `.kicad_dru` and `fp-lib-table`, whereas `.kicad_pcb` treats `#` as an atom char).
 pub fn tokenize(text: &str, hash_comments: bool) -> Result<Vec<Token<'_>>, FormatError> {
-    let bytes = text.as_bytes();
     let mut tokens = Vec::new();
+    visit_tokens(text, hash_comments, |token| {
+        tokens.push(token);
+        Ok(())
+    })?;
+    Ok(tokens)
+}
+
+/// Consume tokens as they are scanned. On a structural error finish
+/// lexing without emitting any more tokens. As in tokenize followed by
+/// parsing, malformed string/escape errors take precedence.
+pub(super) fn visit_tokens<'a>(
+    text: &'a str,
+    hash_comments: bool,
+    mut visit: impl FnMut(Token<'a>) -> Result<(), FormatError>,
+) -> Result<(), FormatError> {
+    let mut result = Ok(());
+    let mut emit = |token| {
+        if result.is_ok() {
+            result = visit(token);
+        }
+    };
+    let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -177,7 +198,7 @@ pub fn tokenize(text: &str, hash_comments: bool) -> Result<Vec<Token<'_>>, Forma
             continue;
         }
         if b == b'(' {
-            tokens.push(Token {
+            emit(Token {
                 span: Span {
                     start: i,
                     end: i + 1,
@@ -188,7 +209,7 @@ pub fn tokenize(text: &str, hash_comments: bool) -> Result<Vec<Token<'_>>, Forma
             continue;
         }
         if b == b')' {
-            tokens.push(Token {
+            emit(Token {
                 span: Span {
                     start: i,
                     end: i + 1,
@@ -208,7 +229,7 @@ pub fn tokenize(text: &str, hash_comments: bool) -> Result<Vec<Token<'_>>, Forma
                 if ch == b'"' {
                     let inner_end = i;
                     i += 1;
-                    tokens.push(Token {
+                    emit(Token {
                         span: Span { start, end: i },
                         kind: TokenKind::Str(unescape_sexpr_str(&text[inner_start..inner_end])),
                     });
@@ -246,20 +267,19 @@ pub fn tokenize(text: &str, hash_comments: bool) -> Result<Vec<Token<'_>>, Forma
             }
             i += 1;
         }
-        tokens.push(Token {
+        emit(Token {
             span: Span { start, end: i },
             kind: TokenKind::Atom(&text[start..i]),
         });
     }
-    Ok(tokens)
+    result
 }
 
 pub fn parse_all(text: &str, hash_comments: bool) -> Result<Vec<SexprNode<'_>>, FormatError> {
-    let tokens = tokenize(text, hash_comments)?;
     let mut stack: Vec<(usize, Vec<SexprNode<'_>>)> = Vec::new();
     let mut top: Vec<SexprNode<'_>> = Vec::new();
 
-    for tok in tokens {
+    visit_tokens(text, hash_comments, |tok| {
         match tok.kind {
             TokenKind::LParen => {
                 if stack.len() >= MAX_SEXPR_DEPTH {
@@ -309,7 +329,8 @@ pub fn parse_all(text: &str, hash_comments: bool) -> Result<Vec<SexprNode<'_>>, 
                 }
             }
         }
-    }
+        Ok(())
+    })?;
 
     if !stack.is_empty() {
         return Err(FormatError::invalid("unbalanced native board expression"));

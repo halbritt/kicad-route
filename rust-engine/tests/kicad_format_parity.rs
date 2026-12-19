@@ -389,6 +389,44 @@ fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
 }
 
 #[test]
+fn streaming_parser_preserves_token_errors_and_escaped_pad_values() {
+    use kicad_route_engine::kicad_format::sexpr::{tokenize, MAX_SEXPR_DEPTH};
+
+    // The tokenizer used to finish before either consumer saw the
+    // unmatched ')' or invalid pad. A later lexical error still wins.
+    for prefix in [")", "(pad 1 smd (size 0 1))", "(pad 1 smd (padstack))"] {
+        for tail in ["\"unclosed", "\"bad\\"] {
+            let malformed = format!("{prefix} {tail}");
+            let err = tokenize(&malformed, false).unwrap_err();
+            assert_eq!(parse_single_root(&malformed, false).unwrap_err(), err);
+            assert_eq!(
+                validate_native_pad_scalars(malformed.as_bytes()).unwrap_err(),
+                err
+            );
+        }
+    }
+    let deep = "(".repeat(MAX_SEXPR_DEPTH + 1);
+    assert!(matches!(
+        parse_single_root(&deep, false),
+        Err(FormatError::Unsupported(_))
+    ));
+    let broken = format!("{deep}\"bad\\");
+    assert_eq!(
+        parse_single_root(&broken, false).unwrap_err(),
+        tokenize(&broken, false).unwrap_err()
+    );
+
+    let board = br#"(footprint "A\"B" ("pa\d" "P1" "thru_hole" circle
+        ("si\ze" "1" "1") (drill "oval" 0.3 0.4 (offset 0 -0.001))))"#;
+    validate_native_pad_scalars(board).unwrap();
+    let invalid = br#"(pad "1" smd rect ("si\ze" "0" "1"))"#;
+    assert!(matches!(
+        validate_native_pad_scalars(invalid),
+        Err(FormatError::Invalid(m)) if m.contains("pad dimensions")
+    ));
+}
+
+#[test]
 fn validate_native_pad_scalars_and_fallback_triggers() {
     assert!(validate_native_pad_scalars(
         br#"(kicad_pcb (property "note" "(pad x (size 0 1) (roundrect_rratio 9))"))"#

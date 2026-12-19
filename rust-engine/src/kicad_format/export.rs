@@ -2,7 +2,7 @@
 
 use super::{
     parse_decimal_scaled_i128, parse_mm_to_nm, parse_mm_to_nm_i128, parse_uuid_bytes,
-    sexpr::{parse_single_root, read_bounded_regular, tokenize, SexprNode, TokenKind},
+    sexpr::{parse_single_root, read_bounded_regular, visit_tokens, SexprNode, TokenKind},
     sidecars::resolve_sidecars,
     uuid_v5, FallbackReason, FormatError, ENGINE_MAX_NM, MAX_DOCUMENT_BYTES, UUID_NAMESPACE_OID,
     UUID_NAMESPACE_URL,
@@ -85,19 +85,18 @@ fn check_decimal_scalar(
 pub fn validate_native_pad_scalars(body: &[u8]) -> Result<(), FormatError> {
     let text = std::str::from_utf8(body)
         .map_err(|e| FormatError::invalid(format!("native board is not valid UTF-8: {e}")))?;
-    let tokens = tokenize(text, false)?;
-    #[derive(Clone)]
-    struct Frame {
-        head: Option<String>,
-        values: Vec<String>,
+    use std::borrow::Cow;
+    struct Frame<'a> {
+        head: Option<Cow<'a, str>>,
+        values: Vec<Cow<'a, str>>,
         in_pad_descendant: bool,
         in_pad_direct: bool,
         saw_size: bool,
         in_drill_direct: bool,
     }
-    let mut stack: Vec<Frame> = Vec::new();
-    for tok in tokens {
-        match tok.kind {
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    visit_tokens(text, false, |tok| {
+        let value = match tok.kind {
             TokenKind::LParen => {
                 let (in_pad_desc, in_pad_dir, in_drill_dir) = if let Some(top) = stack.last() {
                     let h = top.head.as_deref();
@@ -117,6 +116,7 @@ pub fn validate_native_pad_scalars(body: &[u8]) -> Result<(), FormatError> {
                     saw_size: false,
                     in_drill_direct: in_drill_dir,
                 });
+                return Ok(());
             }
             TokenKind::RParen => {
                 let frame = stack
@@ -128,15 +128,15 @@ pub fn validate_native_pad_scalars(body: &[u8]) -> Result<(), FormatError> {
                         .iter()
                         .rev()
                         .find(|f| f.head.as_deref() == Some("pad"))
-                        .and_then(|f| f.values.get(1).map(String::as_str));
-                    let drill_vals = if frame.values.first().map(String::as_str) == Some("oval") {
+                        .and_then(|f| f.values.get(1).map(AsRef::as_ref));
+                    let drill_vals = if frame.values.first().map(AsRef::as_ref) == Some("oval") {
                         &frame.values[1..]
                     } else {
                         &frame.values[..]
                     };
                     if drill_vals.is_empty() {
                         if pad_attrib == Some("smd") && frame.saw_size {
-                            continue;
+                            return Ok(());
                         }
                         if !matches!(pad_attrib, Some("thru_hole" | "np_thru_hole")) {
                             return Err(FormatError::unsupported(
@@ -165,7 +165,7 @@ pub fn validate_native_pad_scalars(body: &[u8]) -> Result<(), FormatError> {
                             "pad drill dimensions must be finite positive scalars <= 200 mm",
                         )?;
                     }
-                    continue;
+                    return Ok(());
                 }
                 if frame.in_pad_descendant && frame.in_drill_direct && head == "offset" {
                     if frame.values.len() != 2 {
@@ -188,7 +188,7 @@ pub fn validate_native_pad_scalars(body: &[u8]) -> Result<(), FormatError> {
                             parent.saw_size = true;
                         }
                     }
-                    continue;
+                    return Ok(());
                 }
                 if frame.in_pad_descendant && head == "padstack" {
                     return Err(FormatError::unsupported(
@@ -206,7 +206,7 @@ pub fn validate_native_pad_scalars(body: &[u8]) -> Result<(), FormatError> {
                     ));
                 }
                 if !frame.in_pad_direct || !matches!(head, "size" | "roundrect_rratio") {
-                    continue;
+                    return Ok(());
                 }
                 if head == "size" {
                     if frame.values.len() != 2 {
@@ -243,41 +243,27 @@ pub fn validate_native_pad_scalars(body: &[u8]) -> Result<(), FormatError> {
                         ));
                     }
                 }
+                return Ok(());
             }
-            TokenKind::Atom(s) => {
-                if let Some(top) = stack.last_mut() {
-                    if top.head.is_none() {
-                        top.head = Some(s.to_owned());
-                    } else if top.head.as_deref() == Some("pad")
-                        || (top.in_pad_direct
-                            && matches!(
-                                top.head.as_deref(),
-                                Some("size" | "roundrect_rratio" | "drill")
-                            ))
-                        || (top.in_drill_direct && top.head.as_deref() == Some("offset"))
-                    {
-                        top.values.push(s.to_owned());
-                    }
-                }
-            }
-            TokenKind::Str(s) => {
-                if let Some(top) = stack.last_mut() {
-                    if top.head.is_none() {
-                        top.head = Some(s.into_owned());
-                    } else if top.head.as_deref() == Some("pad")
-                        || (top.in_pad_direct
-                            && matches!(
-                                top.head.as_deref(),
-                                Some("size" | "roundrect_rratio" | "drill")
-                            ))
-                        || (top.in_drill_direct && top.head.as_deref() == Some("offset"))
-                    {
-                        top.values.push(s.into_owned());
-                    }
-                }
+            TokenKind::Atom(s) => Cow::Borrowed(s),
+            TokenKind::Str(s) => s,
+        };
+        if let Some(top) = stack.last_mut() {
+            if top.head.is_none() {
+                top.head = Some(value);
+            } else if top.head.as_deref() == Some("pad")
+                || (top.in_pad_direct
+                    && matches!(
+                        top.head.as_deref(),
+                        Some("size" | "roundrect_rratio" | "drill")
+                    ))
+                || (top.in_drill_direct && top.head.as_deref() == Some("offset"))
+            {
+                top.values.push(value);
             }
         }
-    }
+        Ok(())
+    })?;
     if !stack.is_empty() {
         return Err(FormatError::invalid("unbalanced native board expression"));
     }
