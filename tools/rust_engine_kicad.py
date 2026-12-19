@@ -2798,8 +2798,15 @@ class _PourTiles:
         return False
 
 
-def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) -> dict:
-    """Measure the fills, or just the contacts consumed by pad validation."""
+def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False,
+                        comparison_only=False, reference_pads=None) -> dict:
+    """Measure saved fills and pad contacts.
+
+    comparison_only retains just the evidence used by _compare_pour_facts.
+    Candidate measurements also take the reference pad records, since only
+    the reference determines which contacts and thermal spokes must survive.
+    Full reports still count every adjacency, including redundant connections.
+    """
     if board is None:
         board = pcbnew.LoadBoard(str(board_path))
     if board is None:
@@ -2942,6 +2949,7 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) 
     active = {(z.GetNetname(), layer) for z in zones for layer in z.GetLayerSet().CuStack()}
     active.update((t.GetNetname(), t.GetLayer()) for t in tracks)
     pad_shapes = {}
+    pads_on = defaultdict(list)
     for key, pad in pads.items():
         uf.find(('pad', key))
         net = pad.GetNetname()
@@ -2950,11 +2958,14 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) 
                 continue
             s = shape(pad, layer)
             pad_shapes[(key, layer)] = s
+            pads_on[(net, layer)].append((key, pad))
             for pid, p in polys_on(net, layer):
                 if p['_tiles'].touches(s):
                     p['pads'].append(key)
                     uf.union(('pad', key), ('poly', pid))
 
+    # Once two items are joined we can skip redundant intersections for
+    # connectivity alone. Track endpoints on pads still contribute spokes.
     via_shapes = []
     via_fill = set()
     for vi, v in enumerate(vias):
@@ -2967,6 +2978,8 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) 
             s = shape(v, layer)
             per_layer[layer] = s
             for pid, p in polys_on(net, layer):
+                if comparison_only and uf.find(('via', vi)) == uf.find(('poly', pid)):
+                    continue
                 if p['_tiles'].touches(s):
                     p['vias'] += 1
                     via_fill.add(vi)
@@ -3010,6 +3023,8 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) 
         if pieces:
             s = shape(tracks[ti], layer)
             for pid, p in pieces:
+                if comparison_only and uf.find(('track', ti)) == uf.find(('poly', pid)):
+                    continue
                 if p['_tiles'].touches(s):
                     p['tracks'] += 1
                     uf.union(('track', ti), ('poly', pid))
@@ -3019,6 +3034,8 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) 
                 if (kind, ident) in seen or (kind == 'track' and ident == ti):
                     continue
                 seen.add((kind, ident))
+                if comparison_only and kind != 'pad' and uf.find(('track', ti)) == uf.find((kind, ident)):
+                    continue
                 if kind == 'track':
                     _, _, opts, ow = track_data[ident]
                     tol2 = (max(w, ow) / 2) ** 2
@@ -3066,10 +3083,15 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) 
         net = z.GetNetname()
         zone_conn = z.GetPadConnection()
         for layer in z.GetLayerSet().CuStack():
-            for key, pad in pads.items():
-                rec_key = f'{key}@{lname(layer)}'
-                if pad.GetNetname() != net or (key, layer) not in pad_shapes or rec_key in pad_records:
+            layer_name = lname(layer)
+            for key, pad in pads_on.get((net, layer), ()):
+                rec_key = f'{key}@{layer_name}'
+                if rec_key in pad_records:
                     continue
+                if comparison_only and reference_pads is not None:
+                    ref = reference_pads.get(rec_key)
+                    if ref is None or ref['connection'] == 'none':
+                        continue
                 fp = pad.GetParentFootprint()
                 conn = pad.GetLocalZoneConnection()
                 if conn == pcbnew.ZONE_CONNECTION_INHERITED and fp is not None:
@@ -3088,6 +3110,16 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) 
                 rb = _pour_bounds(reach.BBox())
                 fill = local_fill(net, layer, rb) if (net, layer) in filled_layers else None
                 touches = fill is not None and overlap(ps, fill) > 0
+                if comparison_only:
+                    # The reference decides whether a thermal-spoke comparison
+                    # is required, even if the candidate's connection differs.
+                    record = {'connection': conn_names.get(conn, str(conn)),
+                              'touches_fill': touches,
+                              'in_main': uf.find(('pad', key)) == main_comp.get(net)}
+                    pad_records[rec_key] = record
+                    guard = record if reference_pads is None else reference_pads[rec_key]
+                    if guard['connection'] != 'thermal' or not guard['touches_fill'] or not touches:
+                        continue
                 spokes, solid, track_spokes = 0, False, 0
                 if fill is not None:
                     ring = shape(pad, layer, edge_band)
@@ -3101,6 +3133,9 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) 
                     inside = [ps.Contains(e) for e in ends]
                     if inside.count(True) == 1 and in_fill(net, layer, ends[inside.index(False)]):
                         track_spokes += 1
+                if comparison_only:
+                    record.update(spokes=spokes, solid=solid, track_spokes=track_spokes)
+                    continue
                 on_layer = [ti for ti, lyr in track_pads.get(key, []) if lyr == layer]
                 via_spokes = sum(
                     1 for vi in via_fill
@@ -3131,6 +3166,8 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False) 
                                      'polygons': 0, 'islands_off_main': 0})
         rec['polygons'] += 1
         rec['islands_off_main'] += 0 if p['in_main'] else 1
+    if comparison_only:
+        return {'min_resolved_spokes': min_resolved_spokes, 'pads': pad_records, 'layers': layers}
     return {
         'min_resolved_spokes': min_resolved_spokes,
         'zones': zones,
@@ -3182,8 +3219,8 @@ def _compare_pour_facts(ref: dict, cand: dict, *, area_loss_pct: float | None = 
         if r['in_main'] and not c['in_main']:
             failures.append({'kind': 'isolated_island', 'pad': key})
             continue
-        es_r, es_c = eff_spokes(r), eff_spokes(c)
-        if r['connection'] == 'thermal' and r['touches_fill'] and es_r >= minimum > es_c:
+        if (r['connection'] == 'thermal' and r['touches_fill']
+                and eff_spokes(r) >= minimum > eff_spokes(c)):
             failures.append({'kind': 'spokes_below_minimum', 'pad': key,
                              'spokes': [r['spokes'], c['spokes']], 'minimum': minimum})
     return not failures, failures
@@ -4039,10 +4076,11 @@ def pour_facts(before_board: Path, candidate_board: Path | None, *,
     if candidate_board is None and sys.stdin.buffer.read(1) != b'R':
         raise NativeValidationError('missing refilled reference signal')
     worker = candidate_board is None
-    def extract(board_path):
+    def extract(board_path, reference_pads=None):
         data = read_bounded(board_path)
         loaded = _load_saved_pour_board(board_path, data) if worker else None
-        return _extract_pour_facts(board_path, loaded, pad_checks_only=pour_area_loss is None)
+        return _extract_pour_facts(board_path, loaded, pad_checks_only=pour_area_loss is None,
+                                   comparison_only=True, reference_pads=reference_pads)
 
     ref_pour = extract(before_board)
     if candidate_board is None:
@@ -4052,7 +4090,7 @@ def pour_facts(before_board: Path, candidate_board: Path | None, *,
         if not raw_path or len(raw_path) > 65536 or b'\0' in raw_path:
             raise NativeValidationError('missing or invalid refilled candidate path')
         candidate_board = Path(os.fsdecode(raw_path))
-    cand_pour = extract(candidate_board)
+    cand_pour = extract(candidate_board, ref_pour['pads'])
     pour_ok, pour_failures = _compare_pour_facts(
         ref_pour, cand_pour, area_loss_pct=pour_area_loss, min_spokes=pour_min_spokes
     )

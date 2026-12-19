@@ -3030,6 +3030,56 @@ def test_pour_tiles_match_eager_clipping_at_shared_edges_and_corners():
         assert tiles.touches(probe) == (sum(areas) > 0)
 
 
+@pytest.mark.parametrize('loss', [
+    'spokes_below_minimum', 'isolated_island', 'lost_fill_contact', 'lost_pad_reach',
+])
+def test_comparison_pour_measurements_preserve_native_failures(tmp_path, loss):
+    from tests.e2e_rust_router.kicad_verify import BoardBuilder
+
+    def example(candidate):
+        b = BoardBuilder(copper_layers=2, seed=7812)
+        b.set_rect_outline(0, 0, 20_000_000, 10_000_000)
+        pos = (4_000_000, 5_000_000)
+        fp = b.add_footprint('J1', pos)
+        b.add_pad(fp, '1', 'GND', pos, shape=pcbnew.PAD_SHAPE_RECT)
+        if candidate and loss == 'lost_pad_reach':
+            return b
+        zone = b.add_zone('GND', [pcbnew.F_Cu], [
+            (1_000_000, 1_000_000), (19_000_000, 1_000_000),
+            (19_000_000, 9_000_000), (1_000_000, 9_000_000),
+        ])
+        # The reference thermal policy must still be checked if the
+        # candidate pad inherits a solid connection from its zone.
+        if candidate:
+            zone.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL)
+        rect = bridge._pour_rect_poly
+        fill = rect(2_000_000, 3_000_000, 6_000_000, 7_000_000)
+        if candidate and loss == 'spokes_below_minimum':
+            fill = rect(2_000_000, 4_900_000, 6_000_000, 5_100_000)
+        elif candidate:
+            far = rect(9_000_000, 2_000_000, 18_000_000, 8_000_000)
+            if loss == 'lost_fill_contact':
+                fill = far
+            else:
+                fill.BooleanAdd(far)
+        zone.SetFilledPolysList(pcbnew.F_Cu, fill)
+        zone.SetIsFilled(True)
+        return b
+
+    source, changed = example(False), example(True)
+    path = tmp_path / 'contact.kicad_pcb'
+    extract = bridge._extract_pour_facts
+    full = extract(path, source.board), extract(path, changed.board)
+    for area in (None, 0.0):
+        options = dict(comparison_only=True, pad_checks_only=area is None)
+        ref = extract(path, source.board, **options)
+        cand = extract(path, changed.board, reference_pads=ref['pads'], **options)
+        compare = dict(area_loss_pct=area, min_spokes=3)
+        expected = bridge._compare_pour_facts(*full, **compare)
+        assert loss in [f['kind'] for f in expected[1]]
+        assert bridge._compare_pour_facts(ref, cand, **compare) == expected
+
+
 def test_pour_contact_uses_tracks_on_layers_without_fills(tmp_path):
     from tests.e2e_rust_router.kicad_verify import BoardBuilder
 

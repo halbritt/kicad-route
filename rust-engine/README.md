@@ -77,8 +77,11 @@ wins. Custom rule probes keep the sequential repair path.
 
 For KiCad 10.0 boards saved by the CLI, the private pour worker can read
 the filled polygons through KiCad's S-expression reader. It loads the
-corresponding project settings and checks connectivity and spoke geometry
-on both boards. When no pour area limit applies, a net with one connected
+corresponding project settings and checks connectivity on both boards.
+The reference determines which thermal contacts require spoke measurements
+on both boards, even when the candidate changes a pad's connection type.
+Full diagnostic reports retain the complete pad measurements.
+When no pour area limit applies, a net with one connected
 island needs no area calculation to identify its main island. For multiple
 islands the worker measures their copper unions to choose the largest.
 An area limit always triggers the full comparison. Custom rules, an absent
