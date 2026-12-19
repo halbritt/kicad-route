@@ -20,6 +20,7 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 mod rounded;
+mod strokes;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
@@ -782,6 +783,8 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
     check_pcb_text_variables(root, None)?;
 
     let mut checked_arcs = false;
+    let mut remaining_strokes = strokes::MAX_STROKES;
+    let stroke_format = strokes::supported_version(root);
     for child in root.children() {
         let tag = child.head().unwrap_or("");
         match tag {
@@ -802,6 +805,14 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                             return Err(FormatError::unsupported(
                                 "knockout text graphics are not represented",
                             ));
+                        }
+                        if stroke_format {
+                            if let Some(remaining) = strokes::Label::parse(child)
+                                .and_then(|label| remaining_strokes.checked_sub(label.count))
+                            {
+                                remaining_strokes = remaining;
+                                continue;
+                            }
                         }
                         return Err(FormatError::fallback(
                             FallbackReason::CopperOrMaskText,
@@ -4731,6 +4742,25 @@ pub(crate) fn export_with_original(
     // Board graphics (gr_line, gr_arc, gr_circle, gr_rect, gr_poly + non-shape checks)
     for gr in root.children() {
         let tag = gr.head().unwrap_or("");
+        if tag == "gr_text" && !node_is_hidden_text(gr) {
+            if let Some(layer) = node_layer_name(gr).filter(|l| is_copper_layer_name(l)) {
+                if !layers.cu_set.contains(layer) {
+                    return Err(FormatError::unsupported(
+                        "board copper on disabled layer is not represented",
+                    ));
+                }
+                let shapes = strokes::Label::parse(gr)
+                    .and_then(strokes::Label::render)
+                    .ok_or_else(|| {
+                        FormatError::fallback(
+                            FallbackReason::CopperOrMaskText,
+                            "unsupported copper label",
+                        )
+                    })?;
+                graphics.extend(shapes);
+            }
+            continue;
+        }
         if !matches!(
             tag,
             "gr_line"

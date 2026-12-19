@@ -123,13 +123,28 @@ bridge (`kicad_format`) for `export` and `apply` directly, running `before`,
 `--threads` is 2 or more (`--threads <N|auto>`, or `AGENT_EE_ROUTER_THREADS`).
 The Rust exporter recognizes rectangular outlines with four tangent
 quarter-circle corners when it can reproduce KiCad's center grid and
-tessellation. Boards with C++-only export constructs (visible copper/mask text,
+tessellation. Boards with C++-only export constructs (unsupported copper or mask text,
 legacy `(module ...)` footprints, or unsupported `Edge.Cuts`) fall back to
 `tools/rust_engine_kicad.py export` only (`export_backend: "python"`), while
 `apply` still executes in Rust (`apply_backend: "rust"`). `--bridge-mode rust`
 rejects fallback-only exports with exit 2 (`unsupported`), and
 `--bridge-mode python` (or non-stock `--native-bridge` scripts) delegates to the
 Python bridge.
+
+For boards with simple copper labels, set `KICAD_ROUTE_STROKE_FONT` to a local
+copy of KiCad 10.0.9's [common/newstroke_font.cpp](https://gitlab.com/kicad/code/kicad/-/raw/10.0.9/common/newstroke_font.cpp).
+This optional Rust exporter verifies the file's SHA-256 before reading its
+Basic Latin glyphs. It uses the same file for the life of the process. The
+router does not bundle or download KiCad font data.
+
+On board format `20260206`, Rust can then render centered board-level
+`gr_text` on copper, including mirrored and multiline labels at quarter
+turns. Use the default stroke font, letters, digits, spaces and simple
+punctuation. The exporter limits each label to 128 bytes and the board to
+65,536 text segments. For other styles, footprint text, mask text, or a
+missing or different font file, the usual bridge selection applies. Check
+`export_backend` in the operation report to see which path ran. The native
+DRC and refill checks still run.
 
 For copper zones, the Rust path keeps the source DRC and refilled board from
 export. If the stock bridge needs Python before that check, a second thread
