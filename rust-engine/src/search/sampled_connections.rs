@@ -8,6 +8,7 @@ mod displaced;
 pub(crate) mod drill_grid;
 mod elastic;
 mod launch;
+mod minima;
 mod predicted_fill;
 use super::{Copper, Engine, Failure, PathEdge, PlacedViaKey, Point, ViaKind};
 use crate::model::Status;
@@ -253,11 +254,21 @@ pub(super) fn nearest_components(
     groups: &[BTreeSet<(Point, u8)>],
     grid: u64,
     work: &crate::budget::WorkBudget,
-    _comparisons: u64,
+    comparisons: u64,
 ) -> Result<Vec<Option<Minimum>>, Failure> {
     #[cfg(feature = "cuda")]
-    if let Some(minima) = device::accelerate(groups, grid, work, _comparisons) {
-        if !work.try_replay(_comparisons) {
+    let force = crate::cuda::use_device(false);
+    #[cfg(not(feature = "cuda"))]
+    let force = false;
+    if comparisons == 0 || (comparisons < 4096 && !force) {
+        return scalar_minima(groups, grid, work);
+    }
+    let Some(packed) = minima::Packed::new(groups, work) else {
+        return scalar_minima(groups, grid, work);
+    };
+    #[cfg(feature = "cuda")]
+    if let Some(minima) = device::accelerate(&packed, groups.len(), grid, work) {
+        if !work.try_replay(comparisons) {
             // Reproduce the CPU's charge boundaries for polling and exhaustion.
             for (i, x) in groups.iter().enumerate() {
                 for y in groups.iter().skip(i + 1) {
@@ -272,7 +283,7 @@ pub(super) fn nearest_components(
         }
         return Ok(minima);
     }
-    scalar_minima(groups, grid, work)
+    packed.cpu(groups, grid, work, comparisons)
 }
 
 fn scalar_minima(

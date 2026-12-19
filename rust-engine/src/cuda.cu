@@ -6,7 +6,7 @@
 
 struct Terminal {
     int x, y;
-    unsigned group, layer;
+    unsigned group, layers;
 };
 static_assert(sizeof(Terminal) == 16);
 
@@ -21,7 +21,7 @@ static __global__ void nearest(const Terminal *points, unsigned n, unsigned grid
         const Terminal q = points[j];
         if (q.group == p.group) continue;
         const unsigned dx = abs(p.x - q.x), dy = abs(p.y - q.y);
-        const unsigned cost = max(dx, dy) + min(dx, dy) / 2 + (p.layer != q.layer ? grid : 0);
+        const unsigned cost = max(dx, dy) + min(dx, dy) / 2 + ((p.layers & q.layers) == 0 ? grid : 0);
         const auto key = (static_cast<unsigned long long>(cost) << 32) | j;
         best = min(best, key);
     }

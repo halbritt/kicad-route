@@ -231,8 +231,11 @@ cargo test --manifest-path rust-engine/Cargo.toml --locked --offline --release \
   --features cuda --lib device_ -- --ignored --nocapture
 ```
 
-Large sampled component searches can compute nearest terminal pairs on
-the GPU. The kernel uses integer coordinates and deterministic tie breaks.
+For large sampled searches, the CPU and GPU combine all layers at one
+coordinate on one copper island into a bit mask. Intersecting masks avoid
+the layer-change penalty. The work budget still counts every original
+pair of terminals. GPU dispatch uses the reduced pair count. The kernel
+uses integer coordinates and deterministic tie breaks.
 Rust retains the work accounting, exact contact checks and route selection.
 Small batches, unsupported inputs and device failures use the CPU. The
 first dispatch has to cover the cost of initializing a CUDA context, so
