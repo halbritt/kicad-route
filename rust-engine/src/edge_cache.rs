@@ -165,6 +165,51 @@ mod tests {
     use crate::state::CopperStore;
 
     #[test]
+    fn via_replay_checks_span_kind_generation_and_control_boundaries() {
+        use crate::budget::RouteControl;
+        use std::time::{Duration, Instant};
+        let mut cache = EdgeCache::default();
+        let blocked = Cell::new(false);
+        let work = WorkBudget::new(Limits::default());
+        let at = [11, -53];
+        let calc = |c: &EdgeCache, span, kind, value| {
+            c.via(4, at, span, kind, &work, &blocked, || {
+                work.charge(5)?;
+                Ok(value)
+            })
+            .unwrap()
+        };
+        let dims = Some((7, 3));
+        assert_eq!(calc(&cache, (0, 1), ViaKind::Micro, dims), dims);
+        assert_eq!(calc(&cache, (0, 1), ViaKind::Micro, None), dims);
+        assert_eq!(work.used(), 10);
+        assert_eq!(calc(&cache, (0, 1), ViaKind::BlindBuried, None), None);
+        assert_eq!(calc(&cache, (1, 2), ViaKind::BlindBuried, dims), dims);
+        cache.invalidate();
+        assert_eq!(calc(&cache, (1, 2), ViaKind::BlindBuried, None), None);
+        let control = RouteControl {
+            deadline: Instant::now() + Duration::from_secs(60),
+            cancelled: || true,
+        };
+        let cancelling = WorkBudget::with_control(Limits::default(), Some(control));
+        let err = cache
+            .via(
+                4,
+                at,
+                (1, 2),
+                ViaKind::BlindBuried,
+                &cancelling,
+                &blocked,
+                || {
+                    cancelling.charge(5)?;
+                    Ok(dims)
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.status, Status::Cancelled);
+    }
+
+    #[test]
     fn reverse_edge_replays_cost_and_blocker_but_partial_budget_runs_original_charges() {
         let work = WorkBudget::new(Limits {
             max_work: 12,

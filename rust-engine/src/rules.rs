@@ -7,6 +7,9 @@ use crate::model::{Failure, Input, Net, Rules, Status, MAX_NM};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod prepared;
+pub(crate) use prepared::PreparedRules;
+
 const MAX_NFA_STATES: usize = 1024;
 const MAX_REGEX_LEN: usize = 1024;
 const MAX_DRU_EXPR_DEPTH: usize = 64;

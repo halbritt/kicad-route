@@ -74,11 +74,50 @@ pub(super) fn point_in_ring<const SCALE: i64>(p: Point, ring: &[Point]) -> bool 
 }
 
 struct RingRows {
-    bottom: i64,
-    top: i64,
+    lo: Point,
+    hi: Point,
+    interior: [Point; 2],
     step: i64,
     rows: Vec<Vec<u32>>,
     long: Vec<u32>,
+}
+
+// An open rectangle around the midpoint can often certify almost the
+// whole board. Keep every edge's bounding box outside it, cutting the
+// side that leaves the larger fraction of the original span. One parity
+// test then suffices for every point strictly inside the rectangle.
+fn interior(ring: &[Point], lo: Point, hi: Point) -> [Point; 2] {
+    const EMPTY: [Point; 2] = [[0; 2]; 2];
+    if ring.len() < 3 {
+        return EMPTY;
+    }
+    let mid = [lo[0].midpoint(hi[0]), lo[1].midpoint(hi[1])];
+    let mut inside = [lo, hi];
+    let mut a = ring[ring.len() - 1];
+    for &b in ring {
+        let boundary = |k: usize| mid[k].clamp(a[k].min(b[k]), a[k].max(b[k]));
+        let x = mid[0].abs_diff(boundary(0));
+        let y = mid[1].abs_diff(boundary(1));
+        if x == 0 && y == 0 {
+            return EMPTY;
+        }
+        let k = usize::from(
+            u128::from(x) * u128::from(hi[1].abs_diff(lo[1]))
+                < u128::from(y) * u128::from(hi[0].abs_diff(lo[0])),
+        );
+        let cut = boundary(k);
+        if cut < mid[k] {
+            inside[0][k] = inside[0][k].max(cut);
+        } else {
+            inside[1][k] = inside[1][k].min(cut);
+        }
+        a = b;
+    }
+    if point_in_ring::<1>(mid, ring) {
+        inside
+    } else {
+        EMPTY
+    }
 }
 
 impl RingRows {
@@ -91,8 +130,9 @@ impl RingRows {
             (hi[1] - lo[1]) / n as i64 + 1
         };
         let mut index = Self {
-            bottom: lo[1],
-            top: hi[1],
+            lo,
+            hi,
+            interior: interior(ring, lo, hi),
             step,
             rows: vec![Vec::new(); n],
             long: Vec::new(),
@@ -114,11 +154,18 @@ impl RingRows {
     }
 
     fn row(&self, y: i64) -> usize {
-        ((y - self.bottom) / self.step) as usize
+        ((y - self.lo[1]) / self.step) as usize
     }
 
+    #[inline]
     fn location(&self, p: Point, ring: &[Point]) -> Location {
-        if p[1] < self.bottom || p[1] > self.top || ring.len() < 3 {
+        let [a, b] = self.interior;
+        if (p[0] > a[0]) & (p[1] > a[1]) & (p[0] < b[0]) & (p[1] < b[1]) {
+            return Location::Inside;
+        }
+        if (p[0] < self.lo[0]) | (p[0] > self.hi[0]) | (p[1] < self.lo[1]) | (p[1] > self.hi[1])
+            || ring.len() < 3
+        {
             return Location::Outside;
         }
         let edges = self.rows[self.row(p[1])]
@@ -179,6 +226,53 @@ mod tests {
         point_in_polygon_with_holes, via_lands_on_filled_polygon, via_lands_on_indexed_fill,
     };
     use crate::model::{Via, ViaKind};
+
+    #[test]
+    fn interior_never_hides_a_boundary_or_a_notch() {
+        for ring in [
+            vec![[-18, -17], [18, -17], [18, 17], [-18, 17]],
+            vec![[0, -17], [18, 0], [0, 17], [-18, 0]],
+            vec![
+                [-18, -17],
+                [18, -17],
+                [18, 17],
+                [3, 17],
+                [2, -14],
+                [-4, -14],
+                [-5, 17],
+                [-18, 17],
+            ],
+            vec![
+                [-18, -17],
+                [18, -17],
+                [18, 17],
+                [9, 17],
+                [9, -9],
+                [7, -10],
+                [7, 17],
+                [-18, 17],
+            ],
+            vec![[-17, -17], [18, 18], [-17, 18]],
+            vec![[0, 0], [1, 0], [1, 1], [0, 1]],
+            vec![],
+        ] {
+            let index = RingRows::new(&ring);
+            for x in -20..=20 {
+                for y in -20..=20 {
+                    let expected = locate(
+                        [x, y],
+                        ring.iter()
+                            .copied()
+                            .zip(ring.iter().copied().cycle().skip(1)),
+                    );
+                    assert!(
+                        index.location([x, y], &ring) == expected,
+                        "{ring:?} at {x} {y}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn indexed_outline_and_drilled_land_keep_opposite_hole_rim_semantics() {
