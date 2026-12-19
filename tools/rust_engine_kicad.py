@@ -3972,6 +3972,47 @@ def measure_layer_policy(source, candidate, area_loss, reference):
         return result
 
 
+def _load_saved_pour_board(path: Path, data: bytes):
+    """Load KiCad 10's just-saved fills in the private pour worker.
+
+    The general scripting loader builds a connectivity graph and initializes
+    the editor's rule engine. Here the CLI has already run DRC, the fill
+    polygons are serialized, and the worker builds its own contact graph.
+    A removed annulus can depend on KiCad connectivity. Leave those boards,
+    custom rules and unknown formats to the general loader.
+    """
+    project = path.with_suffix('.kicad_pro').absolute()
+    if (not data.startswith(b'(kicad_pcb\n')
+            or b'(generator_version "10.0")' not in data[:256]
+            or not project.is_file() or path.with_suffix('.kicad_dru').exists()):
+        return None
+    try:
+        if pcbnew.GetMajorMinorVersion() != '10.0':
+            return None
+        manager = pcbnew.GetSettingsManager()
+        if manager.GetProject(str(project)) is not None:
+            return None
+        reader = pcbnew.PCB_IO_KICAD_SEXPR()
+        board = reader.LoadBoard(str(path), None)
+        keep = pcbnew.UNCONNECTED_LAYER_MODE_KEEP_ALL
+        if (board is None or any(p.GetUnconnectedLayerMode() != keep for p in board.GetPads())
+                or any(isinstance(v, pcbnew.PCB_VIA) and v.Padstack().UnconnectedLayerMode() != keep
+                       for v in board.GetTracks())):
+            return None
+        if not manager.LoadProject(str(project), False):
+            return None
+        context = manager.GetProject(str(project))
+        if context is None:
+            return None
+        # SetProject reads BOARD_DESIGN_SETTINGS, including m_MaxError.
+        board.SetProject(context)
+        board.BuildListOfNets()
+        board.SynchronizeNetsAndNetClasses(True)
+        return board
+    except (AttributeError, TypeError, RuntimeError):
+        return None
+
+
 def pour_facts(before_board: Path, candidate_board: Path | None, *,
                pour_area_loss: float | None = None,
                pour_min_spokes: int | None = None) -> dict:
@@ -3982,8 +4023,13 @@ def pour_facts(before_board: Path, candidate_board: Path | None, *,
         raise ValueError('pour min spokes must be an integer in 0..=16')
     if candidate_board is None and sys.stdin.buffer.read(1) != b'R':
         raise NativeValidationError('missing refilled reference signal')
-    read_bounded(before_board)
-    ref_pour = _extract_pour_facts(before_board)
+    worker = candidate_board is None
+    def extract(board_path):
+        data = read_bounded(board_path)
+        loaded = _load_saved_pour_board(board_path, data) if worker else None
+        return _extract_pour_facts(board_path) if loaded is None else _extract_pour_facts(board_path, loaded)
+
+    ref_pour = extract(before_board)
     if candidate_board is None:
         # The Rust parent releases the selected saved candidate after DRC.
         # It sends a path only, never precomputed validation or facts.
@@ -3991,8 +4037,7 @@ def pour_facts(before_board: Path, candidate_board: Path | None, *,
         if not raw_path or len(raw_path) > 65536 or b'\0' in raw_path:
             raise NativeValidationError('missing or invalid refilled candidate path')
         candidate_board = Path(os.fsdecode(raw_path))
-    read_bounded(candidate_board)
-    cand_pour = _extract_pour_facts(candidate_board)
+    cand_pour = extract(candidate_board)
     pour_ok, pour_failures = _compare_pour_facts(
         ref_pour, cand_pour, area_loss_pct=pour_area_loss, min_spokes=pour_min_spokes
     )

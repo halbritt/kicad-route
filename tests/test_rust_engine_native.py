@@ -5905,6 +5905,53 @@ def test_pour_worker_rejects_incomplete_parent_input(tmp_path, monkeypatch, payl
         assert extract.call_count == int(payload.startswith(b'R'))
 
 
+@pytest.mark.skipif(getattr(pcbnew, 'GetMajorMinorVersion', lambda: '')() != '10.0',
+                    reason='KiCad 10 saved-board reader')
+@pytest.mark.parametrize('removed', [None, 'pad', 'via'])
+def test_saved_pour_reader_preserves_project_geometry_and_annuli(tmp_path, removed):
+    from tests.e2e_rust_router.kicad_verify import BoardBuilder
+
+    b = BoardBuilder(copper_layers=4, seed=7093)
+    b.set_rect_outline(0, 0, 20_000_000, 10_000_000)
+    b.set_project_rules({'max_error': 0.01})
+    pos = (5_000_000, 5_000_000)
+    fp = b.add_footprint('J1', pos)
+    pad = b.add_pad(fp, '1', 'GND', pos, attrib=pcbnew.PAD_ATTRIB_PTH,
+                    drill_size_nm=(400000, 400000))
+    via = b.add_via('GND', (8_000_000, 5_000_000), 600000, 300000)
+    if removed:
+        (pad if removed == 'pad' else via).SetRemoveUnconnected(True)
+    zone = b.add_zone('GND', [pcbnew.F_Cu], [(1000000, 1000000), (11000000, 1000000),
+                                             (11000000, 9000000), (1000000, 9000000)])
+    zone.SetFilledPolysList(pcbnew.F_Cu, bridge._pour_rect_poly(1000000, 1000000, 11000000, 9000000))
+    zone.SetIsFilled(True)
+    bundle = b.save(tmp_path / 'worker')
+    path = bundle.pcb_path
+    data = path.read_bytes()
+    # A custom rule file or unsupported writer leaves the standard loader in charge.
+    dru = path.with_suffix('.kicad_dru')
+    dru.write_text('(version 1)\n')
+    assert bridge._load_saved_pour_board(path, data) is None
+    dru.unlink()
+    assert bridge._load_saved_pour_board(path, b'(kicad_pcb)') is None
+    fast = bridge._load_saved_pour_board(path, data)
+    if removed:
+        assert fast is None
+        return
+    assert fast is not None
+    assert bridge._load_saved_pour_board(path, data) is None
+    control = tmp_path / 'control' / path.name
+    shutil.copytree(path.parent, control.parent)
+    loaded = pcbnew.LoadBoard(str(control))
+    assert fast.GetDesignSettings().m_MaxError == loaded.GetDesignSettings().m_MaxError == 10000
+    actual = bridge._extract_pour_facts(path, fast)
+    expected = bridge._extract_pour_facts(control, loaded)
+    assert actual['layers']['GND@F.Cu']['area_twice_nm2'] > 0
+    for facts in [actual, expected]:
+        facts['zones'] = [bridge.item_id(z) for z in facts['zones']]
+    assert actual == expected
+
+
 def test_pour_facts_cli_and_zoned_route_native(native_board, guarded_cli, tmp_path):
     run, audit_log = guarded_cli
     engine = _built_rust_engine(run)

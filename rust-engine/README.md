@@ -54,6 +54,13 @@ during search. This requires at least two threads. The source and candidate
 still pass through KiCad. Use the operation's total elapsed time when
 comparing runs because individual phases can overlap.
 
+For KiCad 10.0 boards saved by the CLI, the private pour worker can read
+the filled polygons through KiCad's S-expression reader. It loads the
+corresponding project settings and computes the full area, connectivity and
+spoke comparison on both boards. Custom rules, an absent or already loaded
+project, and any pad or via that may lose an unused annulus select the
+general board loader. Both modes use the original KiCad CLI DRC reports.
+
 When measured routing finishes with a verified refill, Rust can reuse
 that KiCad report and saved board for the first publication attempt.
 It serializes the complete plan again and requires identical draft bytes,
