@@ -268,19 +268,7 @@ pub(super) fn nearest_components(
     };
     #[cfg(feature = "cuda")]
     if let Some(minima) = device::accelerate(&packed, groups.len(), grid, work) {
-        if !work.try_replay(comparisons) {
-            // Reproduce the CPU's charge boundaries for polling and exhaustion.
-            for (i, x) in groups.iter().enumerate() {
-                for y in groups.iter().skip(i + 1) {
-                    let units = y.len() as u64;
-                    if !work.try_replay(units * x.len() as u64) {
-                        for _ in x {
-                            work.charge(units)?;
-                        }
-                    }
-                }
-            }
-        }
+        packed.charge_pairs(work, comparisons)?;
         return Ok(minima);
     }
     packed.cpu(groups, grid, work, comparisons)

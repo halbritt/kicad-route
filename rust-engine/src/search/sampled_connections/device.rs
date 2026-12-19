@@ -18,12 +18,20 @@ pub(super) fn accelerate(
     grid: u64,
     work: &WorkBudget,
 ) -> Option<Vec<Option<Minimum>>> {
-    let comparisons = packed.comparisons();
-    let threshold = if cuda::warm() { 65_536 } else { 32_000_000 };
-    if comparisons == 0 || !cuda::use_device(comparisons >= threshold) {
+    let comparisons = packed.point_pairs;
+    let n = packed.points.len();
+    // A tree on the CPU avoids cold context startup and wins over
+    // transferring a small packet even with an initialized device.
+    let automatic = if packed.use_tree(work) {
+        cuda::warm() && n >= 1536
+    } else if cuda::warm() {
+        comparisons >= 65_536
+    } else {
+        comparisons >= 32_000_000
+    };
+    if comparisons == 0 || !cuda::use_device(automatic) {
         return None;
     }
-    let n = packed.points.len();
     if n > MAX_POINTS
         || packed.points.capacity() + 2 * n + 2 * groups + 1 > work.limits().max_search_entries
         || (n as u64).pow(2) > 8 * comparisons

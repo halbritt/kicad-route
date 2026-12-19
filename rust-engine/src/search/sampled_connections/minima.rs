@@ -4,6 +4,8 @@
 use super::{distance, BTreeSet, Failure, Minimum, Point};
 use crate::{budget::WorkBudget, model::MAX_NM};
 
+mod tree;
+
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) struct Terminal {
@@ -24,9 +26,36 @@ impl Terminal {
     }
 }
 
+// One row covers every terminal in the target component. Split at
+// row boundaries to keep a large component from forcing a scalar loop.
+fn charge_rows(work: &WorkBudget, rows: u64, units: u64) -> Result<(), Failure> {
+    if units == 1 {
+        return work.charge_each(rows);
+    }
+    if rows <= 8 {
+        for _ in 0..rows {
+            work.charge(units)?;
+        }
+    } else if !work.try_replay(rows * units) {
+        charge_rows(work, rows / 2, units)?;
+        charge_rows(work, rows - rows / 2, units)?;
+    }
+    Ok(())
+}
+
+// The packed and original offsets differ when a coordinate occurs
+// on more than one layer. Both counts are at most 32,768.
+struct Offset {
+    point: usize,
+    terminals: u64,
+}
+
 pub(super) struct Packed {
     pub(super) points: Vec<Terminal>,
-    offsets: Vec<usize>,
+    offsets: Vec<Offset>,
+    // Different groups can share a coordinate. Count each cross-group
+    // comparison once, after merging the layers within a group.
+    pub(super) point_pairs: u64,
 }
 
 impl Packed {
@@ -40,8 +69,15 @@ impl Packed {
         }
         let mut points: Vec<Terminal> = Vec::with_capacity(n);
         let mut offsets = Vec::with_capacity(groups.len() + 1);
+        let mut terminals = 0;
+        let mut point_pairs = 0;
         for (i, group) in groups.iter().enumerate() {
-            offsets.push(points.len());
+            let earlier = points.len();
+            offsets.push(Offset {
+                point: earlier,
+                terminals,
+            });
+            terminals += group.len() as u64;
             for &(p, layer) in group {
                 let layers = 1u32.checked_shl(layer.into())?;
                 if let Some(last) = points.last_mut() {
@@ -60,19 +96,78 @@ impl Packed {
                     layers,
                 });
             }
+            point_pairs += (earlier * (points.len() - earlier)) as u64;
         }
-        offsets.push(points.len());
-        Some(Self { points, offsets })
+        offsets.push(Offset {
+            point: points.len(),
+            terminals,
+        });
+        Some(Self {
+            points,
+            offsets,
+            point_pairs,
+        })
     }
 
-    #[cfg(feature = "cuda")]
-    pub(super) fn comparisons(&self) -> u64 {
-        // Dispatch from the actual cross-component pairs left to compare.
-        // The original count is still used by the work budget.
-        self.offsets
-            .windows(2)
-            .map(|a| (a[0] * (a[1] - a[0])) as u64)
-            .sum()
+    // Charge a whole strip of component pairs if it ends before the
+    // next poll. Otherwise, find the first target component that could
+    // cross it. Inside that pair preserve the uncompressed row size
+    // and number of rows, including any partially charged prefix.
+    pub(super) fn charge_pairs(&self, work: &WorkBudget, comparisons: u64) -> Result<(), Failure> {
+        if work.try_replay(comparisons) {
+            return Ok(());
+        }
+        let total = self.offsets.last().expect("final offset").terminals;
+        // Isolated single-layer pads are common on an unrouted net.
+        // With one terminal per component every scalar charge is one.
+        if total == (self.offsets.len() - 1) as u64
+            && self
+                .offsets
+                .iter()
+                .enumerate()
+                .all(|(i, o)| o.terminals == i as u64)
+        {
+            return work.charge_each(comparisons);
+        }
+        for (i, pair) in self.offsets.windows(2).enumerate() {
+            let rows = pair[1].terminals - pair[0].terminals;
+            if rows == 0 {
+                continue;
+            }
+            let mut begin = pair[1].terminals;
+            let mut ends = &self.offsets[i + 2..];
+            while !ends.is_empty() && !work.try_replay(rows * (total - begin)) {
+                // The full suffix just failed this test. At least one
+                // target will remain after the affordable prefix.
+                let skipped =
+                    ends.partition_point(|end| work.can_batch(rows * (end.terminals - begin)));
+                if skipped > 0 {
+                    let stop = ends[skipped - 1].terminals;
+                    work.charge(rows * (stop - begin))?;
+                    begin = stop;
+                    ends = &ends[skipped..];
+                }
+                let stop = ends[0].terminals;
+                charge_rows(work, rows, stop - begin)?;
+                begin = stop;
+                ends = &ends[1..];
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn use_tree(&self, work: &WorkBudget) -> bool {
+        // Only index a dense set of *different* component pairs.
+        // A heavily wired net may have thousands of points but only
+        // a few partners outside its dominant component.
+        let n = self.points.len();
+        n >= 256
+            && self.point_pairs >= 96 * n as u64
+            && self.points.capacity()
+                + self.offsets.capacity()
+                + (self.offsets.len() - 1)
+                + tree::storage(n)
+                <= work.limits().max_search_entries
     }
 
     pub(super) fn cpu(
@@ -82,12 +177,16 @@ impl Packed {
         work: &WorkBudget,
         comparisons: u64,
     ) -> Result<Vec<Option<Minimum>>, Failure> {
+        if grid <= MAX_NM as u64 && self.use_tree(work) {
+            self.charge_pairs(work, comparisons)?;
+            return Ok(tree::query(&self.points, groups.len(), grid));
+        }
         let mut minima = vec![None; groups.len()];
         let paid = work.try_replay(comparisons);
         for (i, a) in self.offsets.windows(2).enumerate() {
             for (j, b) in self.offsets.windows(2).enumerate().skip(i + 1) {
                 let units = groups[j].len() as u64;
-                for &p in &self.points[a[0]..a[1]] {
+                for &p in &self.points[a[0].point..a[1].point] {
                     // Each original source layer charged once for the entire
                     // uncompressed target group, including partial failures.
                     if !paid {
@@ -98,7 +197,7 @@ impl Packed {
                             }
                         }
                     }
-                    for &q in &self.points[b[0]..b[1]] {
+                    for &q in &self.points[b[0].point..b[1].point] {
                         let cost = p.cost(q, grid);
                         let forward = (cost, p.at(), q.at(), i);
                         let reverse = (cost, q.at(), p.at(), j);
@@ -152,6 +251,7 @@ mod tests {
             let work = WorkBudget::new(Limits::default());
             let packed = Packed::new(&groups, &work).unwrap();
             assert_eq!(packed.points.len(), 7 * 9);
+            assert_eq!(packed.point_pairs, 21 * 9 * 9);
             let expected = scalar_minima(&groups, grid, &work).unwrap();
             assert_eq!(work.used(), comparisons);
             let actual = packed.cpu(&groups, grid, &work, comparisons).unwrap();
@@ -213,6 +313,42 @@ mod tests {
     }
 
     #[test]
+    fn long_rows_and_empty_groups_preserve_the_last_charge_before_a_poll() {
+        thread_local! { static POLLS: Cell<u32> = const { Cell::new(0) }; }
+        for sizes in [[0, 8193, 0, 2, 1, 0], [3, 0, 8192, 1, 0, 4]] {
+            let groups: Vec<BTreeSet<_>> = sizes
+                .into_iter()
+                .map(|n| (0..n).map(|i| ([i / 32, 0], (i % 32) as u8)).collect())
+                .collect();
+            let packed = Packed::new(&groups, &WorkBudget::new(Limits::default())).unwrap();
+            let comparisons = comparison_count(&groups);
+            for cap in [0, 8191, 8192, 8193, comparisons] {
+                let run = |indexed: bool| {
+                    POLLS.set(0);
+                    let work = WorkBudget::with_control(
+                        Limits {
+                            max_work: cap,
+                            ..Limits::default()
+                        },
+                        Some(RouteControl {
+                            deadline: Instant::now() + Duration::from_secs(60),
+                            cancelled: || POLLS.replace(POLLS.get() + 1) == 2,
+                        }),
+                    );
+                    let result = if indexed {
+                        packed.charge_pairs(&work, comparisons)
+                    } else {
+                        scalar_minima(&groups, 151, &work).map(|_| ())
+                    };
+                    let err = result.unwrap_err();
+                    (err.status, err.work_used, work.used(), POLLS.get())
+                };
+                assert_eq!(run(true), run(false));
+            }
+        }
+    }
+
+    #[test]
     fn packing_declines_out_of_range_or_oversized_storage() {
         let mut groups = terminals();
         let limited = WorkBudget::new(Limits {
@@ -226,5 +362,78 @@ mod tests {
         groups[0].clear();
         groups[0].insert(([0, -MAX_NM - 1], 0));
         assert!(Packed::new(&groups, &work).is_none());
+    }
+
+    #[test]
+    fn dense_terminals_keep_full_ties_and_row_boundaries() {
+        let mut groups = vec![BTreeSet::new(); 25];
+        for i in 0..668i64 {
+            let p = if i < 2 {
+                [-MAX_NM + i * 2 * MAX_NM, 0]
+            } else {
+                [(i % 32 - 16) * 401, (i / 32 - 10) * 301]
+            };
+            let g = &mut groups[i as usize % 23];
+            g.insert((p, (i % 11) as u8));
+            if i % 3 == 0 {
+                g.insert((p, 31));
+            }
+            if i % 71 == 0 {
+                groups[(i as usize + 1) % 23].insert((p, 0));
+            }
+        }
+        for groups in [
+            groups,
+            (0..346)
+                .map(|i| BTreeSet::from([([i % 16, i / 16], 0)]))
+                .collect(),
+        ] {
+            let comparisons = comparison_count(&groups);
+            let work = WorkBudget::new(Limits::default());
+            let packed = Packed::new(&groups, &work).unwrap();
+            assert!(packed.use_tree(&work));
+            for grid in [0, 151, MAX_NM as u64] {
+                let expected = scalar_minima(&groups, grid, &work).unwrap();
+                let used = work.used();
+                let actual = packed.cpu(&groups, grid, &work, comparisons).unwrap();
+                assert_eq!(actual, expected);
+                assert_eq!(work.used() - used, comparisons);
+            }
+            let small = WorkBudget::new(Limits {
+                max_search_entries: packed.points.capacity()
+                    + packed.offsets.capacity()
+                    + groups.len(),
+                ..Limits::default()
+            });
+            assert!(!packed.use_tree(&small));
+            assert_eq!(
+                packed.cpu(&groups, 51, &small, comparisons).unwrap(),
+                scalar_minima(&groups, 51, &small).unwrap()
+            );
+            thread_local! {static POLLS:Cell<u32>=const{Cell::new(0)};}
+            let run = |packed_path: bool, max_work: u64| {
+                POLLS.set(0);
+                let work = WorkBudget::with_control(
+                    Limits {
+                        max_work,
+                        ..Limits::default()
+                    },
+                    Some(RouteControl {
+                        deadline: Instant::now() + Duration::from_secs(15),
+                        cancelled: || POLLS.replace(POLLS.get() + 1) >= 2,
+                    }),
+                );
+                let error = if packed_path {
+                    packed.cpu(&groups, 101, &work, comparisons)
+                } else {
+                    scalar_minima(&groups, 101, &work)
+                }
+                .unwrap_err();
+                (error.status, error.work_used, work.used(), POLLS.get())
+            };
+            for max_work in [0, 1, 32, 860, 8190, 8191, 8192, 8193, 8400, comparisons] {
+                assert_eq!(run(true, max_work), run(false, max_work));
+            }
+        }
     }
 }

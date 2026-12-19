@@ -237,8 +237,17 @@ cargo test --manifest-path rust-engine/Cargo.toml --locked --offline --release \
 For large sampled searches, the CPU and GPU combine all layers at one
 coordinate on one copper island into a bit mask. Intersecting masks avoid
 the layer-change penalty. The work budget still counts every original
-pair of terminals. GPU dispatch uses the reduced pair count. The kernel
-uses integer coordinates and deterministic tie breaks.
+pair of terminals. Group offsets let the solver charge whole rows up to
+the next cancellation poll or work limit. At a boundary the solver
+charges the same individual rows as the scalar search.
+
+For dense sets of disconnected terminals, the CPU uses a balanced
+spatial tree to find the closest point on a different island. Each
+subtree records its bounds and the union of its layers. Equal distances
+still use the original endpoint order. When that tree fits the storage
+budget, automatic CUDA dispatch requires a warm device and at least
+1,536 distinct island coordinates. The GPU kernel uses integer
+coordinates and the same tie breaks.
 Rust retains the work accounting, exact contact checks and route selection.
 Small batches, unsupported inputs and device failures use the CPU. The
 first dispatch has to cover the cost of initializing a CUDA context, so
