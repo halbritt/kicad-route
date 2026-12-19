@@ -719,7 +719,7 @@ impl CopperStore {
     // token can escape, be copied, or be applied to another store.
     pub(crate) fn begin(&mut self, work: &WorkBudget) -> Result<(), Failure> {
         work.charge(1)?;
-        if self.frames.len() >= work.limits.max_depth {
+        if self.frames.len() >= work.limits().max_depth {
             return Err(work.failure(
                 Status::NestingExhausted,
                 "transaction nesting limit exceeded",
@@ -820,7 +820,7 @@ impl CopperStore {
     fn admit_journal(&self, count: usize, work: &WorkBudget) -> Result<(), Failure> {
         if count
             > work
-                .limits
+                .limits()
                 .max_journal_entries
                 .saturating_sub(self.journal.len())
         {
@@ -854,7 +854,7 @@ impl CopperStore {
     pub(crate) fn insert(&mut self, mut t: Track, work: &WorkBudget) -> Result<(), Failure> {
         self.admit_journal(1, work)?;
         if self.static_copper.base_items + self.by_seq.len() + self.via_by_seq.len()
-            >= work.limits.max_items
+            >= work.limits().max_items
         {
             return Err(work.failure(Status::AdmissionExceeded, "copper item limit exceeded"));
         }
@@ -958,7 +958,7 @@ impl CopperStore {
     pub(crate) fn insert_via(&mut self, mut v: Via, work: &WorkBudget) -> Result<(), Failure> {
         self.admit_journal(1, work)?;
         if self.static_copper.base_items + self.by_seq.len() + self.via_by_seq.len()
-            >= work.limits.max_items
+            >= work.limits().max_items
         {
             return Err(work.failure(Status::AdmissionExceeded, "copper item limit exceeded"));
         }

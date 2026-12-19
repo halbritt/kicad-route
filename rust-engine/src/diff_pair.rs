@@ -4229,7 +4229,7 @@ fn enumerate_end_fanouts(
                         .work
                         .used()
                         .saturating_add(e.work_used)
-                        .min(engine.work.limits.max_work);
+                        .min(engine.work.limits().max_work);
                     return Err(e);
                 }
             }

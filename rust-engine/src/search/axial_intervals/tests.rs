@@ -168,7 +168,7 @@ fn clipped_line_stops_at_the_first_trace_and_revisits_spend_work_without_more_st
     assert_eq!(search.wave[0].lines.len(), 1);
     assert!(engine.work.used() >= used + 2);
 
-    let mut full = wave(&engine, 200, engine.work.limits.max_search_entries);
+    let mut full = wave(&engine, 200, engine.work.limits().max_search_entries);
     assert_eq!(
         full.add_line(0, start, 0, None).unwrap_err().status,
         crate::model::Status::AdmissionExceeded

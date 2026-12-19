@@ -690,7 +690,7 @@ impl CrossingCheck<'_> {
         if through_site && edge_layers & inner == inner {
             let available = engine
                 .work
-                .limits
+                .limits()
                 .max_search_entries
                 .saturating_sub(occupied());
             return (self.observe)(engine, frontier, expanded - self.origin, available);
@@ -1126,7 +1126,7 @@ pub(crate) fn prioritize_pad_escapes(engine: &Engine, nets: &mut [u32]) -> Resul
                             .work
                             .used()
                             .saturating_add(e.work_used)
-                            .min(engine.work.limits.max_work);
+                            .min(engine.work.limits().max_work);
                         return Err(e);
                     }
                 };
@@ -1138,7 +1138,7 @@ pub(crate) fn prioritize_pad_escapes(engine: &Engine, nets: &mut [u32]) -> Resul
                                 .work
                                 .used()
                                 .saturating_add(e.work_used)
-                                .min(engine.work.limits.max_work);
+                                .min(engine.work.limits().max_work);
                             return Err(e);
                         }
                         None => (false, rank_work),
@@ -3237,12 +3237,12 @@ fn solve_with_adapter_units_inner(
         } else {
             // Leave one per-unit work share for ordinary negotiation and its
             // connectivity checks after attempting exchanges in fixed copper.
-            let full_work = tx.engine.work.limits.max_work;
+            let full_work = tx.engine.work.limits().max_work;
             let reserve = tx.engine.work.remaining() / (1 + units.len() as u64);
-            tx.engine.work.limits.max_work = full_work - reserve;
+            tx.engine.work.set_max_work(full_work - reserve);
             let sampled =
                 crate::search::sampled_connections::solve(tx.engine, units, expanded, batch_limit);
-            tx.engine.work.limits.max_work = full_work;
+            tx.engine.work.set_max_work(full_work);
             if let Err(e) = sampled {
                 if e.status != Status::WorkExhausted || reserve == 0 {
                     return Err(e);

@@ -125,7 +125,7 @@ fn excluded_units_and_spent_expansion_allowances_cannot_add_copper() {
 #[test]
 fn work_failure_rolls_back_candidate_copper() {
     let mut e = Engine::new(layout()).unwrap();
-    e.work.limits.max_work = e.work.used() + 50;
+    e.work.set_max_work(e.work.used() + 50);
     let mut count = 0;
     let error = e
         .transaction(|tx| seed(tx.engine, &[unit(1)], &mut count, 10000))

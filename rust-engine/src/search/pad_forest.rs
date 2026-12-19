@@ -158,7 +158,7 @@ pub(super) fn between(
     let mut forest = Prim::new(
         &pins,
         deadline - *expanded,
-        work.limits.max_search_entries - storage,
+        work.limits().max_search_entries - storage,
     );
     let mut edges: Vec<(usize, PathEdge)> = Vec::new();
     let mut cluster: Vec<_> = (0..n).collect();

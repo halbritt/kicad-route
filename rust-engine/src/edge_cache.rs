@@ -68,11 +68,11 @@ impl EdgeCache {
         generated: &Cell<bool>,
         check: impl FnOnce() -> Result<V, Failure>,
     ) -> Result<V, Failure> {
-        if work.limits.max_search_entries == 0 {
+        if work.limits().max_search_entries == 0 {
             return check();
         }
         let entries = table.get_or_init(|| {
-            let size = 1 << work.limits.max_search_entries.min(capacity).ilog2();
+            let size = 1 << work.limits().max_search_entries.min(capacity).ilog2();
             vec![Cell::new(None); size].into_boxed_slice()
         });
         let mut hash = rustc_hash::FxHasher::default();

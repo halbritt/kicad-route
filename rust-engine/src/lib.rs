@@ -1394,7 +1394,7 @@ impl Engine {
     }
 
     pub(crate) fn read_seed(&self, max_work: u64) -> ReadEngineSeed {
-        let mut limits = self.work.limits;
+        let mut limits = self.work.limits();
         limits.max_work = max_work;
         ReadEngineSeed {
             model: Arc::clone(&self.model),
@@ -1483,7 +1483,7 @@ impl Engine {
         self.work.used()
     }
     pub fn limits(&self) -> Limits {
-        self.work.limits
+        self.work.limits()
     }
     pub fn copper(&self) -> &CopperStore {
         &self.copper
@@ -1513,7 +1513,7 @@ impl Engine {
         self.parallel_subkernels
     }
     pub(crate) fn reset_read_work(&mut self, max_work: u64) {
-        let mut limits = self.work.limits;
+        let mut limits = self.work.limits();
         limits.max_work = max_work;
         self.work = budget::WorkBudget::with_control(limits, self.work.control());
         self.last_block_generated.set(false);

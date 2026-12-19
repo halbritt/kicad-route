@@ -13,10 +13,15 @@ pub struct RouteControl {
 
 #[derive(Debug)]
 pub(crate) struct WorkBudget {
-    pub limits: Limits,
+    limits: Limits,
     #[cfg(feature = "route-trace")]
     pub(crate) trace: crate::trace::Trace,
-    used: Cell<u64>,
+    // A window ends at the next cancellation poll or one past the
+    // work limit, whichever comes first. Track the distance to this
+    // exclusive boundary so each small charge needs a single comparison.
+    // An empty window forces the first poll, including after setup.
+    window_end: Cell<u64>,
+    until_boundary: Cell<u64>,
     active: Cell<bool>,
     pending_setup_work: Cell<u64>,
     control: Option<RouteControl>,
@@ -27,34 +32,47 @@ impl WorkBudget {
         Self::with_control(limits, None)
     }
     pub fn with_control(limits: Limits, control: Option<RouteControl>) -> Self {
-        Self {
-            limits,
-            #[cfg(feature = "route-trace")]
-            trace: Default::default(),
-            used: Cell::new(0),
-            active: Cell::new(false),
-            pending_setup_work: Cell::new(0),
-            control,
-            next_poll: Cell::new(if control.is_some() { 0 } else { u64::MAX }),
-        }
+        Self::with_setup_work(limits, control, 0)
     }
     pub fn with_setup_work(limits: Limits, control: Option<RouteControl>, setup_work: u64) -> Self {
-        Self {
+        let budget = Self {
             limits,
             #[cfg(feature = "route-trace")]
             trace: Default::default(),
-            used: Cell::new(setup_work),
+            window_end: Cell::new(0),
+            until_boundary: Cell::new(0),
             active: Cell::new(false),
             pending_setup_work: Cell::new(setup_work),
             control,
             next_poll: Cell::new(if control.is_some() { 0 } else { u64::MAX }),
-        }
+        };
+        budget.reset_window(setup_work);
+        budget
+    }
+    fn reset_window(&self, used: u64) {
+        let end = self
+            .next_poll
+            .get()
+            .min(self.limits.max_work.saturating_add(1))
+            .max(used);
+        self.window_end.set(end);
+        self.until_boundary.set(end - used);
+    }
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+    // A sampled solve can reserve part of the budget for negotiation.
+    // Keep the current poll schedule when lowering or restoring the cap.
+    pub fn set_max_work(&mut self, max: u64) {
+        debug_assert!(max >= self.used());
+        self.limits.max_work = max;
+        self.reset_window(self.used());
     }
     pub fn control(&self) -> Option<RouteControl> {
         self.control
     }
     pub fn used(&self) -> u64 {
-        self.used.get()
+        self.window_end.get() - self.until_boundary.get()
     }
     #[cold]
     #[inline(never)]
@@ -75,12 +93,12 @@ impl WorkBudget {
         if !self.can_batch(units) {
             return false;
         }
-        self.used.set(self.used() + units);
+        self.until_boundary.set(self.until_boundary.get() - units);
         true
     }
     #[inline]
     pub(crate) fn can_batch(&self, units: u64) -> bool {
-        units <= self.remaining() && self.used() + units < self.next_poll.get()
+        units < self.until_boundary.get()
     }
     /// A sequence of one-unit inspections can be coalesced only up to
     /// the next control poll or work limit.
@@ -93,20 +111,13 @@ impl WorkBudget {
     }
 
     #[inline(never)]
-    fn charge_through_poll(&self, mut left: u64) -> Result<(), Failure> {
-        while left != 0 {
-            let span = self
-                .next_poll
-                .get()
-                .saturating_sub(self.used())
-                .saturating_sub(1)
-                .min(self.remaining());
-            if span > 0 {
-                self.used.set(self.used() + span);
-            }
+    fn charge_through_poll(&self, mut units: u64) -> Result<(), Failure> {
+        while units != 0 {
+            let span = self.until_boundary.get().saturating_sub(1);
+            self.until_boundary.set(self.until_boundary.get() - span);
             self.charge(1)?;
-            left -= span + 1;
-            if self.try_replay(left) {
+            units -= span + 1;
+            if self.try_replay(units) {
                 break;
             }
         }
@@ -114,6 +125,14 @@ impl WorkBudget {
     }
     #[inline(always)]
     pub fn charge(&self, units: u64) -> Result<(), Failure> {
+        if self.try_replay(units) {
+            return Ok(());
+        }
+        self.charge_at_boundary(units)
+    }
+    #[cold]
+    #[inline(never)]
+    fn charge_at_boundary(&self, units: u64) -> Result<(), Failure> {
         if units > self.remaining() {
             return Err(self.failure(Status::WorkExhausted, "total engine work limit exhausted"));
         }
@@ -121,7 +140,7 @@ impl WorkBudget {
         if next >= self.next_poll.get() {
             self.poll_control(next)?;
         }
-        self.used.set(next);
+        self.reset_window(next);
         Ok(())
     }
     #[inline(never)]
@@ -148,10 +167,10 @@ impl WorkBudget {
     pub fn start(&self) -> bool {
         let outer = !self.active.replace(true);
         if outer {
-            self.used.set(self.pending_setup_work.replace(0));
             if self.control.is_some() {
                 self.next_poll.set(0);
             }
+            self.reset_window(self.pending_setup_work.replace(0));
         }
         outer
     }
@@ -190,6 +209,39 @@ impl Drop for WorkScope<'_> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn reserving_and_restoring_work_keeps_the_original_poll_boundary() {
+        let mut work = WorkBudget::with_setup_work(
+            Limits::default(),
+            Some(RouteControl {
+                deadline: Instant::now() + Duration::from_secs(60),
+                cancelled: || false,
+            }),
+            83,
+        );
+        let outer = work.start();
+        assert!(!work.try_replay(0));
+        work.charge(0).unwrap();
+        assert_eq!(work.used(), 83);
+        let poll = 83 + CONTROL_POLL_UNITS;
+        work.set_max_work(poll - 1);
+        assert!(work.try_replay(CONTROL_POLL_UNITS - 1));
+        assert_eq!(work.remaining(), 0);
+        assert!(!work.try_replay(1));
+        assert_eq!(work.charge(1).unwrap_err().status, Status::WorkExhausted);
+        assert_eq!(work.used(), poll - 1);
+        work.set_max_work(poll + 3);
+        assert!(!work.can_batch(1));
+        work.charge(1).unwrap();
+        assert_eq!(work.next_poll.get(), poll + CONTROL_POLL_UNITS);
+        assert_eq!(work.charge(u64::MAX).unwrap_err().work_used, poll);
+        assert_eq!(work.charge_each(7).unwrap_err().work_used, poll + 3);
+        work.end(outer);
+        let _scope = work.scope();
+        assert_eq!(work.used(), 0);
+        assert!(!work.can_batch(0));
+    }
 
     #[test]
     fn a_running_solve_polls_deadlines_and_cancellation_without_spending_work_on_stop() {

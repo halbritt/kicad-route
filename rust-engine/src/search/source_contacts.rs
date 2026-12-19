@@ -96,9 +96,9 @@ impl<'a> SourceContacts<'a> {
             stackup,
             work,
             items: Vec::new(),
-            indexed: (8..=work.limits.max_search_entries).contains(&source.len()),
+            indexed: (8..=work.limits().max_search_entries).contains(&source.len()),
             // One entry, at most four tile keys and four indices per item.
-            grid: (48..=work.limits.max_search_entries / 9)
+            grid: (48..=work.limits().max_search_entries / 9)
                 .contains(&source.len())
                 .then(Grid::default),
         }

@@ -82,7 +82,7 @@ impl Bins {
         const BINS: usize = 64;
         let n = props.len();
         let stride = n.div_ceil(64);
-        if n < 72 || 4 * BINS * stride + 4 * n > work.limits.max_search_entries {
+        if n < 72 || 4 * BINS * stride + 4 * n > work.limits().max_search_entries {
             return None;
         }
         let bounds = props.iter().map(|p| p.bounds).reduce(CopperAabb::union)?;
@@ -132,7 +132,7 @@ impl DeviceContacts {
         // Budget the flat box and the 32 output words per item in
         // machine words. The device allocation mirrors the host buffers.
         if n > 16_384
-            || n * 20 > work.limits.max_search_entries
+            || n * 20 > work.limits().max_search_entries
             || !crate::cuda::use_device(n >= 3072 && crate::cuda::warm())
         {
             return None;

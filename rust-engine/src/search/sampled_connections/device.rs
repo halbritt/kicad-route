@@ -35,7 +35,7 @@ pub(super) fn accelerate(
     }
     let n = groups.iter().map(BTreeSet::len).sum::<usize>();
     if n > MAX_POINTS
-        || 2 * n + groups.len() > work.limits.max_search_entries
+        || 2 * n + groups.len() > work.limits().max_search_entries
         || (n as u64).pow(2) > 8 * comparisons
     {
         return None;

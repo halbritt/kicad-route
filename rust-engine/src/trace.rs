@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn charges_exclude_nested_work_even_on_rollback_and_exhaustion() {
         let mut work = budget();
-        work.limits.max_work = 10;
+        work.set_max_work(10);
         let unit = Some(RouteUnitId::SingleNet(8));
         work.charge(1).unwrap();
         work.enter("ripup", unit, 0, 1);
