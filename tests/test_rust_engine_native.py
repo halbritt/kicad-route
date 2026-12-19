@@ -3033,32 +3033,43 @@ def test_pour_tiles_match_eager_clipping_at_shared_edges_and_corners():
 @pytest.mark.skipif(getattr(pcbnew, 'GetMajorMinorVersion', lambda: '')() != '10.0',
                     reason='KiCad 10 line-chain formatting')
 def test_pour_tiles_reuse_requires_the_exact_ordered_fill():
-    def serrated(delta=0):
+    def serrated(delta=0, rotate=False):
         poly = pcbnew.SHAPE_POLY_SET()
         poly.NewOutline()
-        for i in range(8193):
+        for i in range(int(rotate), 8193):
             poly.Append(i * 1000, 125000 * (i % 2) + (delta if i == 3 else 0))
         poly.Append(8192000, 3000000)
         poly.Append(0, 3000000)
+        if rotate:
+            poly.Append(0, 0)
         return poly
 
     original = serrated()
-    cache = bridge._ReferenceTiles()
-    tiles = cache.tiles('same', original, reference=True)
+    cache = bridge._PourTileCache()
+    tiles = cache.tiles(original)
     list(tiles.query((0, 0, 50000, 50000)))
-    copy = pcbnew.SHAPE_POLY_SET(original)
-    assert cache.tiles('same', copy, reference=False) is tiles
-    # This single nanometre leaves the bbox, count and polygon ID unchanged.
-    tiles = cache.tiles('changed', original, reference=True)
-    assert cache.tiles('changed', serrated(1), reference=False) is not tiles
+    remaining = cache.remaining
+    for _ in range(3):
+        # A second layer or the saved candidate can reuse a partially
+        # clipped tree. A hit costs no additional cache capacity.
+        copy = pcbnew.SHAPE_POLY_SET(original)
+        assert cache.tiles(copy) is tiles
+        assert cache.remaining == remaining
+    # Neither a cyclic shift nor a one-nanometre change affects the
+    # bounds or vertex count. Both must get their own subdivisions.
+    assert cache.tiles(serrated(rotate=True)) is not tiles
+    original_tiles = cache.tiles(original)
+    shifted = cache.tiles(serrated(1))
+    assert shifted is not original_tiles
+    assert cache.tiles(serrated(1)) is shifted
     perforated = pcbnew.SHAPE_POLY_SET(original)
     perforated.BooleanSubtract(bridge._pour_rect_poly(300000, 300000, 400000, 400000))
     assert perforated.HoleCount(0)
-    tiles = cache.tiles('hole', perforated, reference=True)
-    assert cache.tiles('hole', perforated, reference=False) is not tiles
+    assert cache.tiles(perforated) is not cache.tiles(perforated)
+
+    cache = bridge._PourTileCache()
     cache.remaining = original.TotalVertices() - 1
-    tiles = cache.tiles('over', original, reference=True)
-    assert cache.tiles('over', copy, reference=False) is not tiles
+    assert cache.tiles(original) is not cache.tiles(copy)
 
 
 @pytest.mark.parametrize('loss', [

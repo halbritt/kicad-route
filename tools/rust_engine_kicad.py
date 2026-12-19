@@ -2798,33 +2798,35 @@ class _PourTiles:
         return False
 
 
-class _ReferenceTiles:
-    """Reuse the subdivision of an unchanged fill within one board comparison."""
+class _PourTileCache:
+    """Share clipped pieces of identical fills for one board comparison."""
 
     def __init__(self):
         self.remaining = 400_000
         self.fills = {}
 
-    def tiles(self, pid, poly, *, reference):
+    def tiles(self, poly):
         count = poly.TotalVertices()
         if count < 8192 or poly.OutlineCount() != 1 or poly.HoleCount(0):
             return _PourTiles(poly)
-        if reference:
-            tiles = _PourTiles(poly)
-            if count <= self.remaining:
-                self.fills[pid] = (poly, tiles)
-                self.remaining -= count
-            return tiles
-        if pid in self.fills:
-            previous, tiles = self.fills.pop(pid)
-            if previous.TotalVertices() == count and _pour_bounds(poly.BBox()) == tiles.box:
-                # KiCad 10's line-chain Format includes every ordered integer
-                # vertex and the closed flag. Arcs are omitted. CompareGeometry
-                # simplifies the chains, which could change rounded clipping.
-                a, b = previous.COutline(0), poly.COutline(0)
-                if not a.ArcCount() and not b.ArcCount() and a.Format() == b.Format():
-                    return tiles
-        return _PourTiles(poly)
+        outline = poly.COutline(0)
+        if outline.ArcCount():
+            return _PourTiles(poly)
+        # The count and bounds only locate a possible match. Identical
+        # copper on different layers can use the same subdivision.
+        key = count, _pour_bounds(poly.BBox())
+        if key in self.fills:
+            previous, tiles = self.fills[key]
+            # KiCad 10's Format includes the ordered vertices and closed
+            # flag. CompareGeometry simplifies the chain, which can
+            # change rounded intersections along clipping boundaries.
+            if previous.COutline(0).Format() == outline.Format():
+                return tiles
+        tiles = _PourTiles(poly)
+        if count <= self.remaining:
+            self.fills[key] = poly, tiles
+            self.remaining -= count
+        return tiles
 
 
 def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False,
@@ -2928,8 +2930,7 @@ def _extract_pour_facts(board_path: Path, board=None, *, pad_checks_only=False,
                 base_pid = f"{net}@{lname(layer)}/{z.GetZoneName() or 'zone' + str(zi)}#{i}"
                 pid = base_pid if base_pid not in polygons else f"{net}@{lname(layer)}/{z.GetZoneName() or 'zone'}#{zi}:{i}"
                 area = None if pad_checks_only else _twice_fill_area(s)
-                tiles = (_PourTiles(s) if tile_cache is None else
-                         tile_cache.tiles(pid, s, reference=reference_pads is None))
+                tiles = _PourTiles(s) if tile_cache is None else tile_cache.tiles(s)
                 polygons[pid] = {
                     'net': net, 'layer': lname(layer), 'zone': z.GetZoneName(),
                     'area_mm2': round(area / (2 * nm * nm), 4) if area is not None else None,
@@ -4107,7 +4108,7 @@ def pour_facts(before_board: Path, candidate_board: Path | None, *,
     if candidate_board is None and sys.stdin.buffer.read(1) != b'R':
         raise NativeValidationError('missing refilled reference signal')
     worker = candidate_board is None
-    tile_cache = (_ReferenceTiles() if getattr(pcbnew, 'GetMajorMinorVersion', lambda: '')() == '10.0'
+    tile_cache = (_PourTileCache() if getattr(pcbnew, 'GetMajorMinorVersion', lambda: '')() == '10.0'
                   else None)
 
     def extract(board_path, reference_pads=None):

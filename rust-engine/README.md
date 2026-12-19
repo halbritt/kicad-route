@@ -81,6 +81,10 @@ corresponding project settings and checks connectivity on both boards.
 The reference determines which thermal contacts require spoke measurements
 on both boards, even when the candidate changes a pad's connection type.
 Full diagnostic reports retain the complete pad measurements.
+Within one comparison, KiCad 10.0 can reuse clipped pieces of a large
+fill across layers and boards when the ordered vertices and closed flag
+match exactly. This excludes arcs, holes and multiple outlines. The
+worker still measures contacts, connectivity and area per net and layer.
 When no pour area limit applies, a net with one connected
 island needs no area calculation to identify its main island. For multiple
 islands the worker measures their copper unions to choose the largest.
