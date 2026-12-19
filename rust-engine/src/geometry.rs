@@ -271,6 +271,60 @@ pub(crate) fn is_valid_closed_ring(ring: &[Point]) -> bool {
     if n < 3 {
         return false;
     }
+    // At 4096 vertices the wide span array alone occupies 256 KiB.
+    if n >= 4096 && ring.iter().flatten().all(|&v| v.unsigned_abs() < 1 << 30) {
+        return check_compact_spans(ring);
+    }
+    check_wide_spans(ring)
+}
+
+// Each delta fits a signed 32-bit word. Products for the oriented area
+// and line offset fit in 61 bits before subtraction. Accumulate the area
+// in the same wide type as the general path.
+fn check_compact_spans(ring: &[Point]) -> bool {
+    let mut area2 = 0i128;
+    let mut spans = Vec::with_capacity(ring.len());
+    let mut a = ring[ring.len() - 1];
+    for &b in ring {
+        let dx = (b[0] - a[0]) as i32;
+        let dy = (b[1] - a[1]) as i32;
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        area2 += i128::from(a[0] * b[1] - b[0] * a[1]);
+        let (mut u, mut v) = (dx.unsigned_abs(), dy.unsigned_abs());
+        while v != 0 {
+            (u, v) = (v, u % v);
+        }
+        let direction = [dx / u as i32, dy / u as i32];
+        let offset = i64::from(direction[0]) * a[1] - i64::from(direction[1]) * a[0];
+        let axis = usize::from(dx == 0);
+        // Group identical oriented lines, then sort by interval start.
+        // A collision can only add a potential overlap: any such group
+        // falls back to the exact line test below. Bias the two signed
+        // endpoints to make unsigned order match coordinate order.
+        let line = (offset as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(((direction[0] as u32 as u64) << 32) | direction[1] as u32 as u64);
+        let lo = (a[axis].min(b[axis]) as i32 as u32) ^ 0x8000_0000;
+        let hi = (a[axis].max(b[axis]) as i32 as u32) ^ 0x8000_0000;
+        spans.push((u128::from(line) << 64) | (u128::from(lo) << 32) | u128::from(hi));
+        a = b;
+    }
+    if area2 == 0 {
+        return false;
+    }
+    spans.sort_unstable();
+    // Non-overlapping neighbors imply disjoint intervals throughout
+    // each group, including any subset with the same exact line.
+    spans
+        .windows(2)
+        .all(|w| w[0] >> 64 != w[1] >> 64 || w[0] as u32 <= (w[1] >> 32) as u32)
+        || check_wide_spans(ring)
+}
+
+fn check_wide_spans(ring: &[Point]) -> bool {
+    let n = ring.len();
     let mut area2: i128 = 0;
     let mut spans = Vec::with_capacity(n);
     for i in 0..n {
@@ -3163,6 +3217,45 @@ fn segment_primitive_interior_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_line_groups_match_wide_overlap_checks() {
+        // Adjacent collinear spans may touch. The cut into the hole is
+        // followed in both directions, which is also permitted.
+        let mut ring: Vec<Point> = (-2048..=2048).map(|x| [x, -100]).collect();
+        ring.extend([
+            [2048, 110],
+            [-2048, 110],
+            [-2048, 0],
+            [0, 0],
+            [0, 50],
+            [100, 50],
+            [100, 0],
+            [0, 0],
+            [-2048, 0],
+        ]);
+        for axis in 0..2 {
+            for _ in 0..2 {
+                for shift in [0, (1 << 30) - 2049, -(1 << 30) + 2049, 1 << 30] {
+                    let mut moved = ring.clone();
+                    for p in &mut moved {
+                        p[axis] += shift;
+                    }
+                    assert!(check_wide_spans(&moved));
+                    assert!(is_valid_closed_ring(&moved));
+                    let p = moved[0];
+                    let q = moved[7];
+                    moved.extend([p, q]);
+                    assert!(!check_wide_spans(&moved));
+                    assert!(!is_valid_closed_ring(&moved));
+                }
+                ring.reverse();
+            }
+            for p in &mut ring {
+                p.swap(0, 1);
+            }
+        }
+    }
 
     #[test]
     fn supporting_corner_distance_matches_four_edge_oracle() {
