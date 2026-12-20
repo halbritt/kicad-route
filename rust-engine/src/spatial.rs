@@ -64,6 +64,13 @@ pub(crate) trait QueryBounds: Copy {
     fn clipped(self) -> Option<CopperAabb>;
 }
 
+impl QueryBounds for CopperAabb {
+    #[inline(always)]
+    fn clipped(self) -> Option<CopperAabb> {
+        Some(self)
+    }
+}
+
 impl QueryBounds for SweptAabb {
     #[inline(always)]
     fn clipped(self) -> Option<CopperAabb> {
@@ -321,6 +328,10 @@ pub(crate) struct StaticSpatialIndex<P> {
 }
 
 impl<P: Copy + Eq> StaticSpatialIndex<P> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.root == NONE_U32
+    }
+
     pub fn new(items: impl IntoIterator<Item = (u32, u32, CopperAabb, P)>) -> Self {
         let (mut entries, mut payloads): (Vec<LeafEntry>, Vec<P>) = items
             .into_iter()

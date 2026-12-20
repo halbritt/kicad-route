@@ -6,6 +6,7 @@ mod budget;
 pub use budget::RouteControl;
 mod bus;
 mod centerlines;
+mod clearance;
 mod components;
 mod corners;
 #[cfg(feature = "cuda")]
@@ -28,6 +29,7 @@ mod thermal_access;
 #[cfg(feature = "route-trace")]
 mod trace;
 mod zones;
+use clearance::ViaPlan;
 use components::{span_mask, Copper};
 use model::*;
 use rayon::prelude::*;
@@ -226,6 +228,7 @@ pub struct Engine {
     bus_plan: bus::BusPlan,
     last_negotiation_stats: Option<negotiate::NegotiationStats>,
     last_block_generated: std::cell::Cell<bool>,
+    clearance: clearance::Plans,
     prefer_higher_g: bool,
     surface_search_share: Option<u64>,
     delay_profile_layers: std::collections::BTreeMap<u32, std::collections::BTreeSet<String>>,
@@ -1321,6 +1324,7 @@ impl ReadEngineSeed {
             bus_plan: bus::BusPlan::default(),
             last_negotiation_stats: None,
             last_block_generated: std::cell::Cell::new(false),
+            clearance: Default::default(),
             prefer_higher_g: self.prefer_higher_g,
             surface_search_share: self.surface_search_share,
             delay_profile_layers: self.delay_profile_layers.clone(),
@@ -1387,6 +1391,7 @@ impl Engine {
             last_negotiation_stats: None,
             bus_plan: bus::BusPlan::default(),
             last_block_generated: std::cell::Cell::new(false),
+            clearance: Default::default(),
             prefer_higher_g: false,
             surface_search_share: None,
             measure_initial: false,
@@ -1651,40 +1656,31 @@ impl Engine {
     fn check_edge(&self, net: u32, layer_idx: usize, a: Point, b: Point) -> Result<bool, Failure> {
         self.work.charge(1)?;
         let layer_name = &self.layer_names[layer_idx];
-        if !self.layer_policy.track_allowed(net, layer_idx)
-            || self.effective_rules.disallow_track_on(net, layer_name)
-            || self
+
+        if !self.delay_profile_layers.is_empty()
+            && self
                 .delay_profile_layers
                 .get(&net)
-                .is_some_and(|allowed| !allowed.contains(layer_name))
+                .is_some_and(|v| !v.contains(layer_name))
         {
             return Ok(false);
         }
-        let r = self.input.rules;
-        let width_nm = if net == 0 {
-            r.width_nm
-        } else {
-            match self.effective_rules.track_width_for(net, layer_name) {
-                Ok(w) => w,
-                Err(e) if e.status == Status::Unroutable => return Ok(false),
-                Err(e) => return Err(e),
-            }
+        let Some(plan) = self.edge_plan(net, layer_idx)? else {
+            return Ok(false);
         };
+        let r = self.input.rules;
+        let width_nm = plan.width_nm;
         let layer_slice = std::slice::from_ref(layer_name);
-        let edge_clr =
-            self.effective_rules
-                .edge_clearance_for(net, DruItemKind::Track, layer_slice);
-        let bounds = self.input.bounds;
+        let edge_clr = plan.edge_clearance;
         let margin = i128::from(width_nm) + 2 * i128::from(edge_clr);
-        for p in [a, b] {
-            for (i, value) in p.iter().enumerate() {
-                if 2 * i128::from(*value) < 2 * i128::from(bounds.min[i]) + margin
-                    || 2 * i128::from(*value) > 2 * i128::from(bounds.max[i]) - margin
-                {
-                    return Ok(false);
-                }
+        let region = seg_aabb(a, b, 0);
+        for i in 0..2 {
+            if region.min[i] < plan.bounds.min[i] || region.max[i] > plan.bounds.max[i] {
+                return Ok(false);
             }
         }
+        // The endpoints are now confined to the admitted board bounds.
+        let swept_box = |radius| seg_aabb(region.min, region.max, radius);
         if let Some(outline) = &self.input.board_outline {
             self.work.charge(1)?;
             if !self.inside_outline(a, outline) || !self.inside_outline(b, outline) {
@@ -1711,113 +1707,104 @@ impl Engine {
                 return Ok(false);
             }
         }
-        let ko_swept = Sweep(a, b, width_nm, 0);
-        let ko_flow = self.keepout_spatial[layer_idx].visit_matching(
-            ko_swept,
-            None,
-            &self.work,
-            |_, kg| {
-                self.work.charge(1)?;
-                if kg.no_tracks {
-                    let ra = &self.input.rule_areas[kg.rule_area_idx as usize];
-                    let (outer, holes) = if kg.poly_idx == 0 {
-                        (&ra.outer, &ra.holes)
-                    } else {
-                        let ep = &ra.extra_polygons[kg.poly_idx as usize - 1];
-                        (&ep.outer, &ep.holes)
+        if plan.has_areas {
+            let ko_swept = Sweep(a, b, width_nm, 0);
+            let ko_flow = self.keepout_spatial[layer_idx].visit_matching(
+                ko_swept,
+                None,
+                &self.work,
+                |_, kg| {
+                    self.work.charge(1)?;
+                    if kg.no_tracks {
+                        let ra = &self.input.rule_areas[kg.rule_area_idx as usize];
+                        let (outer, holes) = if kg.poly_idx == 0 {
+                            (&ra.outer, &ra.holes)
+                        } else {
+                            let ep = &ra.extra_polygons[kg.poly_idx as usize - 1];
+                            (&ep.outer, &ep.holes)
+                        };
+                        if geometry::track_near_rule_area_poly(a, b, width_nm, outer, holes) {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            if ko_flow.is_break() {
+                return Ok(false);
+            }
+
+            let max_zone_query_clr = self
+                .effective_rules
+                .max_pair_clearance_nm
+                .max(self.max_zone_local_clearance_nm);
+            let zone_swept = Sweep(a, b, width_nm, max_zone_query_clr);
+            let zone_flow = self.zone_fill_spatial[layer_idx].visit_matching(
+                zone_swept,
+                Some(net),
+                &self.work,
+                |_, zg| {
+                    self.work.charge(1)?;
+                    if zg.refillable {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    let z = &self.input.zones[zg.zone_idx as usize];
+                    let Some(lf) = z.layer_fills.iter().find(|lf| lf.layer == *layer_name) else {
+                        return Ok(ControlFlow::Continue(()));
                     };
-                    if geometry::track_near_rule_area_poly(a, b, width_nm, outer, holes) {
+                    let poly = &lf.polygons[zg.poly_idx as usize];
+                    let clr = self.effective_rules.pair_clearance(
+                        net,
+                        DruItemKind::Track,
+                        z.net,
+                        DruItemKind::Zone,
+                        layer_name,
+                        (z.local_clearance_nm > 0).then_some(z.local_clearance_nm),
+                    );
+                    if geometry::track_near_filled_polygon(
+                        a,
+                        b,
+                        width_nm,
+                        clr,
+                        &poly.outer,
+                        &poly.holes,
+                        false,
+                    ) {
                         return Ok(ControlFlow::Break(()));
                     }
-                }
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-        if ko_flow.is_break() {
-            return Ok(false);
-        }
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            if zone_flow.is_break() {
+                return Ok(false);
+            }
 
-        let max_zone_query_clr = self
-            .effective_rules
-            .max_pair_clearance_nm
-            .max(self.max_zone_local_clearance_nm);
-        let zone_swept = Sweep(a, b, width_nm, max_zone_query_clr);
-        let zone_flow = self.zone_fill_spatial[layer_idx].visit_matching(
-            zone_swept,
-            Some(net),
-            &self.work,
-            |_, zg| {
-                self.work.charge(1)?;
-                if zg.refillable {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let z = &self.input.zones[zg.zone_idx as usize];
-                let Some(lf) = z.layer_fills.iter().find(|lf| lf.layer == *layer_name) else {
-                    return Ok(ControlFlow::Continue(()));
-                };
-                let poly = &lf.polygons[zg.poly_idx as usize];
-                let clr = self.effective_rules.pair_clearance(
-                    net,
-                    DruItemKind::Track,
-                    z.net,
-                    DruItemKind::Zone,
-                    layer_name,
-                    (z.local_clearance_nm > 0).then_some(z.local_clearance_nm),
-                );
-                if geometry::track_near_filled_polygon(
-                    a,
-                    b,
-                    width_nm,
-                    clr,
-                    &poly.outer,
-                    &poly.holes,
-                    false,
-                ) {
-                    return Ok(ControlFlow::Break(()));
-                }
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-        if zone_flow.is_break() {
-            return Ok(false);
+            let spoke_flow = self.spoke_corridor_spatial[layer_idx].visit_matching(
+                zone_swept,
+                Some(net),
+                &self.work,
+                |_, sg| {
+                    self.work.charge(1)?;
+                    let sc = &self.spoke_corridors[sg.corridor_idx as usize];
+                    let clr = self.effective_rules.pair_clearance(
+                        net,
+                        DruItemKind::Track,
+                        sc.net,
+                        DruItemKind::Zone,
+                        layer_name,
+                        (sc.local_clearance_nm > 0).then_some(sc.local_clearance_nm),
+                    );
+                    if geometry::track_near_convex_poly(a, b, width_nm, clr, &sc.verts, 0, false) {
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            if spoke_flow.is_break() {
+                return Ok(false);
+            }
         }
-
-        let spoke_flow = self.spoke_corridor_spatial[layer_idx].visit_matching(
-            zone_swept,
-            Some(net),
-            &self.work,
-            |_, sg| {
-                self.work.charge(1)?;
-                let sc = &self.spoke_corridors[sg.corridor_idx as usize];
-                let clr = self.effective_rules.pair_clearance(
-                    net,
-                    DruItemKind::Track,
-                    sc.net,
-                    DruItemKind::Zone,
-                    layer_name,
-                    (sc.local_clearance_nm > 0).then_some(sc.local_clearance_nm),
-                );
-                if geometry::track_near_convex_poly(a, b, width_nm, clr, &sc.verts, 0, false) {
-                    return Ok(ControlFlow::Break(()));
-                }
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-        if spoke_flow.is_break() {
-            return Ok(false);
-        }
-
-        let mask_pad_clr = if layer_name == "F.Cu" || layer_name == "B.Cu" {
-            self.max_pad_mask_clearance_nm
-        } else {
-            0
-        };
-        let max_pad_query_clr = self
-            .effective_rules
-            .max_pair_clearance_nm
-            .max(self.max_pad_local_clearance_nm)
-            .max(mask_pad_clr);
-        let pad_swept = Sweep(a, b, width_nm, max_pad_query_clr);
+        let pad_swept = swept_box(plan.pad_radius);
         let pad_flow = self.pad_spatial[layer_idx].visit_matching(
             pad_swept,
             Some(net),
@@ -1882,7 +1869,7 @@ impl Engine {
         if pad_flow.is_break() {
             return Ok(false);
         }
-        let swept = Sweep(a, b, width_nm, self.effective_rules.max_pair_clearance_nm);
+        let swept = swept_box(plan.pair_radius);
         let track_flow = self.copper.visit_layer_candidates_with_net_filtered(
             layer_idx,
             swept,
@@ -1917,17 +1904,12 @@ impl Engine {
         }
 
         let layer_bit = 1u32 << layer_idx;
-        let max_via_query_clr = self
-            .effective_rules
-            .max_pair_clearance_nm
-            .max(self.effective_rules.max_hole_clearance_nm)
-            .max(r.same_net_hole_clearance_nm);
         let via_net_filter = if r.same_net_hole_clearance_nm > 0 {
             None
         } else {
             Some(net)
         };
-        let via_swept = Sweep(a, b, width_nm, max_via_query_clr);
+        let via_swept = swept_box(plan.pair_radius.max(plan.hole_radius));
         let via_flow = self.copper.visit_via_candidates_filtered(
             via_swept,
             via_net_filter,
@@ -2009,100 +1991,97 @@ impl Engine {
             return Ok(false);
         }
 
-        let hole_net_filter = if r.same_net_hole_clearance_nm > 0 {
-            None
-        } else {
-            Some(net)
-        };
-        let max_hole_clr = self
-            .effective_rules
-            .max_hole_clearance_nm
-            .max(r.same_net_hole_clearance_nm);
-        let hole_swept = Sweep(a, b, width_nm, max_hole_clr);
-        let holes_len = self.input.holes.len();
-        let hole_flow = self.hole_spatial.visit_matching(
-            hole_swept,
-            hole_net_filter,
-            &self.work,
-            |ordinal, drill| {
-                self.work.charge(1)?;
-                let idx = ordinal as usize;
-                let (entry_net, maybe_pad) = if idx < holes_len {
-                    (self.input.holes[idx].net, None)
-                } else {
-                    let p = &self.input.pads[idx - holes_len];
-                    (p.net, Some(p))
-                };
-                let clr = if entry_net == net && net != 0 {
-                    if r.same_net_hole_clearance_nm == 0 {
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                    if let Some(pad) = maybe_pad {
-                        if pad.layers.is_empty() || pad.layers.iter().any(|l| l == layer_name) {
-                            let seg = Track {
-                                id: String::new(),
-                                net,
-                                start: a,
-                                end: b,
-                                width_nm,
-                                locked: false,
-                                layer: layer_name.clone(),
-                            };
-                            if geometry::track_connects_pad(&seg, pad) {
-                                return Ok(ControlFlow::Continue(()));
+        if plan.has_holes {
+            let hole_swept = swept_box(plan.hole_radius);
+            let hole_net_filter = via_net_filter;
+            let holes_len = self.input.holes.len();
+            let hole_flow = self.hole_spatial.visit_matching(
+                hole_swept,
+                hole_net_filter,
+                &self.work,
+                |ordinal, drill| {
+                    self.work.charge(1)?;
+                    let idx = ordinal as usize;
+                    let (entry_net, maybe_pad) = if idx < holes_len {
+                        (self.input.holes[idx].net, None)
+                    } else {
+                        let p = &self.input.pads[idx - holes_len];
+                        (p.net, Some(p))
+                    };
+                    let clr = if entry_net == net && net != 0 {
+                        if r.same_net_hole_clearance_nm == 0 {
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                        if let Some(pad) = maybe_pad {
+                            if pad.layers.is_empty() || pad.layers.iter().any(|l| l == layer_name) {
+                                let seg = Track {
+                                    id: String::new(),
+                                    net,
+                                    start: a,
+                                    end: b,
+                                    width_nm,
+                                    locked: false,
+                                    layer: layer_name.clone(),
+                                };
+                                if geometry::track_connects_pad(&seg, pad) {
+                                    return Ok(ControlFlow::Continue(()));
+                                }
                             }
                         }
+                        r.same_net_hole_clearance_nm
+                    } else if let Some(pad) = maybe_pad {
+                        let p_layers = self.pad_layers(pad);
+                        self.effective_rules.pair_hole_clearance(
+                            net,
+                            DruItemKind::Track,
+                            layer_slice,
+                            entry_net,
+                            DruItemKind::Pad,
+                            p_layers,
+                        )
+                    } else {
+                        self.effective_rules.pair_hole_clearance(
+                            net,
+                            DruItemKind::Track,
+                            layer_slice,
+                            entry_net,
+                            DruItemKind::Hole,
+                            &self.layer_names,
+                        )
+                    };
+                    let hit = match *drill {
+                        DrillGeom::Circle { center, diameter } => geometry::point_near_segment(
+                            [i64::from(center[0]), i64::from(center[1])],
+                            a,
+                            b,
+                            i128::from(width_nm) + i128::from(diameter) + 2 * i128::from(clr),
+                            false,
+                        ),
+                        DrillGeom::Capsule {
+                            a: da,
+                            b: db,
+                            width,
+                        } => geometry::segments_near(
+                            a,
+                            b,
+                            [i64::from(da[0]), i64::from(da[1])],
+                            [i64::from(db[0]), i64::from(db[1])],
+                            i128::from(width_nm) + i128::from(width) + 2 * i128::from(clr),
+                            false,
+                        ),
+                    };
+                    if hit {
+                        return Ok(ControlFlow::Break(()));
                     }
-                    r.same_net_hole_clearance_nm
-                } else if let Some(pad) = maybe_pad {
-                    let p_layers = self.pad_layers(pad);
-                    self.effective_rules.pair_hole_clearance(
-                        net,
-                        DruItemKind::Track,
-                        layer_slice,
-                        entry_net,
-                        DruItemKind::Pad,
-                        p_layers,
-                    )
-                } else {
-                    self.effective_rules.pair_hole_clearance(
-                        net,
-                        DruItemKind::Track,
-                        layer_slice,
-                        entry_net,
-                        DruItemKind::Hole,
-                        &self.layer_names,
-                    )
-                };
-                let hit = match *drill {
-                    DrillGeom::Circle { center, diameter } => geometry::point_near_segment(
-                        [i64::from(center[0]), i64::from(center[1])],
-                        a,
-                        b,
-                        i128::from(width_nm) + i128::from(diameter) + 2 * i128::from(clr),
-                        false,
-                    ),
-                    DrillGeom::Capsule {
-                        a: da,
-                        b: db,
-                        width,
-                    } => geometry::segments_near(
-                        a,
-                        b,
-                        [i64::from(da[0]), i64::from(da[1])],
-                        [i64::from(db[0]), i64::from(db[1])],
-                        i128::from(width_nm) + i128::from(width) + 2 * i128::from(clr),
-                        false,
-                    ),
-                };
-                if hit {
-                    return Ok(ControlFlow::Break(()));
-                }
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-        if hole_flow.is_break() {
-            return Ok(false);
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            if hole_flow.is_break() {
+                return Ok(false);
+            }
+        }
+        if !plan.has_artwork_or_mask {
+            return Ok(true);
         }
         if !self.edge_clears_artwork(net, layer_idx, a, b, width_nm)? {
             return Ok(false);
@@ -2560,63 +2539,20 @@ impl Engine {
         prior_vias: &[search::PlacedViaKey],
     ) -> Result<Option<(i64, i64)>, Failure> {
         self.work.charge(1)?;
-        let l_count = self.layer_names.len();
-        if l_count < 2
-            || start_idx >= end_idx
-            || end_idx >= l_count
-            || !self.layer_policy.via_allowed(net, start_idx, end_idx)
-        {
+
+        let Some(plan) = self.via_plan(net, start_idx, end_idx, kind, prior_vias.len())? else {
             return Ok(None);
-        }
-        match kind {
-            ViaKind::Through => {
-                if start_idx != 0 || end_idx + 1 != l_count {
-                    return Ok(None);
-                }
-            }
-            ViaKind::BlindBuried => {
-                if !self.effective_rules.allow_blind_buried_vias
-                    || (start_idx == 0 && end_idx + 1 == l_count)
-                {
-                    return Ok(None);
-                }
-            }
-            ViaKind::Micro => {
-                if !self.effective_rules.allow_microvias
-                    || end_idx != start_idx + 1
-                    || (start_idx != 0 && end_idx + 1 != l_count)
-                {
-                    return Ok(None);
-                }
-            }
-        }
-        if let Some(max_vc) = self.effective_rules.net(net).max_via_count {
-            if self.copper.via_count_for_net(net) + prior_vias.len() + 1 > max_vc as usize {
-                return Ok(None);
-            }
-        }
+        };
         let span_layers = &self.layer_names[start_idx..=end_idx];
-        if self.effective_rules.disallow_via_on(net, span_layers) {
-            return Ok(None);
-        }
-        let (diam, drill) =
-            match self
-                .effective_rules
-                .via_dims_for(net, kind == ViaKind::Micro, span_layers)
-            {
-                Ok(dims) => dims,
-                Err(e) if e.status == Status::Unroutable => return Ok(None),
-                Err(e) => return Err(e),
-            };
-        let edge_clr = self
-            .effective_rules
-            .edge_clearance_for(net, DruItemKind::Via, span_layers);
-        let bounds = self.input.bounds;
+        let ViaPlan {
+            diam,
+            drill,
+            edge_clearance: edge_clr,
+            ..
+        } = plan;
         let margin = i128::from(diam) + 2 * i128::from(edge_clr);
-        for (i, value) in at.iter().enumerate() {
-            if 2 * i128::from(*value) < 2 * i128::from(bounds.min[i]) + margin
-                || 2 * i128::from(*value) > 2 * i128::from(bounds.max[i]) - margin
-            {
+        for (i, &x) in at.iter().enumerate() {
+            if x < plan.bounds.min[i] || x > plan.bounds.max[i] {
                 return Ok(None);
             }
         }
@@ -2735,111 +2671,99 @@ impl Engine {
                 }
             }
         }
-        let mask_pad_clr = self.max_pad_mask_clearance_nm;
-        let any_outer_layer = (start_idx..=end_idx)
-            .any(|idx| matches!(self.layer_names[idx].as_str(), "F.Cu" | "B.Cu"));
-        let max_copper_query_clr = self
-            .effective_rules
-            .max_pair_clearance_nm
-            .max(self.max_pad_local_clearance_nm)
-            .max(self.max_zone_local_clearance_nm)
-            .max(self.effective_rules.max_hole_clearance_nm)
-            .max(if any_outer_layer { mask_pad_clr } else { 0 });
 
+        let swept = seg_aabb(at, at, plan.copper_radius);
         for l_idx in start_idx..=end_idx {
             let layer_name = &self.layer_names[l_idx];
             let layer_slice = std::slice::from_ref(layer_name);
-            let ko_swept = Sweep(at, at, diam, 0);
-            let ko_flow = self.keepout_spatial[l_idx].visit_matching(
-                ko_swept,
-                None,
-                &self.work,
-                |_, kg| {
-                    self.work.charge(1)?;
-                    if kg.no_vias {
-                        let ra = &self.input.rule_areas[kg.rule_area_idx as usize];
-                        let (outer, holes) = if kg.poly_idx == 0 {
-                            (&ra.outer, &ra.holes)
-                        } else {
-                            let ep = &ra.extra_polygons[kg.poly_idx as usize - 1];
-                            (&ep.outer, &ep.holes)
+            if plan.has_areas {
+                let ko_swept = seg_aabb(at, at, plan.keepout_radius);
+                let ko_flow = self.keepout_spatial[l_idx].visit_matching(
+                    ko_swept,
+                    None,
+                    &self.work,
+                    |_, kg| {
+                        self.work.charge(1)?;
+                        if kg.no_vias {
+                            let ra = &self.input.rule_areas[kg.rule_area_idx as usize];
+                            let (outer, holes) = if kg.poly_idx == 0 {
+                                (&ra.outer, &ra.holes)
+                            } else {
+                                let ep = &ra.extra_polygons[kg.poly_idx as usize - 1];
+                                (&ep.outer, &ep.holes)
+                            };
+                            if geometry::via_near_rule_area_poly(at, diam, outer, holes) {
+                                return Ok(ControlFlow::Break(()));
+                            }
+                        }
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )?;
+                if ko_flow.is_break() {
+                    return Ok(None);
+                }
+                let zone_swept = seg_aabb(at, at, plan.zone_radius);
+                let zone_flow = self.zone_fill_spatial[l_idx].visit_matching(
+                    zone_swept,
+                    Some(net),
+                    &self.work,
+                    |_, zg| {
+                        self.work.charge(1)?;
+                        if zg.refillable {
+                            return Ok(ControlFlow::Continue(()));
+                        }
+                        let z = &self.input.zones[zg.zone_idx as usize];
+                        let Some(lf) = z.layer_fills.iter().find(|lf| lf.layer == *layer_name)
+                        else {
+                            return Ok(ControlFlow::Continue(()));
                         };
-                        if geometry::via_near_rule_area_poly(at, diam, outer, holes) {
+                        let poly = &lf.polygons[zg.poly_idx as usize];
+                        let clr = self.effective_rules.pair_clearance_on_layer(
+                            (net, DruItemKind::Via, span_layers),
+                            (z.net, DruItemKind::Zone, &[]),
+                            layer_name,
+                            (z.local_clearance_nm > 0).then_some(z.local_clearance_nm),
+                        );
+                        if geometry::track_near_filled_polygon(
+                            at,
+                            at,
+                            diam,
+                            clr,
+                            &poly.outer,
+                            &poly.holes,
+                            false,
+                        ) {
                             return Ok(ControlFlow::Break(()));
                         }
-                    }
-                    Ok(ControlFlow::Continue(()))
-                },
-            )?;
-            if ko_flow.is_break() {
-                return Ok(None);
-            }
-            let zone_swept = Sweep(
-                at,
-                at,
-                diam,
-                self.effective_rules
-                    .max_pair_clearance_nm
-                    .max(self.max_zone_local_clearance_nm),
-            );
-            let zone_flow = self.zone_fill_spatial[l_idx].visit_matching(
-                zone_swept,
-                Some(net),
-                &self.work,
-                |_, zg| {
-                    self.work.charge(1)?;
-                    if zg.refillable {
-                        return Ok(ControlFlow::Continue(()));
-                    }
-                    let z = &self.input.zones[zg.zone_idx as usize];
-                    let Some(lf) = z.layer_fills.iter().find(|lf| lf.layer == *layer_name) else {
-                        return Ok(ControlFlow::Continue(()));
-                    };
-                    let poly = &lf.polygons[zg.poly_idx as usize];
-                    let clr = self.effective_rules.pair_clearance_on_layer(
-                        (net, DruItemKind::Via, span_layers),
-                        (z.net, DruItemKind::Zone, &[]),
-                        layer_name,
-                        (z.local_clearance_nm > 0).then_some(z.local_clearance_nm),
-                    );
-                    if geometry::track_near_filled_polygon(
-                        at,
-                        at,
-                        diam,
-                        clr,
-                        &poly.outer,
-                        &poly.holes,
-                        false,
-                    ) {
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    Ok(ControlFlow::Continue(()))
-                },
-            )?;
-            if zone_flow.is_break() {
-                return Ok(None);
-            }
-            let spoke_flow = self.spoke_corridor_spatial[l_idx].visit_matching(
-                zone_swept,
-                Some(net),
-                &self.work,
-                |_, sg| {
-                    self.work.charge(1)?;
-                    let sc = &self.spoke_corridors[sg.corridor_idx as usize];
-                    let clr = self.effective_rules.pair_clearance_on_layer(
-                        (net, DruItemKind::Via, span_layers),
-                        (sc.net, DruItemKind::Zone, &[]),
-                        layer_name,
-                        (sc.local_clearance_nm > 0).then_some(sc.local_clearance_nm),
-                    );
-                    if geometry::track_near_convex_poly(at, at, diam, clr, &sc.verts, 0, false) {
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    Ok(ControlFlow::Continue(()))
-                },
-            )?;
-            if spoke_flow.is_break() {
-                return Ok(None);
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )?;
+                if zone_flow.is_break() {
+                    return Ok(None);
+                }
+                let spoke_flow = self.spoke_corridor_spatial[l_idx].visit_matching(
+                    zone_swept,
+                    Some(net),
+                    &self.work,
+                    |_, sg| {
+                        self.work.charge(1)?;
+                        let sc = &self.spoke_corridors[sg.corridor_idx as usize];
+                        let clr = self.effective_rules.pair_clearance_on_layer(
+                            (net, DruItemKind::Via, span_layers),
+                            (sc.net, DruItemKind::Zone, &[]),
+                            layer_name,
+                            (sc.local_clearance_nm > 0).then_some(sc.local_clearance_nm),
+                        );
+                        if geometry::track_near_convex_poly(at, at, diam, clr, &sc.verts, 0, false)
+                        {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                        Ok(ControlFlow::Continue(()))
+                    },
+                )?;
+                if spoke_flow.is_break() {
+                    return Ok(None);
+                }
             }
             let disallow_smd_via_in_pad = self
                 .input
@@ -2856,12 +2780,7 @@ impl Engine {
             } else {
                 Some(net)
             };
-            let pad_swept = Sweep(
-                at,
-                at,
-                diam.max(drill),
-                max_copper_query_clr.max(r.same_net_hole_clearance_nm),
-            );
+            let pad_swept = swept;
             let pad_flow = self.pad_spatial[l_idx].visit_matching(
                 pad_swept,
                 pad_net_filter,
@@ -2996,12 +2915,7 @@ impl Engine {
             } else {
                 Some(net)
             };
-            let trk_swept = Sweep(
-                at,
-                at,
-                diam.max(drill),
-                max_copper_query_clr.max(r.same_net_hole_clearance_nm),
-            );
+            let trk_swept = swept;
             let trk_flow = self.copper.visit_layer_candidates_with_net_filtered(
                 l_idx,
                 trk_swept,
@@ -3090,6 +3004,9 @@ impl Engine {
                     .set(self.copper.last_hit_generated());
                 return Ok(None);
             }
+            if !plan.has_artwork_or_mask {
+                continue;
+            }
             let art_flow = self.artwork_spatial[l_idx].visit_matching(
                 trk_swept,
                 Some(net),
@@ -3157,102 +3074,104 @@ impl Engine {
             }
         }
 
-        let max_hole_clr = self
-            .effective_rules
-            .max_hole_clearance_nm
-            .max(self.effective_rules.max_hole_to_hole_nm)
-            .max(r.same_net_hole_clearance_nm);
-        let hole_swept = Sweep(at, at, diam, max_hole_clr);
-        let holes_len = self.input.holes.len();
-        let hole_flow = self.hole_spatial.visit_matching(
-            hole_swept,
-            None,
-            &self.work,
-            |ordinal, other_drill| {
-                self.work.charge(1)?;
-                let idx = ordinal as usize;
-                let (entry_net, entry_at, entry_shape, maybe_pad) = if idx < holes_len {
-                    let h = &self.input.holes[idx];
-                    (h.net, h.at, &h.shape, None)
-                } else {
-                    let p = &self.input.pads[idx - holes_len];
-                    (p.net, p.at, p.drill.as_ref().unwrap(), Some(p))
-                };
-                let (hole_kind, hole_layers) = match maybe_pad {
-                    Some(p) => (DruItemKind::Pad, self.pad_layers(p)),
-                    None => (DruItemKind::Hole, self.layer_names.as_slice()),
-                };
-                // Physical drills (both non-plated/plated Hole and PTH Pad.drill) traverse all layers.
-                let h2h = self.effective_rules.pair_hole_to_hole(
-                    net,
-                    DruItemKind::Via,
-                    span_layers,
-                    entry_net,
-                    hole_kind,
-                    &self.layer_names,
-                );
-                if geometry::holes_near(at, &my_drill, entry_at, entry_shape, h2h, false) {
-                    return Ok(ControlFlow::Break(()));
-                }
-                if entry_net != net || entry_net == 0 {
-                    let hole_clr = self.effective_rules.pair_hole_clearance(
+        if plan.has_holes {
+            let hole_swept = seg_aabb(at, at, plan.hole_radius);
+            let holes_len = self.input.holes.len();
+            let hole_flow = self.hole_spatial.visit_matching(
+                hole_swept,
+                None,
+                &self.work,
+                |ordinal, other_drill| {
+                    self.work.charge(1)?;
+                    let idx = ordinal as usize;
+                    let (entry_net, entry_at, entry_shape, maybe_pad) = if idx < holes_len {
+                        let h = &self.input.holes[idx];
+                        (h.net, h.at, &h.shape, None)
+                    } else {
+                        let p = &self.input.pads[idx - holes_len];
+                        (p.net, p.at, p.drill.as_ref().unwrap(), Some(p))
+                    };
+                    let (hole_kind, hole_layers) = match maybe_pad {
+                        Some(p) => (DruItemKind::Pad, self.pad_layers(p)),
+                        None => (DruItemKind::Hole, self.layer_names.as_slice()),
+                    };
+                    // Physical drills (both non-plated/plated Hole and PTH Pad.drill) traverse all layers.
+                    let h2h = self.effective_rules.pair_hole_to_hole(
                         net,
                         DruItemKind::Via,
                         span_layers,
                         entry_net,
                         hole_kind,
-                        hole_layers,
+                        &self.layer_names,
                     );
-                    let via_copper = DrillShape::Circle { diameter_nm: diam };
-                    if geometry::holes_near(at, &via_copper, entry_at, entry_shape, hole_clr, false)
-                    {
+                    if geometry::holes_near(at, &my_drill, entry_at, entry_shape, h2h, false) {
                         return Ok(ControlFlow::Break(()));
                     }
-                } else if r.same_net_hole_clearance_nm > 0 {
-                    let connects = match maybe_pad {
-                        Some(pad) => {
-                            let synth = Via {
-                                id: String::new(),
-                                net,
-                                at,
-                                diameter_nm: diam,
-                                drill_nm: drill,
-                                start_layer: self.layer_names[start_idx].clone(),
-                                end_layer: self.layer_names[end_idx].clone(),
-                                kind,
-                                locked: false,
-                            };
-                            Copper::Pad(pad).native_contact(
-                                Copper::Via(&synth),
-                                &self.layer_names,
-                                &self.work,
-                            )?
-                        }
-                        None => false,
-                    };
-                    if !connects {
+                    if entry_net != net || entry_net == 0 {
+                        let hole_clr = self.effective_rules.pair_hole_clearance(
+                            net,
+                            DruItemKind::Via,
+                            span_layers,
+                            entry_net,
+                            hole_kind,
+                            hole_layers,
+                        );
                         let via_copper = DrillShape::Circle { diameter_nm: diam };
                         if geometry::holes_near(
                             at,
                             &via_copper,
                             entry_at,
                             entry_shape,
-                            r.same_net_hole_clearance_nm,
+                            hole_clr,
                             false,
                         ) {
                             return Ok(ControlFlow::Break(()));
                         }
+                    } else if r.same_net_hole_clearance_nm > 0 {
+                        let connects = match maybe_pad {
+                            Some(pad) => {
+                                let synth = Via {
+                                    id: String::new(),
+                                    net,
+                                    at,
+                                    diameter_nm: diam,
+                                    drill_nm: drill,
+                                    start_layer: self.layer_names[start_idx].clone(),
+                                    end_layer: self.layer_names[end_idx].clone(),
+                                    kind,
+                                    locked: false,
+                                };
+                                Copper::Pad(pad).native_contact(
+                                    Copper::Via(&synth),
+                                    &self.layer_names,
+                                    &self.work,
+                                )?
+                            }
+                            None => false,
+                        };
+                        if !connects {
+                            let via_copper = DrillShape::Circle { diameter_nm: diam };
+                            if geometry::holes_near(
+                                at,
+                                &via_copper,
+                                entry_at,
+                                entry_shape,
+                                r.same_net_hole_clearance_nm,
+                                false,
+                            ) {
+                                return Ok(ControlFlow::Break(()));
+                            }
+                        }
                     }
-                }
-                let _ = other_drill;
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-        if hole_flow.is_break() {
-            return Ok(None);
+                    let _ = other_drill;
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+            if hole_flow.is_break() {
+                return Ok(None);
+            }
         }
-
-        let via_swept = Sweep(at, at, diam, max_copper_query_clr.max(max_hole_clr));
+        let via_swept = seg_aabb(at, at, plan.via_radius);
         let via_flow = self.copper.visit_via_candidates_filtered(
             via_swept,
             None,
