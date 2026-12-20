@@ -16,6 +16,7 @@ use std::{
 #[cfg(feature = "congestion-experiment")]
 pub(crate) mod congestion_experiment;
 mod covered_terminal;
+mod history_index;
 #[cfg(any(test, feature = "blocker-experiment"))]
 mod local_query;
 mod restored_branches;
@@ -205,7 +206,7 @@ pub struct CongestionHistory {
     // Queue expansion makes many point lookups, most of them misses.
     // Range probes still need the same ordered keys and charge sequence.
     cells: rustc_hash::FxHashMap<(u8, i64, i64), u64>,
-    ordered: BTreeSet<(u8, i64, i64)>,
+    ordered: history_index::Rows,
     eviction_index: BTreeSet<(u64, u8, i64, i64)>,
     peak_cells: usize,
     evictions: u64,
@@ -228,7 +229,7 @@ impl CongestionHistory {
             #[cfg(feature = "congestion-experiment")]
             experiment: congestion_experiment::Experiment::configured(),
             cells: rustc_hash::FxHashMap::default(),
-            ordered: BTreeSet::new(),
+            ordered: Default::default(),
             eviction_index: BTreeSet::new(),
             peak_cells: 0,
             evictions: 0,
@@ -254,8 +255,12 @@ impl CongestionHistory {
 
     #[cfg(test)]
     fn index_consistent(&self) -> bool {
-        self.cells.len() == self.ordered.len()
-            && self.ordered.iter().all(|k| self.cells.contains_key(k))
+        self.cells.len() == self.ordered.keys().len()
+            && self
+                .ordered
+                .keys()
+                .iter()
+                .all(|k| self.cells.contains_key(k))
             && self.cells.len() == self.eviction_index.len()
             && self
                 .cells
@@ -275,12 +280,12 @@ impl CongestionHistory {
     fn rollback(&mut self, ckpt: HistoryCheckpoint) {
         for (key, prev_opt) in ckpt.undo.into_iter().rev() {
             if let Some(cur_w) = self.cells.remove(&key) {
-                self.ordered.remove(&key);
+                self.ordered.edit().remove(&key);
                 let removed = self.eviction_index.remove(&(cur_w, key.0, key.1, key.2));
                 debug_assert!(removed);
             }
             if let Some(prev_w) = prev_opt {
-                self.ordered.insert(key);
+                self.ordered.edit().insert(key);
                 self.cells.insert(key, prev_w);
                 self.eviction_index.insert((prev_w, key.0, key.1, key.2));
             }
@@ -322,34 +327,26 @@ impl CongestionHistory {
         let ys = ay.min(by)..=ay.max(by);
         let diagonal = a != b && a[0].abs_diff(b[0]) == a[1].abs_diff(b[1]);
         engine.charge_work(1)?;
-        for &(_, x, y) in self
-            .ordered
-            .range((layer, ax.min(bx), *ys.start())..=(layer, ax.max(bx), *ys.end()))
-        {
-            engine.charge_work(1)?;
-            let weight = self.effective_weight((layer, x, y));
-            if weight == 0 || !ys.contains(&y) {
-                continue;
-            }
-            if diagonal {
-                // In board coordinates the line has constant x-y or x+y.
-                // Its value over this cell ranges from one integer corner
-                // to the opposite corner. The high grid boundary belongs
-                // to the following cell, including at a diagonal corner.
-                let lo = [origin[0] + x * grid, origin[1] + y * grid];
-                let hi = lo.map(|v| v + grid - 1);
-                let (min, line, max) = if (b[0] > a[0]) == (b[1] > a[1]) {
-                    (lo[0] - hi[1], a[0] - a[1], hi[0] - lo[1])
-                } else {
-                    (lo[0] + lo[1], a[0] + a[1], hi[0] + hi[1])
-                };
-                if line < min || line > max {
-                    continue;
+        self.ordered
+            .clear(engine.work(), layer, ax.min(bx)..=ax.max(bx), ys, |x, y| {
+                if diagonal {
+                    // In board coordinates the line has constant x-y or x+y.
+                    // Its value over this cell ranges from one integer corner
+                    // to the opposite corner. The high grid boundary belongs
+                    // to the following cell, including at a diagonal corner.
+                    let lo = [origin[0] + x * grid, origin[1] + y * grid];
+                    let hi = lo.map(|v| v + grid - 1);
+                    let (min, line, max) = if (b[0] > a[0]) == (b[1] > a[1]) {
+                        (lo[0] - hi[1], a[0] - a[1], hi[0] - lo[1])
+                    } else {
+                        (lo[0] + lo[1], a[0] + a[1], hi[0] + hi[1])
+                    };
+                    if line < min || line > max {
+                        return true;
+                    }
                 }
-            }
-            return Ok(false);
-        }
-        Ok(true)
+                self.effective_weight((layer, x, y)) == 0
+            })
     }
 
     /// Price each directed fine-grid move, including the clipped last move.
@@ -475,7 +472,7 @@ impl CongestionHistory {
                 }
                 #[cfg(feature = "congestion-experiment")]
                 self.experiment.evict(evict_key);
-                self.ordered.remove(&evict_key);
+                self.ordered.edit().remove(&evict_key);
                 let removed = self.cells.remove(&evict_key);
                 debug_assert_eq!(removed, Some(evict_w));
                 self.evictions = self.evictions.saturating_add(1);
@@ -489,7 +486,7 @@ impl CongestionHistory {
         }
         #[cfg(feature = "congestion-experiment")]
         self.experiment.increment(key, init_w);
-        self.ordered.insert(key);
+        self.ordered.edit().insert(key);
         self.cells.insert(key, init_w);
         self.eviction_index.insert((init_w, key.0, key.1, key.2));
         self.peak_cells = self.peak_cells.max(self.cells.len());
@@ -4428,6 +4425,33 @@ mod tests {
         let (unit_edge_cost, _, _) = join(&engine, &history);
         assert_eq!(cost, unit_edge_cost);
         assert!(path.iter().any(|p| p[1] != 8_000_000));
+    }
+
+    #[test]
+    fn history_column_index_tracks_insertions_and_rollback() {
+        let engine = Engine::new(test_input()).unwrap();
+        let mut h = CongestionHistory::new();
+        for x in 0..32 {
+            h.add_weight((0, x, -8), 2, &engine).unwrap();
+        }
+        let clear =
+            |h: &CongestionHistory| h.unpenalized_track(&engine, 0, [10, 20], [45, 20]).unwrap();
+        for _ in 0..8 {
+            assert!(clear(&h));
+        }
+        let mut checkpoint = h.checkpoint();
+        let key = (0, 3, 2);
+        h.add_weight_logged(key, 4, &engine, Some(&mut checkpoint))
+            .unwrap();
+        for _ in 0..8 {
+            assert!(!clear(&h));
+        }
+        h.rollback(checkpoint);
+        assert_eq!(h.effective_weight(key), 0);
+        for _ in 0..8 {
+            assert!(clear(&h));
+        }
+        assert!(h.index_consistent());
     }
 
     #[test]
