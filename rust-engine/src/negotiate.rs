@@ -1872,6 +1872,19 @@ fn analyze_blockers_with_lookup(
     Ok(ranked)
 }
 
+fn pending_units(
+    engine: &Engine,
+    adapter: &dyn RouteUnitAdapter,
+    units: &[UnitSpec],
+) -> Result<usize, Failure> {
+    let mut pending = 0;
+    for unit in units {
+        engine.charge_work(1)?;
+        pending += usize::from(!adapter.is_unit_complete(engine, unit.id)?);
+    }
+    Ok(pending)
+}
+
 fn trial_cap_for_engine(
     engine: &Engine,
     batch_limit: u64,
@@ -3095,16 +3108,17 @@ fn solve_with_adapter_units_inner(
     let multilayer_grid = tx.engine.strategy().bank_skew_first
         && tx.engine.layer_count() > 2
         && tx.engine.has_multilayer_refill;
-    if units.len() > 1
+    let drilled_grid = shared && two_layer_seed(tx.engine);
+    let use_grid = units.len() > 1
         && adapter.as_single_ended().is_some()
-        && (multilayer_grid || (shared && !recover && two_layer_seed(tx.engine)))
+        && (multilayer_grid || drilled_grid)
         && !tx
             .engine
             .input
             .pads
             .iter()
-            .any(|p| p.net != 0 && p.drill.is_none())
-    {
+            .any(|p| p.net != 0 && p.drill.is_none());
+    if use_grid && (multilayer_grid || !recover) {
         crate::search::sampled_connections::drill_grid::seed(
             tx.engine,
             units,
@@ -3249,6 +3263,14 @@ fn solve_with_adapter_units_inner(
     let mut saw_any_blockers = false;
     let mut saw_truncated_frontier = false;
 
+    // The drilled grid and the recovery sweep can already have connected
+    // most units. Share the initial trial allowance among those still open,
+    // while visiting every unit. A later exchange can reopen other nets.
+    let trial_units = if recover && use_grid && drilled_grid {
+        pending_units(tx.engine, adapter, units)?
+    } else {
+        units.len()
+    };
     let mut remaining_units = units.iter().peekable();
     let mut checked_exchange = false;
     while let Some(&u) = remaining_units.peek() {
@@ -3260,7 +3282,7 @@ fn solve_with_adapter_units_inner(
         let can_rip_any =
             routed_rippable_count > 0 || (u.priority_tier == 0 && routed_any_count > 0);
         let t_cap = if can_rip_any && !no_trial_cap.contains(&u.id) {
-            trial_cap_for_engine(tx.engine, batch_limit, units.len(), max_ok_unit_exp)
+            trial_cap_for_engine(tx.engine, batch_limit, trial_units, max_ok_unit_exp)
         } else {
             None
         };
@@ -3926,6 +3948,56 @@ mod tests {
             stackup: Vec::new(),
             routing_options: None,
         }
+    }
+
+    #[test]
+    fn drill_grid_recovery_counts_only_open_units_for_initial_trials() {
+        let mut input = test_input();
+        let pair = std::mem::take(&mut input.pads);
+        input.nets.clear();
+        for net in 1..=9 {
+            let y = i64::from(net) * 10;
+            input.nets.push(Net {
+                id: net,
+                name: format!("N{net}"),
+            });
+            for (index, pad) in pair.iter().enumerate() {
+                let mut p = pad.clone();
+                p.net = net;
+                p.at[1] = y;
+                p.id = format!("10000000-0000-4000-8000-{net:011}{index}");
+                input.pads.push(p);
+            }
+            input.tracks.push(Track {
+                id: format!("20000000-0000-4000-8000-{net:012}"),
+                net,
+                layer: "F.Cu".into(),
+                width_nm: 2,
+                locked: true,
+                start: [10, y],
+                end: [if net == 9 { 50 } else { 90 }, y],
+            });
+        }
+        let mut engine = Engine::new(input).unwrap();
+        let adapter = SingleEndedAdapter::all();
+        let units = adapter.units(&engine).unwrap();
+        assert_eq!(units.len(), 9);
+        assert_eq!(pending_units(&engine, &adapter, &units).unwrap(), 1);
+        engine
+            .insert_path(
+                9,
+                crate::search::Path {
+                    points: vec![[50, 90], [90, 90]],
+                    edges: vec![crate::search::PathEdge::Track {
+                        start: [50, 90],
+                        end: [90, 90],
+                        layer: 0,
+                    }],
+                    steps: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(pending_units(&engine, &adapter, &units).unwrap(), 0);
     }
 
     #[test]

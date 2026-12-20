@@ -136,6 +136,14 @@ repairs and renamed outputs take the separate DRC path. The operation
 identifies reuse in `native_apply_validate` and includes the original child
 record. The connectivity, introduced-violation and pour checks still run.
 
+On a two-layer board, KiCad can save a non-plated hole's outer-layer
+selector (`F&B.Cu`) as all copper layers (`*.Cu`). The distinction matters
+if the designer adds inner layers later. The Rust writer matches the hole
+and its footprint by UUID and stages the original selector again. The
+proposal retains explicit setup options and KiCad's migrated plot layer
+mapping. A separate native refill must reproduce the entire graded file
+byte for byte and pass the DRC and connectivity checks before publication.
+
 If the source has a KiCad project or custom rule file, the router publishes
 each one beside the PCB under the output basename. For example,
 `routed.kicad_pcb` uses `routed.kicad_pro` and `routed.kicad_dru`.
@@ -257,6 +265,17 @@ checks and merge real components in a transaction. On retries the search
 also checks individual steps to avoid repeating a blocked crossing.
 Seeding draws from the same work and expansion limits as negotiation.
 Single-face refill, measured repairs and bus routing skip this strategy.
+
+For a board with several outline polygons, only polygons whose bounds
+contain active terminals contribute to the sampling extent. The search
+excludes grid points in the gaps between those bounds. It checks every
+step against the original geometry from the first pass, so adjacent
+samples cannot bridge a cutout or the gap between two boards.
+
+After a drilled grid search reaches recovery, the negotiator counts the
+nets that still have disconnected components. Only these nets contribute
+to the initial per-net trial limit. It still verifies all nets and charges
+the connectivity checks against the original work budget.
 
 ### Repeated work across routing strategies
 

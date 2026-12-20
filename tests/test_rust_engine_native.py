@@ -5923,6 +5923,46 @@ def zoned_text_source(native_board, tmp_path):
     return source, rules
 
 
+def test_native_refill_retains_outer_layer_only_mounting_holes(zoned_text_source, guarded_cli, tmp_path):
+    run, _ = guarded_cli
+    source, rules = zoned_text_source
+    board = pcbnew.LoadBoard(str(source))
+    fp = pcbnew.FOOTPRINT(board)
+    fp.SetReference('MH1')
+    fp.SetPosition(pcbnew.VECTOR2I(3_000_000, 3_000_000))
+    board.Add(fp)
+    hole = pcbnew.PAD(fp)
+    hole.SetAttribute(pcbnew.PAD_ATTRIB_NPTH)
+    hole.SetPosition(fp.GetPosition())
+    hole.SetShape(pcbnew.PAD_SHAPE_CIRCLE)
+    hole.SetSize(pcbnew.VECTOR2I(800_000, 800_000))
+    hole.SetDrillSize(pcbnew.VECTOR2I(800_000, 800_000))
+    hole.SetLayerSet(hole.UnplatedHoleMask())
+    fp.Add(hole)
+    assert pcbnew.SaveBoard(str(source), board)
+    text = source.read_text()
+    assert text.count('(layers "*.Cu" "*.Mask")') == 1
+    source.write_text(text.replace('(layers "*.Cu" "*.Mask")', '(layers "F&B.Cu" "*.Mask")'))
+    original = source.read_bytes()
+
+    def pads(path):
+        loaded = pcbnew.LoadBoard(str(path))
+        return {p.m_Uuid.AsString(): (p.GetLayerSet().FmtHex(), tuple(p.GetPosition()))
+                for p in loaded.GetPads()}
+
+    target = tmp_path / 'outer-only.kicad_pcb'
+    proc = run([str(_built_rust_engine(run)), 'route-native', str(source), str(target),
+                '--threads', '1', '--protect', 'existing', '--rules', str(rules)])
+    op = json.loads(proc.stdout)
+    assert op['status'] == 'complete' and op['apply_backend'] == 'rust'
+    assert source.read_bytes() == original
+    assert pads(source) == pads(target)
+    assert '(layers "F&B.Cu" "*.Mask")' in target.read_text()
+    checks = [phase for phase in op['phases'] if 'outer-layer pads' in (phase.get('detail') or '')]
+    assert len(checks) == 1
+    assert {'--refill-zones', '--save-board'} <= set(checks[0]['child']['argv'])
+
+
 def test_zoned_fallback_reuses_a_separate_source_check(zoned_text_source, guarded_cli, tmp_path):
     run, _ = guarded_cli
     engine = _built_rust_engine(run)

@@ -61,7 +61,7 @@ fn channel_center_is_reserved_before_filling_regular_rows() {
     let mut input = layout();
     input.pads[1].at[0] = 1_800_000;
     let e = Engine::new(input).unwrap();
-    let x = axis(&e, 0, 200_001, 150_000).unwrap();
+    let x = axis(&e, e.input.bounds, 0, 200_001, 150_000).unwrap();
     assert!(x.contains(&1_350_000));
     assert!(x.windows(2).all(|p| p[1] - p[0] >= 200_001));
 }
@@ -313,4 +313,48 @@ fn retry_avoids_a_crossing_between_clear_grid_points() {
     assert_eq!(tracks.len(), 1);
     assert_eq!(tracks[0].layer, "B.Cu");
     assert_eq!(e.copper.generated_vias().count(), 0);
+}
+
+fn separated_panels() -> Input {
+    let mut input = two_layer();
+    let strip = |lo, hi| OutlinePolygon {
+        outer: vec![[0, lo], [6_000_000, lo], [6_000_000, hi], [0, hi]],
+        holes: vec![],
+    };
+    input.board_outline = Some(crate::model::BoardOutline {
+        polygons: vec![strip(0, 1_850_000), strip(2_500_000, 5_000_000)],
+    });
+    input
+}
+
+#[test]
+fn sampling_extent_uses_only_panels_with_active_terminals() {
+    let e = Engine::new(separated_panels()).unwrap();
+    let regions = terminal_regions(&e, &BTreeSet::from([1])).unwrap();
+    assert_eq!(regions.len(), 1);
+    let b = extent(&regions, e.input.bounds);
+    assert_eq!(b.min, [0, 2_500_000]);
+    assert_eq!(b.max, [6_000_000, 5_000_000]);
+    let all = terminal_regions(&e, &BTreeSet::from([1, 2])).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(extent(&all, e.input.bounds).min, [0, 0]);
+    assert!(!all.iter().any(|&b| contains(b, [3_000_000, 2_200_000], 0)));
+    assert!(contains(b, [500_000, 2_700_000], 200_000));
+    assert!(!contains(b, [500_000, 2_699_999], 200_000));
+}
+
+#[test]
+fn sampled_joins_stop_at_gaps_between_panels() {
+    let mut input = separated_panels();
+    input.pads[3].net = 1;
+    let mut e = Engine::new(input).unwrap();
+    let mut expansions = 0;
+    e.transaction(|tx| seed(tx.engine, &[unit(1)], &mut expansions, 10_000))
+        .unwrap();
+    assert!((1..=10_000).contains(&expansions));
+    assert_eq!(e.components(1).unwrap().len(), 2);
+    assert!(e
+        .copper
+        .generated()
+        .all(|t| t.start[1] >= 2_500_000 && t.end[1] >= 2_500_000));
 }

@@ -6,6 +6,7 @@ use super::{
     distance, track, Copper, Engine, Failure, PathEdge, PlacedViaKey, Point, RouteUnitId, Status,
     UnitSpec,
 };
+use crate::model::Bounds;
 use std::collections::BTreeSet;
 use std::{
     cmp::Reverse,
@@ -13,6 +14,59 @@ use std::{
 };
 
 const STOP: u32 = u32::MAX;
+
+fn contains(b: Bounds, p: Point, margin: i64) -> bool {
+    (0..2).all(|k| b.min[k] + margin <= p[k] && p[k] <= b.max[k] - margin)
+}
+
+// Disjoint outlines can contain spare panels or mechanical parts. Reserve
+// the sampled grid for the regions with terminals in this pass. These
+// boxes are a coarse filter only. The outline still governs every edge.
+fn terminal_regions(e: &Engine, nets: &BTreeSet<u32>) -> Result<Vec<Bounds>, Failure> {
+    let Some(shape) = &e.input.board_outline else {
+        return Ok(Vec::new());
+    };
+    if e.layer_count() != 2 || shape.polygons.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let mut regions = Vec::new();
+    for poly in &shape.polygons {
+        e.work
+            .charge(8 * poly.outer.len() as u64 + 4 * e.input.pads.len() as u64 + 32)?;
+        let Some(&first) = poly.outer.first() else {
+            continue;
+        };
+        let mut b = Bounds {
+            min: first,
+            max: first,
+        };
+        for p in &poly.outer {
+            for k in 0..2 {
+                b.min[k] = b.min[k].min(p[k]);
+                b.max[k] = b.max[k].max(p[k]);
+            }
+        }
+        if e.input
+            .pads
+            .iter()
+            .any(|p| nets.contains(&p.net) && contains(b, p.copper_center(), 0))
+        {
+            regions.push(b);
+        }
+    }
+    Ok(regions)
+}
+
+fn extent(regions: &[Bounds], fallback: Bounds) -> Bounds {
+    regions
+        .iter()
+        .copied()
+        .reduce(|a, b| Bounds {
+            min: [0, 1].map(|k| a.min[k].min(b.min[k])),
+            max: [0, 1].map(|k| a.max[k].max(b.max[k])),
+        })
+        .unwrap_or(fallback)
+}
 
 // The two axes keep at least one pitch between consecutive coordinates.
 // Find the smallest pitch whose worst-case grid fits before allocating it.
@@ -42,10 +96,10 @@ fn grid_via_cost(base: u64, grid_nm: i64, pitch: i64) -> usize {
 
 // Claim centers of narrow channels before filling the remaining intervals.
 // Preserve a full track pitch even when location preferences compete.
-fn axis(e: &Engine, k: usize, pitch: i64, clear: i64) -> Result<Vec<i64>, Failure> {
+fn axis(e: &Engine, bounds: Bounds, k: usize, pitch: i64, clear: i64) -> Result<Vec<i64>, Failure> {
     let edge = e.input.rules.edge_clearance_nm.max(clear) + pitch / 2;
-    let lo = e.input.bounds.min[k] + edge;
-    let hi = e.input.bounds.max[k] - edge;
+    let lo = bounds.min[k] + edge;
+    let hi = bounds.max[k] - edge;
     let mut rows = BTreeMap::new();
     let mut lands = BTreeMap::<i64, usize>::new();
     for p in &e.input.pads {
@@ -454,9 +508,12 @@ pub(crate) fn seed(
     let clearance = (width + 1) / 2 + gap;
     let count = e.input.pads.len();
     let cap = e.limits().max_search_entries;
+    let regions = terminal_regions(e, &ids)?;
+    let bounds = extent(&regions, e.input.bounds);
+    let grid_cap = cap.saturating_sub(regions.len());
     let pitch = if two_layer {
-        let span = [0, 1].map(|k| e.input.bounds.max[k] - e.input.bounds.min[k]);
-        let Some(pitch) = fitting_pitch(span, pitch, cap / (7 * layer_count + 1)) else {
+        let span = [0, 1].map(|k| bounds.max[k] - bounds.min[k]);
+        let Some(pitch) = fitting_pitch(span, pitch, grid_cap / (7 * layer_count + 1)) else {
             return Ok(());
         };
         pitch
@@ -466,24 +523,24 @@ pub(crate) fn seed(
     if *exp >= limit
         || count > cap / 16
         || pitch <= 0
-        || [0, 1].iter().any(|&k| {
-            e.input.bounds.max[k].abs_diff(e.input.bounds.min[k]) / pitch as u64 >= cap as u64 / 16
-        })
+        || [0, 1]
+            .iter()
+            .any(|&k| bounds.max[k].abs_diff(bounds.min[k]) / pitch as u64 >= cap as u64 / 16)
     {
         return Ok(());
     }
     e.work
         .charge(units.len() as u64 * (e.input.zones.len() as u64 + 8))?;
     e.work.charge(100 * count as u64)?;
-    let x = axis(e, 0, pitch, clearance)?;
-    let y = axis(e, 1, pitch, clearance)?;
+    let x = axis(e, bounds, 0, pitch, clearance)?;
+    let y = axis(e, bounds, 1, pitch, clearance)?;
     let w = x.len();
     let n = w * y.len();
     let size = n * layer_count;
-    if n == 0 || 7 * size + n > cap {
+    if n == 0 || 7 * size + n > grid_cap {
         return Ok(());
     }
-    e.work.search_storage(7 * size + n)?;
+    e.work.search_storage(7 * size + n + regions.len())?;
     e.work.charge((4 * size + n) as u64)?;
     let mut m = DrillGrid {
         x,
@@ -505,6 +562,19 @@ pub(crate) fn seed(
         via_track: (diam + width + 1) / 2 + gap,
         via_via: diam + gap,
     };
+    if !regions.is_empty() {
+        e.work.charge(n as u64 * (2 + 2 * regions.len() as u64))?;
+        let margin = e.input.rules.edge_clearance_nm + (width + 1) / 2;
+        for i in 0..n {
+            let p = m.point(i);
+            if !regions.iter().any(|&r| contains(r, p, margin)) {
+                m.no_via[i] = true;
+                for l in 0..layer_count {
+                    m.owner[i + n * l] = STOP;
+                }
+            }
+        }
+    }
     for pad in &e.input.pads {
         let (a, b) = pad.copper_bounds();
         let id = if ids.contains(&pad.net) {
@@ -621,6 +691,9 @@ pub(crate) fn seed(
 
     for round in 0..6 {
         let allowance = stop.saturating_sub(*exp) / jobs.len().max(1) as u64;
+        if allowance == 0 {
+            break;
+        }
 
         for &(_, net, i, j) in &jobs {
             if *exp >= stop {
@@ -667,7 +740,7 @@ pub(crate) fn seed(
                 goal,
                 exp,
                 end,
-                two_layer && round > 0,
+                two_layer && (round > 0 || !regions.is_empty()),
             )?;
             if let Some(path) = route {
                 let edges = m.edges(&path);

@@ -9,6 +9,7 @@ mod measured_refill;
 use measured_refill::RefillMode;
 mod neck;
 mod neck_search;
+mod outer_pads;
 mod paired_exit;
 mod rail;
 mod rail_search;
@@ -4218,6 +4219,77 @@ fn run_rust_apply_validate<'scope>(
             after_fp.as_deref(),
         )
     };
+    // Both the first choice and a portfolio alternate must retain the
+    // original pad layers. Publish the staged representation only after
+    // an independent KiCad refill reproduces the exact board already
+    // checked for connectivity, rule compliance and pour integrity.
+    let finish = |saved: Vec<u8>, before: &SavedBeforeDrc, result: &mut OperationResult| {
+        if !needs_refill || parsed_input.layers.len() != 2 || parsed_input.holes.is_empty() {
+            return Ok(saved);
+        }
+        let started = Instant::now();
+        let invalid = OperationStatus::NativeValidationFailed;
+        let proposal = match outer_pads::propose(&admitted.source_bytes, &saved) {
+            Ok(None) => return Ok(saved),
+            Ok(Some(bytes)) if bytes.len() <= MAX_CANDIDATE_BYTES => bytes,
+            Ok(Some(_)) => {
+                return fail(
+                    result,
+                    started,
+                    invalid,
+                    "outer-layer proposal exceeds candidate size limit".into(),
+                    None,
+                )
+            }
+            Err(msg) => return fail(result, started, invalid, msg.into(), None),
+        };
+        let dir = staging_dir.join("outer-pads");
+        if let Err((status, msg)) = stage_candidate(&dir, &proposal) {
+            return fail(result, started, status, msg, None);
+        }
+        let board = dir.join(dest_name);
+        let (report, child) = match run_kicad_cli_drc(
+            &board,
+            &staging_dir.join("outer-pads-drc.json"),
+            true,
+            None,
+            deadline,
+            config.max_child_output_bytes,
+            stage_lease,
+        ) {
+            Ok(check) => check,
+            Err((status, msg, child)) => return fail(result, started, status, msg, child),
+        };
+        let roundtrip =
+            match read_bounded_regular(&board, MAX_CANDIDATE_BYTES, "outer-layer refill") {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let (status, msg) = error.into_status();
+                    return fail(result, started, status, msg, Some(child));
+                }
+            };
+        if let Err(err) = outer_pads::verify(
+            &proposal,
+            &saved,
+            &roundtrip,
+            before,
+            &report,
+            selected_names.as_ref(),
+        ) {
+            let (status, msg) = format_error_to_op_status(err);
+            return fail(result, started, status, msg, Some(child));
+        }
+        result.phases.push(PhaseRecord {
+            phase: "native_apply_validate".into(),
+            status: "ok".into(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            detail: Some(
+                "verified original outer-layer pads by byte-identical native refill".into(),
+            ),
+            child: Some(child),
+        });
+        Ok(proposal)
+    };
     let mut early_drc = None;
     let mut request_refill = has_copper_zones;
     let mut check_migration = needs_refill && config.routing_options.net_filters.is_empty();
@@ -4662,7 +4734,7 @@ fn run_rust_apply_validate<'scope>(
                         staged_plan,
                         result,
                     )? {
-                        return Ok(alt_bytes);
+                        return finish(alt_bytes, before_ref, result);
                     }
                     return Err((st, msg));
                 }
@@ -4746,7 +4818,7 @@ fn run_rust_apply_validate<'scope>(
                 };
                 let (alternate, checked) = prefer_with_repair(parallel, prefer, check)?;
                 if let Some(alt_bytes) = alternate {
-                    return Ok(alt_bytes);
+                    return finish(alt_bytes, before_ref, result);
                 }
                 early_drc = checked;
                 request_refill = false;
@@ -4854,7 +4926,7 @@ fn run_rust_apply_validate<'scope>(
                     staged_plan,
                     result,
                 )? {
-                    return Ok(alt_bytes);
+                    return finish(alt_bytes, before_ref, result);
                 }
             }
             return Err((st, msg));
@@ -4867,7 +4939,7 @@ fn run_rust_apply_validate<'scope>(
             detail,
             child: Some(after_child),
         });
-        return Ok(saved_candidate_bytes);
+        return finish(saved_candidate_bytes, before_ref, result);
     }
 }
 
