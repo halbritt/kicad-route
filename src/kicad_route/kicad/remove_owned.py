@@ -54,28 +54,23 @@ def remove(board_path, request_path, receipt_path):
         if u in objects:
             raise custody.OwnershipError('duplicate live native UUID')
         objects[u] = obj
-    if set(objects) != set(expected):
+    if set(objects) != set(expected) or set(copper) != set(expected):
         raise custody.OwnershipError('native object inventory mismatch')
     # Refuse unsupported primitive and special via modes before any mutation.
-    tree = sexpr(board.read_text())[0]
-    blocks = {}
-    for node in tree[1:]:
-        if isinstance(node, list) and node and node[0] in ('segment', 'arc', 'via'):
-            u = next((c[1] for c in node if isinstance(c, list) and c and c[0] == 'uuid'), None)
-            if u:
-                blocks[u] = node
     for u in ids:
         rec = expected[u]
+        node = copper[u]
         if rec['locked'] or rec['net'] not in request['selected_nets']:
             raise custody.OwnershipError('protected or unselected primitive')
-        if rec['collection'] == 'tracks' and rec['kind'] != 'segment':
+        # KiCad can read a serialized arc with collinear points as a segment.
+        # Require both representations to authorize the same removal.
+        if rec['collection'] == 'tracks' and (rec['kind'] != 'segment' or node[0] != 'segment'):
             raise custody.OwnershipError('unsupported selected arc')
         if rec['collection'] == 'vias':
-            if rec['via_type'] != 'through' or rec['layers'] != ['F.Cu', 'B.Cu']:
+            if node[0] != 'via' or rec['via_type'] != 'through' or rec['layers'] != ['F.Cu', 'B.Cu']:
                 raise custody.OwnershipError('unsupported selected via type/span')
             allowed = {'at', 'size', 'drill', 'layers', 'net', 'uuid'}
-            node = blocks.get(u)
-            if node is None or any(not isinstance(c, list) or not c or c[0] not in allowed for c in node[1:]):
+            if any(not isinstance(c, list) or not c or c[0] not in allowed for c in node[1:]):
                 raise custody.OwnershipError('unsupported selected via attributes')
     for u in ids:
         native.Remove(objects[u])

@@ -341,12 +341,13 @@ b=pcbnew.LoadBoard(sys.argv[1]);t=next(t for t in b.GetTracks() if t.m_Uuid.AsSt
         c.prepare_disposable(run, ['/SIG_A'], tmp_path / 'prepared', 20)
 
 
-@pytest.mark.parametrize('mode', ['free_via', 'blind_via', 'arc', 'locked'])
+@pytest.mark.parametrize('mode', ['free_via', 'blind_via', 'arc', 'collinear_arc', 'locked'])
 def test_unsupported_or_protected_generated_member_refuses_whole_unit(tmp_path, mode):
     from kicad_route import copper_ownership as c, native_components
     run, attempt, result, before, after = owned_run(tmp_path)
     old = {x['uuid'] for x in before['tracks'] + before['vias']}
-    target = next(x['uuid'] for x in after['tracks' if mode in ('arc', 'locked') else 'vias'] if x['uuid'] not in old)
+    collection = 'vias' if mode in ('free_via', 'blind_via') else 'tracks'
+    target = next(x['uuid'] for x in after[collection] if x['uuid'] not in old)
     path = run / 'candidate/board.kicad_pcb'
     script = '''import pcbnew,sys
 b=pcbnew.LoadBoard(sys.argv[1]);t=next(t for t in b.GetTracks() if t.m_Uuid.AsString()==sys.argv[2]);mode=sys.argv[3]
@@ -354,11 +355,19 @@ if mode=='locked':t.SetLocked(True)
 elif mode=='free_via':t.SetIsFree(True)
 elif mode=='blind_via':t.SetViaType(pcbnew.VIATYPE_BLIND)
 else:
- a=pcbnew.PCB_ARC(b);a.SetStart(t.GetStart());a.SetEnd(t.GetEnd());a.SetMid(pcbnew.VECTOR2I(t.GetStart().x+100000,t.GetStart().y+100000));a.SetWidth(t.GetWidth());a.SetLayer(t.GetLayer());a.SetNetCode(t.GetNetCode());b.Remove(t);b.Add(a)
+ s,e=t.GetStart(),t.GetEnd()
+ x,y=(s.x+e.x)//2,(s.y+e.y)//2
+ if mode=='arc':
+  if s.x!=e.x:y+=100000
+  else:x+=100000
+ a=pcbnew.PCB_ARC(b);a.SetStart(s);a.SetEnd(e);a.SetMid(pcbnew.VECTOR2I(x,y))
+ a.SetWidth(t.GetWidth());a.SetLayer(t.GetLayer());a.SetNetCode(t.GetNetCode());b.Remove(t);b.Add(a)
 b.Save(sys.argv[1])
 '''
     proc = subprocess.run(['/usr/bin/python3', '-c', script, str(path), target, mode], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
+    if mode in ('arc', 'collinear_arc'):
+        assert '(arc' in path.read_text()
     facts = native_facts(path, run / 'validate/candidate-facts.json')
     native_components.extract(path, run / 'validate/candidate-terminal-components.json')
     for key in ('candidate_board_sha256', 'validated_board_sha256'):
