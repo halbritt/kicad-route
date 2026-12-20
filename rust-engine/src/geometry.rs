@@ -1649,9 +1649,23 @@ pub(crate) fn via_lands_on_indexed_fill(
     poly: &crate::model::OutlinePolygon,
     rows: &PolygonRows,
 ) -> bool {
-    v.diameter_nm >= 2 * CONTACT_OVERLAP_NM
-        && rows.covers_center(v.at, poly)
-        && graphic_connects_filled_polygon(&via_ring(v), &poly.outer, &poly.holes)
+    if v.diameter_nm < 2 * CONTACT_OVERLAP_NM || !rows.covers_center(v.at, poly) {
+        return false;
+    }
+    if !poly.holes.is_empty() {
+        return graphic_connects_filled_polygon(&via_ring(v), &poly.outer, &poly.holes);
+    }
+
+    // With the center covered, a single closed ring reaches the via wall
+    // exactly when some vertex reaches the witness radius. Segments between
+    // vertices strictly inside the disk stay inside. Otherwise the boundary
+    // meets the circle (including tangency) or lies wholly outside it, in
+    // which case the entire disk shares the center's inside classification.
+    let radius2 = sq(i128::from(via_ring_radius(v)));
+    poly.outer.iter().any(|&p| {
+        let delta = sub(p, v.at);
+        dot(delta, delta) >= radius2
+    })
 }
 
 pub(crate) fn vias_land_together(a: &Via, b: &Via) -> bool {

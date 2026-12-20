@@ -325,6 +325,61 @@ mod tests {
     }
 
     #[test]
+    fn indexed_via_wall_matches_circle_on_small_and_fractured_fills() {
+        let mut via = Via {
+            id: String::new(),
+            net: 1,
+            at: [0, 0],
+            diameter_nm: 12,
+            drill_nm: 8,
+            start_layer: "F.Cu".into(),
+            end_layer: "B.Cu".into(),
+            kind: ViaKind::Through,
+            locked: false,
+        };
+        for outer in [
+            // The witness circle of radius 5 touches only the corners.
+            vec![[-3, -4], [3, -4], [3, 4], [-3, 4]],
+            vec![[0, 0], [2, 0], [2, 1], [9, 1], [1, 2], [1, 6], [0, 6]],
+            // A doubled bridge connects the outside to the cutout.
+            vec![
+                [-9, -9],
+                [9, -9],
+                [9, 9],
+                [-9, 9],
+                [-9, 0],
+                [-3, 0],
+                [-3, 3],
+                [3, 3],
+                [3, -3],
+                [-3, -3],
+                [-3, 0],
+                [-9, 0],
+            ],
+        ] {
+            let poly = OutlinePolygon {
+                outer,
+                holes: vec![],
+            };
+            let rows = PolygonRows::new(&poly);
+            for x in -10..=10 {
+                for y in -10..=10 {
+                    via.at = [x, y];
+                    for diameter in [2, 5, 10, 12, 13, 14, 17, 41, 60] {
+                        via.diameter_nm = diameter;
+                        via.drill_nm = (diameter - 4).max(1);
+                        assert_eq!(
+                            via_lands_on_indexed_fill(&via, &poly, &rows),
+                            via_lands_on_filled_polygon(&via, &poly.outer, &poly.holes),
+                            "{x}, {y}, diameter {diameter}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn indexed_outline_and_drilled_land_keep_opposite_hole_rim_semantics() {
         let mut outer: Vec<_> = (-64..=64).map(|x| [x, 20 + (x & 1)]).collect();
         outer.extend([[64, -20], [-64, -20]]);
