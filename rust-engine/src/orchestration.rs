@@ -1,4 +1,5 @@
 mod companions;
+mod dangling;
 mod early_drc;
 mod exit_search;
 #[cfg(target_os = "linux")]
@@ -4569,6 +4570,30 @@ fn run_rust_apply_validate<'scope>(
             Err(FormatError::NativeValidation(m))
                 if m.contains("still has ") || m.contains("still reports open connections on selected nets")
         );
+        // A dangling generated branch can prevent refill repair from
+        // starting. Give the revised plan its own saved board and DRC.
+        if attempt == 0 && (conn_res.is_ok() || is_selected_open) {
+            if let Some(id) = dangling::prune_branch(parsed_input, route_output, &introduced) {
+                push_failed_phase(
+                    result,
+                    "native_apply_validate",
+                    t_apply.elapsed(),
+                    format!("track_dangling on generated branch {id}, retrying without it"),
+                    Some(after_child),
+                );
+                result.routing = Some(summarize_routing(route_output));
+                let started = Instant::now();
+                applied = match writer.apply(route_output) {
+                    Ok(a) => a,
+                    Err(err) => {
+                        let (st, msg) = format_error_to_op_status(err);
+                        return fail(result, started, st, msg, None);
+                    }
+                };
+                attempt += 1;
+                continue;
+            }
+        }
         let wants_refill_feedback = request_refill
             && has_copper_zones
             && ((is_selected_open && !after_report.unconnected_items.is_empty())

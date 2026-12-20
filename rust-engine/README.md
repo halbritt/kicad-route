@@ -89,6 +89,13 @@ The worker skips measured routing, custom rule files and footprint tables.
 The operation records reuse in `native_apply_validate`, including any wait
 for the check after the last strategy finishes.
 
+If the first native check adds just one dangling track warning, the Rust
+bridge can retry without the identified branch. The branch must be an
+unlocked generated segment with one end at a junction of two other generated
+segments on the same net and layer. The bridge leaves existing copper and
+coupled routes alone. It reapplies the edits and repeats the native checks.
+Any refill repair uses the remaining work and expansion budgets.
+
 When a refill repair competes with cheaper portfolio routes, each board
 gets its own KiCad check in a private directory. An idle worker can check
 the repair alongside up to three alternatives. The router considers the
