@@ -545,13 +545,42 @@ fn thermal_feed_corridors(
     // Adjacent samples share scanlines. Clip each landing range to the
     // local window before storing it, including the transverse width probes.
     let probe = gap + width;
-    let vertices: usize = fills
-        .iter()
-        .map(|p| p.outer.len() + p.holes.iter().map(Vec::len).sum::<usize>())
-        .sum();
+    let vertices = |polys: &[OutlinePolygon]| {
+        polys
+            .iter()
+            .map(|p| p.outer.len() + p.holes.iter().map(Vec::len).sum::<usize>())
+            .sum::<usize>()
+    };
+    let size = vertices(fills);
+    let rings = fills.len() + fills.iter().map(|p| p.holes.len()).sum::<usize>();
+    let capacity = work.limits().max_search_entries;
+    // Every probe, including transverse ones, lies within this closed band.
+    // Filter the contour once before scanning the individual rows.
+    let mut band = None;
+    if size > 32 && 2 * size + rings <= capacity {
+        work.charge((3 * size + rings) as u64)?;
+        let reach = radius + probe;
+        let local: Vec<_> = fills
+            .iter()
+            .map(|p| geometry::horizontal_band(p, tip[1] - reach, tip[1] + reach))
+            .filter(|p| !p.outer.is_empty())
+            .collect();
+        let kept = vertices(&local);
+        // A sample row can query itself and two offsets in either direction.
+        // Each retained vertex contributes at most one crossing and one
+        // boundary cut. Leave room for all rows or use the original contours.
+        let max_rows = 5 * (2 * count as usize + 1);
+        if kept + rings + max_rows * (1 + 2 * kept) <= capacity {
+            band = Some((local, kept));
+        }
+    }
+    let (fills, vertices, mut entries) = match &band {
+        Some((local, kept)) => (local.as_slice(), *kept, *kept + rings),
+        None => (fills, size, 0),
+    };
     let mut rows = std::collections::BTreeMap::new();
-    let mut entries = 0;
     let mut inside = |p: Point| -> Result<bool, crate::Failure> {
+        debug_assert!(p[1].abs_diff(tip[1]) <= (radius + probe) as u64);
         if let std::collections::btree_map::Entry::Vacant(slot) = rows.entry(p[1]) {
             work.charge(vertices as u64 * (1 + vertices.max(1).ilog2() as u64))?;
             let intervals: Vec<_> = fills
@@ -831,4 +860,112 @@ pub(crate) fn plan_spoke_corridors(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::WorkBudget;
+    use crate::model::{Limits, Status};
+
+    // The repeated remote vertices make the unfiltered path expensive.
+    // The narrow section and hole put vertices and edges on probe rows.
+    fn feeds() -> Vec<OutlinePolygon> {
+        let mut outer: Vec<_> = (-300..=300).map(|y| [-90 + y % 2, y]).collect();
+        outer.extend([
+            [100, 300],
+            [100, 9],
+            [24, 9],
+            [24, -9],
+            [100, -9],
+            [100, -300],
+        ]);
+        let hole = vec![[-60, -70], [-24, -70], [-24, 70], [-60, 70]];
+        vec![
+            OutlinePolygon {
+                outer,
+                holes: vec![hole],
+            },
+            OutlinePolygon {
+                outer: vec![[-100, 500], [90, 500], [90, 530], [-100, 530]],
+                holes: vec![],
+            },
+        ]
+    }
+
+    #[test]
+    fn thermal_feed_band_matches_full_contours_including_holes_and_side_probes() {
+        let fills = feeds();
+        let mut nonempty = 0;
+        for y in [-530, -315, -300, -76, -12, 0, 9, 70, 300, 515] {
+            for x in [-86, -60, -22, 0, 25, 102] {
+                for (width, gap) in [(10, 8), (11, 13), (3, 41)] {
+                    let full = WorkBudget::new(Limits {
+                        max_search_entries: 1024,
+                        ..Limits::default()
+                    });
+                    let band = WorkBudget::new(Limits::default());
+                    let run = |work| {
+                        thermal_feed_corridors([x, y], [x - 10, y + 6], width, gap, &fills, work)
+                            .unwrap()
+                    };
+                    let expected = run(&full);
+                    nonempty += usize::from(!expected.is_empty());
+                    assert_eq!(run(&band), expected, "{x},{y} width {width} gap {gap}");
+                    assert!(band.used() < full.used());
+                }
+            }
+        }
+        assert!(nonempty > 0);
+    }
+
+    #[test]
+    fn thermal_feed_uses_full_contours_if_kept_band_would_crowd_out_rows() {
+        let fills = feeds();
+        let run = |max_search_entries| {
+            let work = WorkBudget::new(Limits {
+                max_search_entries,
+                ..Limits::default()
+            });
+            let result = thermal_feed_corridors([0, 0], [-20, 0], 10, 8, &fills, &work).unwrap();
+            (result, work.used())
+        };
+        let (full, original_cost) = run(1024);
+        // Enough scratch to filter the input, but insufficient for retaining
+        // the band alongside all possible rows. The filter is still charged.
+        let (fallback, fallback_cost) = run(2048);
+        let rings = 3;
+        let vertices = fills[0].outer.len() + fills[0].holes[0].len() + fills[1].outer.len();
+        assert_eq!(fallback, full);
+        assert_eq!(fallback_cost, original_cost + 3 * vertices as u64 + rings);
+        let (local, local_cost) = run(Limits::default().max_search_entries);
+        assert_eq!(local, full);
+        assert!(local_cost < original_cost);
+    }
+
+    #[test]
+    fn thermal_feed_band_pays_for_filtering_before_scanning() {
+        let fills = feeds();
+        let run =
+            |budget: &WorkBudget| thermal_feed_corridors([0, 0], [-20, 0], 10, 8, &fills, budget);
+        let zero = WorkBudget::new(Limits {
+            max_work: 0,
+            ..Limits::default()
+        });
+        assert_eq!(run(&zero).unwrap_err().status, Status::WorkExhausted);
+        assert_eq!(zero.used(), 0);
+        let normal = WorkBudget::new(Limits::default());
+        let expected = run(&normal).unwrap();
+        let budget = |max_work| {
+            WorkBudget::new(Limits {
+                max_work,
+                ..Limits::default()
+            })
+        };
+        assert_eq!(run(&budget(normal.used())).unwrap(), expected);
+        assert_eq!(
+            run(&budget(normal.used() - 1)).unwrap_err().status,
+            Status::WorkExhausted
+        );
+    }
 }
