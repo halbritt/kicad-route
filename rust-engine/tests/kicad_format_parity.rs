@@ -308,7 +308,7 @@ fn explicit_unfilled_rectangle_keeps_kicad_outline_and_falls_back_for_mixed_cuts
 }
 
 #[test]
-fn convex_edge_polygon_keeps_the_kicad_scan_order() {
+fn edge_polygons_keep_the_kicad_scan_order() {
     let header = minimal_board_header().split("(gr_line").next().unwrap();
     let poly = |pts: &str| {
         format!(
@@ -352,6 +352,17 @@ fn convex_edge_polygon_keeps_the_kicad_scan_order() {
         input.board_outline.unwrap().polygons[0].outer,
         [[7_000_000, 40_000_000], [1_000_000, 30_000_000], [0, 0]]
     );
+    let sloped = poly("(xy 0 0) (xy 3 0) (xy 1 1) (xy 0 3)");
+    let input = export(&sloped).unwrap().input;
+    assert_eq!(
+        input.board_outline.unwrap().polygons[0].outer,
+        [
+            [1_000_000, 1_000_000],
+            [0, 3_000_000],
+            [0, 0],
+            [3_000_000, 0]
+        ]
+    );
     // Consecutive points on a parabola give strictly increasing slopes.
     let arc = (0..512)
         .map(|i| format!("(xy 0.{i:03} 0.{:06})", i * i))
@@ -373,7 +384,14 @@ fn convex_edge_polygon_keeps_the_kicad_scan_order() {
         format!("{triangle} {triangle}"),
         poly("(xy 1 1) (xy 2 1) (xy 1 2) (xy 2 2)"),
         poly("(xy 1 1) (xy 2 1) (xy 3 1) (xy 3 2)"),
-        poly("(xy 0 0) (xy 3 0) (xy 1 1) (xy 0 3)"),
+        // Both rings are simple. KiCad can split them when simplifying
+        // the outline, even though the first one is strictly convex.
+        poly("(xy 0 0) (xy 1 1) (xy 1 1.000005) (xy 0 0.000005)"),
+        poly("(xy 0 0) (xy 0.000097 0.000084) (xy 0.000097 0.000097) (xy 0.000051 0.000054) (xy 0 0.000097)"),
+        // Collinear corners and notches that touch or cross the opposite side.
+        poly("(xy 0 0) (xy 2 0) (xy 4 0) (xy 4 4) (xy 0 4)"),
+        poly("(xy 0 0) (xy 8 0) (xy 8 8) (xy 5 8) (xy 5 0) (xy 3 0) (xy 3 8) (xy 0 8)"),
+        poly("(xy 0 0) (xy 8 0) (xy 8 8) (xy 5 8) (xy 5 -1) (xy 3 -1) (xy 3 8) (xy 0 8)"),
         // A star can turn the same way at every vertex.
         poly("(xy 2 0) (xy 4 5) (xy 0 2) (xy 5 2) (xy 0 5)"),
     ] {
@@ -387,6 +405,60 @@ fn convex_edge_polygon_keeps_the_kicad_scan_order() {
             ),
             "{other}"
         );
+    }
+}
+
+#[test]
+fn notched_polygon_and_lines_start_after_the_leftmost_top_span() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    // A notch divides the top scan line into two spans. KiCad starts
+    // at the vertex following the left span, even when the right span
+    // appears first in the file.
+    let notch = [
+        [3_i64, 2],
+        [7, 2],
+        [7, 0],
+        [10, 0],
+        [10, 10],
+        [-1, 10],
+        [-1, 0],
+        [3, 0],
+    ];
+    let expected = notch.map(|[x, y]| [x * 1_000_000, y * 1_000_000]);
+    let mut order = notch;
+    for _ in 0..2 {
+        for _ in 0..order.len() {
+            let pts = order
+                .iter()
+                .map(|[x, y]| format!("(xy {x} {y})"))
+                .collect::<String>();
+            let polygon = format!(
+                r#"(gr_poly (pts {pts}) (stroke (width 0.05) (type solid))
+                   (fill no) (layer "Edge.Cuts") (uuid "20000000-0000-4000-8000-000000000005"))"#
+            );
+            let lines = order
+                .iter()
+                .zip(order.iter().cycle().skip(1))
+                .map(|([x, y], [u, v])| {
+                    format!(r#"(gr_line (start {x} {y}) (end {u} {v}) (layer "Edge.Cuts"))"#)
+                })
+                .collect::<String>();
+            for drawing in [polygon, lines] {
+                let input = export_snapshot_from_bytes(
+                    format!("{header}{drawing})").as_bytes(),
+                    None,
+                    None,
+                    ExportOptions::default(),
+                )
+                .unwrap()
+                .input;
+                assert_eq!(input.bounds.min, [-1_000_000, 0]);
+                assert_eq!(input.bounds.max, [10_000_000, 10_000_000]);
+                assert_eq!(input.board_outline.unwrap().polygons[0].outer, expected);
+            }
+            order.rotate_left(1);
+        }
+        order.reverse();
     }
 }
 

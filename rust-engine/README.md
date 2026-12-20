@@ -55,10 +55,13 @@ maximum error. Mixed outlines, unsupported tolerances and coordinates close
 to a rounding tie use the normal `pcbnew` fallback in automatic mode.
 
 The Rust bridge also handles a single unfilled `gr_poly` on Edge.Cuts.
-The polygon must be simple and strictly convex, with 3 to 512 straight
-edges. Rust preserves KiCad's winding and starting vertex. Automatic mode
-uses `pcbnew` for mixed outlines, arcs inside a polygon, collinear corners,
-and adjacent vertices less than 2 nm apart on both axes.
+The polygon must be simple, with 3 to 512 straight edges. Rust preserves
+KiCad's winding and starting vertex, including on notched outlines. Automatic
+mode uses `pcbnew` for mixed outlines, arcs inside a polygon, collinear
+corners, and adjacent vertices less than 2 nm apart on both axes. For
+polygons and joined lines, it also falls back when nonadjacent edges have
+overlapping bounding boxes and come within 16 nm of each other. KiCad can
+split the outline in these cases.
 
 On boards with copper zones, the automatic bridge can overlap the source
 refill and DRC with Python export and begin extracting source pour contacts

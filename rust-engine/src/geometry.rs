@@ -400,6 +400,15 @@ fn check_wide_spans(ring: &[Point]) -> bool {
     })
 }
 pub(crate) fn is_valid_simple_ring(ring: &[Point]) -> bool {
+    is_simple_ring_by(ring, intersects)
+}
+
+/// Check the ring and test each pair of nonadjacent edges with overlapping
+/// bounding boxes. The predicate must reject all intersections.
+pub(crate) fn is_simple_ring_by(
+    ring: &[Point],
+    conflict: impl Fn(Point, Point, Point, Point) -> bool,
+) -> bool {
     let n = ring.len();
     if n < 3 {
         return false;
@@ -442,7 +451,7 @@ pub(crate) fn is_valid_simple_ring(ring: &[Point]) -> bool {
             {
                 continue;
             }
-            if intersects(a, b, c, d) {
+            if conflict(a, b, c, d) {
                 return false;
             }
         }

@@ -1257,9 +1257,28 @@ fn primitive_points(
     Ok((corner(first)?, corner("end")?))
 }
 
-// KiCad simplifies closed graphics before exporting the outline. A simple
-// strictly convex ring keeps its vertices and has the same scan order as
-// the corresponding line segments. Leave any other topology to pcbnew.
+fn stable_outline_ring(ring: &[Point]) -> bool {
+    // Keep the squared distance products within the router's coordinate
+    // range, even before centering an outline far from the origin.
+    let Some(&origin) = ring.first() else {
+        return false;
+    };
+    if ring
+        .iter()
+        .any(|p| (0..2).any(|k| p[k].abs_diff(origin[k]) > 2 * ENGINE_MAX_NM as u64))
+    {
+        return false;
+    }
+    // KiCad 10 can split outlines along approximately collinear edges with
+    // overlapping boxes. It tests both ends of the shorter edge against
+    // the longer line at 10 nm (rounded squared distance). On the longer
+    // edge's dominant axis the closest gap is at most sqrt(2) * 11 nm.
+    // Round outward and let KiCad resolve such pairs, including thin strips.
+    geometry::is_simple_ring_by(ring, |a, b, c, d| {
+        geometry::segments_near(a, b, c, d, 2 * 16, true)
+    })
+}
+
 fn polygon_primitive(
     root: &SexprNode<'_>,
     shape: &SexprNode<'_>,
@@ -1296,16 +1315,16 @@ fn polygon_primitive(
         }
         ring.push(pt);
     }
-    let outer = export_edge_ring(ring);
+    let outer = filled_polygon(ring);
     let n = outer.len();
     for i in 0..n {
         let (a, b, c) = (outer[i], outer[(i + 1) % n], outer[(i + 2) % n]);
-        // Clipper drops triangles with vertices less than two nm apart.
-        if (a[0].abs_diff(b[0]) < 2 && a[1].abs_diff(b[1]) < 2) || cross_i128(a, b, c) <= 0 {
+        // Clipper can remove short edges and redundant collinear vertices.
+        if (a[0].abs_diff(b[0]) < 2 && a[1].abs_diff(b[1]) < 2) || cross_i128(a, b, c) == 0 {
             return Err(fallback());
         }
     }
-    if !geometry::is_valid_simple_ring(&outer) {
+    if !stable_outline_ring(&outer) {
         return Err(fallback());
     }
     Ok((
@@ -1430,11 +1449,11 @@ fn parse_board_bounds_and_outline(
         let simplified = simplify_ring(&ring);
         if simplified.len() < 3
             || is_collinear_ring(&simplified, true)
-            || !geometry::is_valid_simple_ring(&simplified)
+            || !stable_outline_ring(&simplified)
         {
             return Err(FormatError::fallback(
                 FallbackReason::ComplexEdgeCutsOutline,
-                "Edge.Cuts outline polygon is degenerate or self-intersecting",
+                "Edge.Cuts outline is degenerate, self-intersecting or may split in KiCad",
             ));
         }
         rings.push(simplified);
@@ -1496,7 +1515,7 @@ fn parse_board_bounds_and_outline(
         if depth[i] % 2 == 0 {
             outer_idx_map.insert(i, polygons.len());
             polygons.push(OutlinePolygon {
-                outer: export_edge_ring(ring.clone()),
+                outer: filled_polygon(ring.clone()),
                 holes: Vec::new(),
             });
         }
@@ -2620,24 +2639,6 @@ fn parse_graphic_shape(
         )),
         _ => Err(FormatError::unsupported("unsupported native graphic shape")),
     }
-}
-
-// A convex Edge.Cuts outline ends at the rightmost point on KiCad's
-// final (top) scan line. The next clockwise vertex starts the output.
-fn export_edge_ring(mut ring: Vec<Point>) -> Vec<Point> {
-    orient_outer_ring(&mut ring);
-    let n = ring.len();
-    if n < 3 || (0..n).any(|i| cross_i128(ring[i], ring[(i + 1) % n], ring[(i + 2) % n]) < 0) {
-        return start_at_lower_right(ring);
-    }
-    if let Some((index, _)) = ring
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, p)| (p[1], std::cmp::Reverse(p[0])))
-    {
-        ring.rotate_left((index + 1) % n);
-    }
-    ring
 }
 
 fn orient_outer_ring(points: &mut [Point]) {
