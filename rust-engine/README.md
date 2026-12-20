@@ -280,7 +280,11 @@ block grows a prefix of Prim's spanning forest over connected groups of
 pads. Each warp selects the smallest squared distance by comparing its
 high and low words in order, then breaks ties by source and destination
 in CPU order. When each group has one pin, its rank is also its index,
-so the kernel can read that pin directly. The prefix covers the trial's
+so the kernel can read that pin directly. If the first group has at
+least 64 pins and all others are singletons, a separate warp per
+destination first finds the best source among all but the last pin of
+that group. The block checks the last pin as its first update, keeping
+the original source indices for ties. The prefix covers the trial's
 expansion allowance and possible disconnected roots. Rust checks each
 proposed span and accounts for every inspection.
 Automatic dispatch requires 2,048 to 8,192 contacts, at least 64 planned

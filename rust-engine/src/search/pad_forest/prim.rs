@@ -346,6 +346,57 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires a CUDA device"]
+    fn device_large_initial_component_preserves_pin_numbers_and_work() {
+        use super::super::device::dispatch;
+        for (first, count) in [
+            (63, 127),
+            (64, 127),
+            (65, 128),
+            (128, 129),
+            (129, 130),
+            (255, 1024),
+            (256, 1025),
+            (513, 2049),
+            (4096, 4097),
+        ] {
+            // Source pin zero and the last pin tie. A third layer can only be
+            // reached from the middle of the initial component. Other layers
+            // require restarts and use previously selected singleton sources.
+            let mut seed = vec![([0, 0], 1, ()); first];
+            seed[first / 2] = ([100_000_000, 100_000_000], 4, ());
+            seed[first - 1] = ([0, 0], 3, ());
+            let mut groups = vec![seed];
+            for j in 1..count {
+                let x = ((j % 11) as i64 - 5) * 65_536;
+                let y = ((j % 7) as i64 - 3) * 8_388_608;
+                groups.push(vec![([x, y], 1u32 << (j % 5), ())]);
+            }
+            let share = if count < 1024 { u64::MAX } else { 171 };
+            let order = dispatch(&groups, share, usize::MAX, |_, _| true).expect("GPU required");
+            let steps = prefix_len(count, share);
+            assert_eq!(order.len(), steps);
+            let expected = collect(&mut Prim::cpu(&groups), steps, 100_000_000);
+            assert!(expected.1.is_ok());
+            let result = collect(
+                &mut Prim::with_order(&groups, order.clone()),
+                steps,
+                100_000_000,
+            );
+            assert_eq!(result, expected, "{first} source pins, {count} groups");
+            if count < 1024 {
+                for cap in [0, 1, expected.2 / 2, expected.2 - 1, expected.2] {
+                    assert_eq!(
+                        collect(&mut Prim::with_order(&groups, order.clone()), steps, cap),
+                        collect(&mut Prim::cpu(&groups), steps, cap)
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
     fn device_forest_matches_cpu_choices_and_work_boundaries() {
         use super::super::device::dispatch;
         let pins = tied_pins();

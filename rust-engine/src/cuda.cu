@@ -258,11 +258,28 @@ static __device__ __forceinline__ Choice relax(Choice c, ForestPin pin,
     return c;
 }
 
+// When only the first component has multiple pins, the other destinations
+// are independent until the next choice. Give each a warp to find its best
+// source in the first component. Leave the last source for Prim's first
+// update so slot zero represents the root in both single-pin layouts.
+constexpr unsigned seed_warps = 8;
+static __global__ void initial_sources(const ForestPin *pins, unsigned *origins,
+                                      unsigned groups, unsigned skip) {
+    const unsigned j = 1 + blockIdx.x * seed_warps + threadIdx.x / 32;
+    if (j >= groups) return;
+    const ForestPin dest = pins[skip + j];
+    Choice c{~0ull, ~0u, j};
+    for (unsigned i = threadIdx.x % 32; i < skip; i += 32)
+        c = relax(c, dest, pins[i], i);
+    c = warp_min(c);
+    if (threadIdx.x % 32 == 0) origins[j] = c.origin;
+}
+
 // One synchronized block per independent forest. A thread owns up to
 // N destinations and only updates them from the latest selected group.
 constexpr unsigned forest_threads = 1024;
 static_assert(forest_threads / 32 == 32);
-template<unsigned N, bool Single>
+template<unsigned N, bool SingleTail>
 static __global__ void __launch_bounds__(forest_threads)
 prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups,
      unsigned steps, uint2 *order) {
@@ -270,19 +287,28 @@ prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups
     __shared__ Choice group[forest_threads / 32];
     __shared__ uint2 range;
     const unsigned tid = threadIdx.x;
+    // Slot j > 0 has destination rank j and flat source index skip + j
+    // in the single-pin tail. Preserve flat indices for all source ties.
+    const unsigned skip = SingleTail ? n - groups : 0;
     Choice choices[N];
     ForestPin sites[N];
 
     #pragma unroll
     for (unsigned k = 0; k < N; ++k) {
         const unsigned j = tid + k * forest_threads;
-        sites[k] = pins[min(j, n - 1)];
+        sites[k] = pins[min(skip + j, n - 1)];
         choices[k] = none;
-        if (j < n) choices[k].dest = sites[k].rank;
+        if (skip + j < n) choices[k].dest = sites[k].rank;
+        if constexpr (SingleTail) {
+            if (skip && j && j < groups) {
+                const unsigned i = offsets[j];
+                if (i != ~0u) choices[k] = relax(choices[k], sites[k], pins[i], i);
+            }
+        }
     }
     if (tid == 0) {
         order[0] = make_uint2(0, ~0u);
-        range = make_uint2(0, Single ? 1u : offsets[1]);
+        range = make_uint2(0, SingleTail ? 1u : offsets[1]);
     }
     for (unsigned step = 1; step < steps; ++step) {
         __syncthreads();
@@ -293,8 +319,9 @@ prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups
             auto c = choices[k];
             const auto p = sites[k];
             const unsigned j = tid + k * forest_threads;
-            if constexpr (Single) {
-                c = j == src.x ? none : relax(c, p, pins[src.x], src.x);
+            if constexpr (SingleTail) {
+                const unsigned i = skip + src.x;
+                c = j == src.x ? none : relax(c, p, pins[i], i);
             } else {
                 if (j >= src.x && j < src.y) c = none;
                 if (c.dest != ~0u) {
@@ -312,9 +339,7 @@ prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups
             best = warp_min(group[tid]);
             if (tid == 0) {
                 order[step] = make_uint2(best.dest, best.origin);
-                if constexpr (Single) {
-                    // Every group is nonempty. If groups == n, group,
-                    // destination rank and flat pin index coincide.
+                if constexpr (SingleTail) {
                     range = make_uint2(best.dest, best.dest + 1);
                 } else {
                     const unsigned g = best.dest % groups;
@@ -327,7 +352,14 @@ prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups
 
 extern "C" int route_forest(const ForestPin *host, const uint32_t *starts,
                             unsigned n, unsigned groups, unsigned steps, uint32_t *output) {
-    if (!n || n > 8192 || !steps || steps > groups || groups > n) return cudaErrorInvalidValue;
+    if (!n || n > 8192 || !steps || steps > groups || groups > n || !starts)
+        return cudaErrorInvalidValue;
+    // Rust supplies nonempty groups, so the remaining pin count proves
+    // that every group after the first is a singleton. Small roots use
+    // the grouped path to avoid a second kernel launch.
+    const bool seed = steps > 1 && starts[1] >= 64 && starts[1] == n - groups + 1;
+    const bool single_tail = groups == n || seed;
+    const unsigned count = single_tail ? groups : n;
     cudaStream_t stream;
     auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
     if (status != cudaSuccess) return status;
@@ -339,18 +371,27 @@ extern "C" int route_forest(const ForestPin *host, const uint32_t *starts,
         auto *pins = reinterpret_cast<ForestPin*>(order + steps);
         auto *offsets = reinterpret_cast<unsigned*>(pins + n);
         status = cudaMemcpyAsync(pins, host, n * sizeof(ForestPin), cudaMemcpyHostToDevice, stream);
-        if (status == cudaSuccess)
+        if (status == cudaSuccess && !single_tail)
             status = cudaMemcpyAsync(offsets, starts, (groups + 1) * sizeof(unsigned),
                                      cudaMemcpyHostToDevice, stream);
+        if (status == cudaSuccess && seed) {
+            // Single-pin destinations have implicit offsets. Reuse their
+            // storage for source indices, in the same stream as the walk.
+            const unsigned blocks = (groups - 1 + seed_warps - 1) / seed_warps;
+            initial_sources<<<blocks, 32 * seed_warps, 0, stream>>>(pins, offsets, groups, n - groups);
+            status = cudaGetLastError();
+        }
         if (status == cudaSuccess) {
             const auto launch = [&](auto kernel) {
                 kernel<<<1, forest_threads, 0, stream>>>(pins, offsets, n, groups, steps, order);
                 return cudaGetLastError();
             };
-            if (n <= 1024) status = groups == n ? launch(prim<1, true>) : launch(prim<1, false>);
-            else if (n <= 2048) status = groups == n ? launch(prim<2, true>) : launch(prim<2, false>);
-            else if (n <= 4096) status = groups == n ? launch(prim<4, true>) : launch(prim<4, false>);
-            else status = groups == n ? launch(prim<8, true>) : launch(prim<8, false>);
+            if (count <= 1024) status = single_tail ? launch(prim<1, true>) : launch(prim<1, false>);
+            else if (count <= 2048) status = single_tail ? launch(prim<2, true>) : launch(prim<2, false>);
+            else if (count <= 3072) status = single_tail ? launch(prim<3, true>) : launch(prim<3, false>);
+            else if (count <= 4096) status = single_tail ? launch(prim<4, true>) : launch(prim<4, false>);
+            else if (count <= 6144) status = single_tail ? launch(prim<6, true>) : launch(prim<6, false>);
+            else status = single_tail ? launch(prim<8, true>) : launch(prim<8, false>);
         }
         if (status == cudaSuccess)
             status = cudaMemcpyAsync(output, order, steps * sizeof(uint2), cudaMemcpyDeviceToHost, stream);
