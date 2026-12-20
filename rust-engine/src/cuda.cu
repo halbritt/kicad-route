@@ -100,44 +100,80 @@ extern "C" int route_warm() {
     return cudaFree(nullptr);
 }
 
+// Consecutive copper items often occupy the same small area. Keep their
+// input order, with one bounding box per group of eight warp loads.
+static constexpr unsigned contact_groups = 8;
+static constexpr unsigned contact_tile = 32 * contact_groups;
+
+static __global__ void contact_bounds(const int4 *boxes, unsigned n, int4 *bounds) {
+    const unsigned tile = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned start = tile * contact_tile;
+    if (start >= n) return;
+    // Repeating the last box leaves the final partial tile's union intact.
+    int4 b = boxes[min(start + lane, n - 1)];
+    #pragma unroll
+    for (unsigned k = 1; k < contact_groups; ++k) {
+        const int4 c = boxes[min(start + 32 * k + lane, n - 1)];
+        b.x = min(b.x, c.x);
+        b.y = min(b.y, c.y);
+        b.z = max(b.z, c.z);
+        b.w = max(b.w, c.w);
+    }
+    b.x = __reduce_min_sync(0xffffffffu, b.x);
+    b.y = __reduce_min_sync(0xffffffffu, b.y);
+    b.z = __reduce_max_sync(0xffffffffu, b.z);
+    b.w = __reduce_max_sync(0xffffffffu, b.w);
+    if (!lane) bounds[tile] = b;
+}
+
+static __device__ bool overlaps(int4 a, int4 b) {
+    return a.x <= b.z && b.x <= a.z && a.y <= b.w && b.y <= a.w;
+}
+
 // Each warp ranks up to 31 overlapping copper boxes for one query.
 // Dense rows are marked for scalar processing. Ties stay in copper order.
-static __global__ void contacts(const int4 *boxes, unsigned n, unsigned short *out) {
+static __global__ void contacts(const int4 *boxes, unsigned n, unsigned short *out,
+                                const int4 *bounds, unsigned tiles) {
     const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const unsigned lane = threadIdx.x % 32;
     if (i >= n) return;
     const int4 a = boxes[i];
+    auto *row = out + i * 32;
+    row[lane] = 0;
+    __syncwarp();
     unsigned count = 0;
-    // Issue independent box loads before ranking any hits. Sparse rows
-    // can skip a whole batch with a single warp-uniform branch.
-    constexpr unsigned groups = 8;
-    for (unsigned start = 0; start < n; start += 32 * groups) {
-        unsigned hits[groups];
-        unsigned combined = 0;
-        #pragma unroll
-        for (unsigned k = 0; k < groups; ++k) {
-            const unsigned j = start + 32 * k + lane;
-            const int4 b = boxes[min(j, n - 1)];
-            const bool hit = j < n && j != i && a.x <= b.z && b.x <= a.z
-                             && a.y <= b.w && b.y <= a.w;
-            hits[k] = __ballot_sync(0xffffffffu, hit);
-            combined |= hits[k];
+    for (unsigned base = 0; base < tiles && count < 32; base += 32) {
+        const unsigned tile = base + lane;
+        const int4 box = bounds[min(tile, tiles - 1)];
+        unsigned pending = __ballot_sync(0xffffffffu, tile < tiles && overlaps(a, box));
+        // Visit possible tiles in increasing order, then rank hits within
+        // the tile. Only disjoint tiles can be skipped.
+        while (pending && count < 32) {
+            const unsigned start = (base + __ffs(pending) - 1) * contact_tile;
+            pending &= pending - 1;
+            unsigned hits[contact_groups];
+            unsigned combined = 0;
+            #pragma unroll
+            for (unsigned k = 0; k < contact_groups; ++k) {
+                const unsigned j = start + 32 * k + lane;
+                const int4 b = boxes[min(j, n - 1)];
+                hits[k] = __ballot_sync(0xffffffffu, j < n && j != i && overlaps(a, b));
+                combined |= hits[k];
+            }
+            if (!combined) continue;
+            #pragma unroll
+            for (unsigned k = 0; k < contact_groups; ++k) {
+                const unsigned word = hits[k];
+                if (!word) continue;
+                const unsigned pos = count + __popc(word & ((1u << lane) - 1u));
+                if ((word & (1u << lane)) && pos < 31)
+                    row[1 + pos] = start + 32 * k + lane;
+                count += __popc(word);
+            }
         }
-        if (!combined) continue;
-
-        // Rank in copper order, including hits in earlier groups.
-        #pragma unroll
-        for (unsigned k = 0; k < groups; ++k) {
-            const unsigned word = hits[k];
-            if (!word) continue;
-            const unsigned pos = count + __popc(word & ((1u << lane) - 1u));
-            if ((word & (1u << lane)) && pos < 31)
-                out[i * 32 + 1 + pos] = start + 32 * k + lane;
-            count += __popc(word);
-        }
-        if (count >= 32) break;
     }
-    if (lane == 0) out[i * 32] = count;
+    if (lane == 0) row[0] = count;
 }
 
 extern "C" int route_contacts(const int32_t *host, unsigned n, unsigned short *out) {
@@ -146,16 +182,18 @@ extern "C" int route_contacts(const int32_t *host, unsigned n, unsigned short *o
     auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
     if (status != cudaSuccess) return status;
     const unsigned bytes = 32 * n * sizeof(unsigned short);
+    const unsigned tiles = (n + contact_tile - 1) / contact_tile;
     int4 *boxes = nullptr;
-    status = cudaMalloc(&boxes, n * sizeof(int4) + bytes);
+    status = cudaMalloc(&boxes, (n + tiles) * sizeof(int4) + bytes);
     if (status == cudaSuccess) {
-        auto *words = reinterpret_cast<unsigned short*>(boxes + n);
+        auto *words = reinterpret_cast<unsigned short*>(boxes + n + tiles);
         status = cudaMemcpyAsync(boxes, host, n * sizeof(int4), cudaMemcpyHostToDevice, stream);
         if (status == cudaSuccess) {
-            status = cudaMemsetAsync(words, 0, bytes, stream);
+            contact_bounds<<<(tiles + 7) / 8, 256, 0, stream>>>(boxes, n, boxes + n);
+            status = cudaGetLastError();
         }
         if (status == cudaSuccess) {
-            contacts<<<(n + 7) / 8, 256, 0, stream>>>(boxes, n, words);
+            contacts<<<(n + 7) / 8, 256, 0, stream>>>(boxes, n, words, boxes + n, tiles);
             status = cudaGetLastError();
         }
         if (status == cudaSuccess)

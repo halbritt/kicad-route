@@ -130,10 +130,10 @@ struct DeviceContacts(Vec<[u16; 32]>);
 impl DeviceContacts {
     fn build(props: &[Properties], work: &WorkBudget) -> Option<Self> {
         let n = props.len();
-        // Budget the flat box and the 32 output words per item in
-        // machine words. The device allocation mirrors the host buffers.
+        // The box and 32 output shorts are mirrored on the device.
+        // Budget an extra int4 per 256-box tile for the device index.
         if n > 16_384
-            || n * 20 > work.limits().max_search_entries
+            || n * 20 + 4 * n.div_ceil(256) > work.limits().max_search_entries
             || !crate::cuda::use_device(n >= 3072 && crate::cuda::warm())
         {
             return None;
@@ -272,6 +272,49 @@ fn device_contacts_count_sparse_hits_across_batches() {
     let sparse = DeviceContacts::run(&props).unwrap();
     assert_eq!(sparse.row(0), Some(expected.as_slice()));
     assert_eq!(sparse.row(255), Some(&[][..]));
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn device_contacts_skip_disjoint_tiles_in_copper_order() {
+    // The last tile has just one box and needs a second ballot. Touching
+    // corners and degenerate boxes on signed coordinate limits count.
+    let corners = [0, 255, 256, 31 * 256, 8191, 8192];
+    let lo = i64::from(i32::MIN);
+    let hi = i64::from(i32::MAX);
+    let props: Vec<_> = (0..=8192)
+        .map(|i| {
+            let bounds = if i == 0 {
+                CopperAabb {
+                    min: [lo, hi - 7],
+                    max: [lo + 5, hi],
+                }
+            } else {
+                let p = if corners.contains(&i) {
+                    [lo, hi]
+                } else {
+                    [hi, lo]
+                };
+                CopperAabb { min: p, max: p }
+            };
+            Properties {
+                layers: 1,
+                bounds,
+                parts: 1,
+            }
+        })
+        .collect();
+    let contacts = DeviceContacts::run(&props).unwrap();
+    for i in corners {
+        let expected: Vec<_> = corners
+            .into_iter()
+            .filter(|&j| j != i)
+            .map(|j| j as u16)
+            .collect();
+        assert_eq!(contacts.row(i), Some(expected.as_slice()));
+    }
+    assert_eq!(contacts.row(1), None);
 }
 
 #[cfg(all(test, feature = "cuda"))]
