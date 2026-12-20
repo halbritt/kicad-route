@@ -1,6 +1,6 @@
-// Batched nearest external terminal for each source. All coordinates and
-// costs are integer nanometres. Host sorting makes the low word of the key
-// an exact lexicographic tie breaker, independent of warp scheduling.
+// One minimum per component. Each warp finds one source's nearest
+// external terminal, then competes on (cost, source rank, target rank).
+// The order is independent of warp scheduling.
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <numeric>
@@ -10,9 +10,10 @@ struct alignas(16) Terminal {
     unsigned group, layers;
 };
 static_assert(sizeof(Terminal) == 16 && alignof(Terminal) == 16);
+static_assert(sizeof(unsigned long long) == 8);
 
 static __global__ void nearest(const Terminal *points, unsigned n, unsigned grid,
-                               unsigned *indices) {
+                               unsigned groups, unsigned long long *minima) {
     const unsigned i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (i >= n) return;
     const unsigned lane = threadIdx.x % 32;
@@ -22,6 +23,7 @@ static __global__ void nearest(const Terminal *points, unsigned n, unsigned grid
     const bool by_y = points[0].x == points[n - 1].x;
     const bool coincident = by_y && points[0].y == points[n - 1].y;
     unsigned long long best = ~0ull;
+    if (p.group >= groups) return;
     if (coincident) {
         // Only layer penalties and ties remain. With increasing indices
         // no later point can beat a zero-cost match from this batch.
@@ -67,27 +69,34 @@ static __global__ void nearest(const Terminal *points, unsigned n, unsigned grid
     for (int delta = 16; delta; delta >>= 1) {
         best = min(best, __shfl_down_sync(0xffffffffu, best, delta));
     }
-    if (lane == 0) indices[i] = static_cast<unsigned>(best);
+    // Each component has one terminal per coordinate. Within a component
+    // the sorted source index therefore breaks ties by (x, y), followed
+    // by the target index. Both ranks fit in the low 32 bits.
+    if (lane == 0 && best != ~0ull)
+        atomicMin(minima + p.group, best | (static_cast<unsigned long long>(i) << 16));
 }
 
 // The caller supplies checked, nonempty arrays. One bounded allocation and
 // a private stream per invocation allow concurrent independent portfolio arms.
-extern "C" int route_nearest(const Terminal *host, unsigned n, unsigned grid,
-                              unsigned *output) {
+extern "C" int route_nearest_groups(const Terminal *host, unsigned n, unsigned grid,
+                                    unsigned groups, unsigned long long *output) {
     cudaStream_t stream;
     auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
     if (status != cudaSuccess) return status;
     Terminal *points = nullptr;
-    status = cudaMalloc(&points, n * (sizeof(Terminal) + sizeof(unsigned)));
+    status = cudaMalloc(&points, n * sizeof(Terminal) + groups * sizeof(unsigned long long));
     if (status == cudaSuccess) {
-        unsigned *indices = reinterpret_cast<unsigned *>(points + n);
+        unsigned long long *minima = reinterpret_cast<unsigned long long *>(points + n);
         status = cudaMemcpyAsync(points, host, n * sizeof(Terminal), cudaMemcpyHostToDevice, stream);
+        if (status == cudaSuccess)
+            status = cudaMemsetAsync(minima, 0xff, groups * sizeof(*minima), stream);
         if (status == cudaSuccess) {
-            nearest<<<(n + 7) / 8, 256, 0, stream>>>(points, n, grid, indices);
+            nearest<<<(n + 7) / 8, 256, 0, stream>>>(points, n, grid, groups, minima);
             status = cudaGetLastError();
         }
         if (status == cudaSuccess)
-            status = cudaMemcpyAsync(output, indices, n * sizeof(unsigned), cudaMemcpyDeviceToHost, stream);
+            status = cudaMemcpyAsync(output, minima, groups * sizeof(*minima),
+                                     cudaMemcpyDeviceToHost, stream);
         const auto sync = cudaStreamSynchronize(stream);
         if (status == cudaSuccess) status = sync;
         const auto released = cudaFree(points);

@@ -7,9 +7,18 @@ use super::{
 use crate::{budget::WorkBudget, cuda, model::MAX_NM};
 
 const MAX_POINTS: usize = 16_384;
+// Each rank takes 16 bits. The octile distance is at most 3 * MAX_NM,
+// plus at most one grid step for a change of layer.
+const _: () = assert!(MAX_POINTS <= u16::MAX as usize && 4 * MAX_NM < u32::MAX as i64);
 
 unsafe extern "C" {
-    fn route_nearest(host: *const Terminal, n: u32, grid: u32, output: *mut u32) -> i32;
+    fn route_nearest_groups(
+        host: *const Terminal,
+        n: u32,
+        grid: u32,
+        groups: u32,
+        output: *mut u64,
+    ) -> i32;
 }
 
 pub(super) fn accelerate(
@@ -32,8 +41,11 @@ pub(super) fn accelerate(
     if comparisons == 0 || !cuda::use_device(automatic) {
         return None;
     }
+    // Reuse the original per-terminal allowance. The device now returns
+    // one key per group, including any groups with no packed terminals.
     if n > MAX_POINTS
-        || packed.points.capacity() + 2 * n + 2 * groups + 1 > work.limits().max_search_entries
+        || packed.points.capacity() + n + n.max(groups) + 2 * groups + 1
+            > work.limits().max_search_entries
         || (n as u64).pow(2) > 8 * comparisons
     {
         return None;
@@ -55,7 +67,7 @@ fn ordered(input: &[Terminal], groups: usize) -> Vec<Terminal> {
     let mut points = input.to_vec();
     if groups <= input.len() / 4 {
         // The sign bit in each word puts negative values first. The sort
-        // scratch is gone before allocating the device result indices.
+        // scratch is gone before allocating the component minima.
         points.sort_by_key(|p| {
             let [x, y] = p.at();
             ((x as u64) << 32 | y as u32 as u64) ^ 0x8000_0000_8000_0000
@@ -69,31 +81,55 @@ fn ordered(input: &[Terminal], groups: usize) -> Vec<Terminal> {
 
 fn run(input: &[Terminal], groups: usize, grid: u64) -> Result<Vec<Option<Minimum>>, i32> {
     let n = input.len();
-    if n == 0 || n > MAX_POINTS || grid > MAX_NM as u64 {
+    if n == 0 || n > MAX_POINTS || groups == 0 || groups > 32_768 || grid > MAX_NM as u64 {
         return Err(-1);
     }
     let points = ordered(input, groups);
-    let mut indices = vec![u32::MAX; n];
-    // SAFETY: both slices have n elements with the C ABI declared above.
-    // The call synchronizes its own stream before returning. No pointers
-    // escape and all coordinate differences and costs fit the kernel types.
-    let status =
-        unsafe { route_nearest(points.as_ptr(), n as u32, grid as u32, indices.as_mut_ptr()) };
+    let mut keys = vec![u64::MAX; groups];
+    // SAFETY: the slices have n terminals and groups keys, respectively.
+    // The stream synchronizes before returning. Coordinates and grid are
+    // bounded by MAX_NM and the kernel checks the output group index.
+    let status = unsafe {
+        route_nearest_groups(
+            points.as_ptr(),
+            n as u32,
+            grid as u32,
+            groups as u32,
+            keys.as_mut_ptr(),
+        )
+    };
     if status != 0 {
         return Err(status);
     }
     cuda::mark_warm();
-    let mut minima = vec![None; groups];
-    for (source, j) in points.iter().zip(indices) {
-        let target = points.get(j as usize).ok_or(-2)?;
-        if source.group == target.group {
+    decode(&points, &keys, grid)
+}
+
+fn decode(points: &[Terminal], keys: &[u64], grid: u64) -> Result<Vec<Option<Minimum>>, i32> {
+    // Empty components have no minimum. Every nonempty component must
+    // have at least one external target whenever point_pairs is positive.
+    if points
+        .iter()
+        .any(|p| keys.get(p.group as usize).is_none_or(|k| *k == u64::MAX))
+    {
+        return Err(-2);
+    }
+    let mut minima = Vec::with_capacity(keys.len());
+    for (group, &key) in keys.iter().enumerate() {
+        if key == u64::MAX {
+            minima.push(None);
+            continue;
+        }
+        let source = points.get((key >> 16) as u16 as usize).ok_or(-2)?;
+        let target = points.get(key as u16 as usize).ok_or(-2)?;
+        let cost = key >> 32;
+        if source.group as usize != group
+            || source.group == target.group
+            || source.cost(*target, grid) != cost
+        {
             return Err(-2);
         }
-        let i = source.group as usize;
-        let key = (source.cost(*target, grid), source.at(), target.at(), i);
-        if minima[i].is_none_or(|v| key < v) {
-            minima[i] = Some(key);
-        }
+        minima.push(Some((cost, source.at(), target.at(), group)));
     }
     Ok(minima)
 }
@@ -103,6 +139,77 @@ mod tests {
     use super::*;
     use crate::model::Limits;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn component_results_require_valid_ranks_costs_and_group_membership() {
+        let groups = vec![
+            BTreeSet::from([([-2, 0], 0)]),
+            BTreeSet::from([([2, 0], 0)]),
+            BTreeSet::new(),
+        ];
+        let work = WorkBudget::new(Limits::default());
+        let points = Packed::new(&groups, &work).unwrap().points;
+        let left = (4_u64 << 32) | 1;
+        let right = (4_u64 << 32) | (1 << 16);
+        assert_eq!(
+            decode(&points, &[left, right, u64::MAX], 1).unwrap(),
+            vec![
+                Some((4, [-2, 0], [2, 0], 0)),
+                Some((4, [2, 0], [-2, 0], 1)),
+                None,
+            ]
+        );
+        for invalid in [
+            u64::MAX,
+            right,
+            0,
+            left | (2 << 16),
+            left | 2,
+            left + (1 << 32),
+        ] {
+            assert!(decode(&points, &[invalid, right, u64::MAX], 1).is_err());
+        }
+        assert!(decode(&points, &[left], 1).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn device_component_minima_preserve_last_rank_and_layer_ties() {
+        let mut groups = vec![BTreeSet::new(); 3];
+        for i in 0..MAX_POINTS - 1 {
+            let x = -MAX_NM + i as i64;
+            groups[0].insert(([x, x], 0));
+        }
+        groups[1].insert(([MAX_NM, MAX_NM], 31));
+        let work = WorkBudget::new(Limits::default());
+        let packed = Packed::new(&groups, &work).unwrap();
+        assert_eq!(packed.points.len(), MAX_POINTS);
+        let grid = MAX_NM as u64;
+        let result = run(&packed.points, groups.len(), grid).unwrap();
+        let last = -MAX_NM + (MAX_POINTS - 2) as i64;
+        assert_eq!(result[0].unwrap().1, [last, last]);
+        assert_eq!(result[1].unwrap().2, [last, last]);
+        assert_eq!(
+            result,
+            super::super::scalar_minima(&groups, grid, &work).unwrap()
+        );
+        assert!(result[2].is_none());
+
+        // Several sources and targets tie at zero cost after layers
+        // merge. Keep the lowest source coordinate across warp blocks.
+        for group in &mut groups {
+            group.clear();
+            for i in -129..=129 {
+                group.insert(([i, 1], 0));
+                group.insert(([i, 1], 31));
+            }
+        }
+        let packed = Packed::new(&groups, &work).unwrap();
+        let result = run(&packed.points, groups.len(), grid).unwrap();
+        for (i, minimum) in result.iter().enumerate() {
+            assert_eq!(*minimum, Some((0, [-129, 1], [-129, 1], i)));
+        }
+    }
 
     #[test]
     fn terminal_order_includes_signed_coordinates_and_equal_points_across_groups() {
