@@ -463,6 +463,27 @@ fn notched_polygon_and_lines_start_after_the_leftmost_top_span() {
 }
 
 #[test]
+fn copper_and_mask_text_outside_the_verified_format_still_need_pcbnew() {
+    let header = minimal_board_header().replace("20260206", "20251028");
+    for item in [
+        r#"(gr_text "A" (at 1 2 90) (layer "F.Mask")
+            (uuid "12000000-0000-4000-8000-000000000001")
+            (effects (font (size 1 1.2) (thickness 0.1)) (justify mirror)))"#,
+        r#"(footprint "Test" (layer "F.Cu") (at 10 20 90)
+            (uuid "12000000-0000-4000-8000-000000000002")
+            (fp_text user "A" (at 1 2 90) (layer "B.Cu")
+                (uuid "12000000-0000-4000-8000-000000000001")
+                (effects (font (size 1 1.2) (thickness 0.1)) (justify mirror))))"#,
+    ] {
+        let pcb = format!("{header}{item})");
+        assert!(matches!(
+            export_snapshot_from_bytes(pcb.as_bytes(), None, None, ExportOptions::default()),
+            Err(FormatError::Fallback(FallbackReason::CopperOrMaskText, _))
+        ));
+    }
+}
+
+#[test]
 fn mask_polygon_start_depends_on_fill_and_the_top_scan_line() {
     use kicad_route_engine::model::GraphicShape;
     for (points, start) in [

@@ -1,5 +1,5 @@
 //! Optional KiCad single-stroke labels. Read the user's exact
-//! Newstroke data. Only simple centered, axis-aligned labels are eligible.
+//! Newstroke data. Only simple axis-aligned labels are eligible.
 use super::*;
 use std::sync::OnceLock;
 
@@ -75,6 +75,24 @@ fn decode(source: &str) -> Option<Vec<Glyph>> {
     (glyphs.len() == 95).then_some(glyphs)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Align {
+    Start,
+    #[default]
+    Center,
+    End,
+}
+
+impl Align {
+    fn offset(self, extent: i64, margin: i64) -> i64 {
+        match self {
+            Self::Start => margin,
+            Self::Center => -(extent / 2),
+            Self::End => -(extent + margin),
+        }
+    }
+}
+
 pub(super) struct Label<'a> {
     font: &'a [Glyph],
     text: &'a str,
@@ -83,6 +101,7 @@ pub(super) struct Label<'a> {
     pos: Point,
     angle: i64,
     mirror: bool,
+    align: [Align; 2],
     size: Point,
     pen: i64,
     pub(super) count: usize,
@@ -112,10 +131,13 @@ impl<'a> Label<'a> {
             return None;
         }
         let layer = node_layer_name(node)?;
+        if !is_copper_layer_name(layer) && !is_mask_layer_name(layer) {
+            return None;
+        }
         let fields = node.children();
         let text = match node.head()? {
-            "gr_text" if is_copper_layer_name(layer) && fields.len() == 5 => fields[0].as_str()?,
-            "fp_text" if is_mask_layer_name(layer) && fields.first()?.is_atom("user") => {
+            "gr_text" if fields.len() == 5 => fields[0].as_str()?,
+            "fp_text" if fields.first()?.is_atom("user") => {
                 let unlocked = node.find_child("unlocked");
                 if fields.len() != 6 + usize::from(unlocked.is_some())
                     || unlocked.is_some_and(|v| {
@@ -168,16 +190,31 @@ impl<'a> Label<'a> {
             return None;
         }
         let effects = node.find_child("effects")?;
-        let mirror = if let Some(j) = effects.find_child("justify") {
-            if j.children().len() != 1 || !j.children()[0].is_atom("mirror") {
+        let justify = effects.find_child("justify");
+        let (mut horizontal, mut vertical, mut mirror) = (Align::Center, Align::Center, false);
+        if let Some(j) = justify {
+            if j.children().is_empty() {
                 return None;
             }
-            true
-        } else {
-            false
-        };
+            for flag in j.children() {
+                let token = flag.as_str()?;
+                if !flag.is_atom(token) {
+                    return None;
+                }
+                match token {
+                    "left" if horizontal == Align::Center => horizontal = Align::Start,
+                    "right" if horizontal == Align::Center => horizontal = Align::End,
+                    "top" if vertical == Align::Center => vertical = Align::Start,
+                    "bottom" if vertical == Align::Center => vertical = Align::End,
+                    "mirror" if !mirror => mirror = true,
+                    _ => return None,
+                }
+            }
+        }
         let style = effects.find_child("font")?;
-        if effects.children().len() != 1 + usize::from(mirror) || style.children().len() != 2 {
+        if effects.children().len() != 1 + usize::from(justify.is_some())
+            || style.children().len() != 2
+        {
             return None;
         }
         // KiCad writes (size height width), in that order.
@@ -205,6 +242,7 @@ impl<'a> Label<'a> {
             pos,
             angle,
             mirror,
+            align: [horizontal, vertical],
             size: [h, w],
             pen,
             count,
@@ -214,7 +252,7 @@ impl<'a> Label<'a> {
     // The label's anchor is local to the footprint. The stored text angle
     // and mirror flag already describe how KiCad draws it on the board.
     pub(super) fn on_footprint(mut self, fp: &SexprNode<'_>) -> Option<Self> {
-        if !is_mask_layer_name(self.layer) || fp.find_children("at").count() != 1 {
+        if fp.find_children("at").count() != 1 {
             return None;
         }
         let at = fp.find_child("at")?.children();
@@ -240,7 +278,34 @@ impl<'a> Label<'a> {
         Some(self)
     }
 
-    pub(super) fn render(self) -> Option<Vec<CopperGraphic>> {
+    /// Text on copper is unconnected. A mask label has no expansion
+    /// and inherits a net only from a single-net footprint.
+    pub(super) fn append(
+        self,
+        graphics: &mut Vec<CopperGraphic>,
+        apertures: &mut Vec<MaskAperture>,
+        footprint_net: Option<u32>,
+    ) -> Option<()> {
+        let mask = is_mask_layer_name(self.layer);
+        let id = self.id;
+        let strokes = self.render()?;
+        if mask {
+            let group_id = (strokes.len() > 1).then(|| crate::kicad_format::format_uuid_bytes(&id));
+            apertures.extend(strokes.into_iter().map(|stroke| MaskAperture {
+                id: stroke.id,
+                net: footprint_net,
+                group_id: group_id.clone(),
+                layer: stroke.layer,
+                shape: stroke.shape,
+                expansion_nm: 0,
+            }));
+        } else {
+            graphics.extend(strokes);
+        }
+        Some(())
+    }
+
+    fn render(self) -> Option<Vec<CopperGraphic>> {
         let Self {
             font,
             text,
@@ -249,20 +314,23 @@ impl<'a> Label<'a> {
             pos,
             angle,
             mirror,
+            align: [horizontal, vertical],
             size: [h, w],
             pen,
             count,
         } = self;
-        // Fixed single-stroke metrics and centered baseline in integer board units.
+        // Fixed single-stroke metrics and baseline in integer board units.
         let row = ((h as f64 * 1.68) * 0.9583) as i64;
         let height = (h as f64 * 1.17) as i64 + (text.lines().count() as i64 - 1) * row;
-        let mut cursor_y = pos[1] + (h as f64 - pen as f64 * 0.052) as i64 - height / 2;
+        let mut cursor_y =
+            pos[1] + (h as f64 - pen as f64 * 0.052) as i64 + vertical.offset(height, 0);
         let [ox, oy] = pos.map(|v| v as f64);
         let mut graphics = Vec::with_capacity(count);
         for line in text.split('\n') {
             let letter = |b: u8| &font[usize::from(b - 32)];
             let advance = |b: u8| (letter(b).advance * w as f64).round() as i64;
-            let mut cursor_x = pos[0] - line.bytes().map(advance).sum::<i64>() / 2;
+            let mut cursor_x = pos[0]
+                + horizontal.offset(line.bytes().map(advance).sum(), (pen as f64 / 1.52) as i64);
             for b in line.bytes() {
                 for segment in &letter(b).lines {
                     let [start, end] = segment.map(|[u, v]| {
@@ -395,12 +463,113 @@ mod tests {
         }
         for other in [
             source.replace("user", "reference"),
-            source.replace("B.Mask", "B.Cu"),
+            source.replace("B.Mask", "B.SilkS"),
             source.replace("(at", "(unlocked no) (at"),
         ] {
             let node = parse_single_root(&other, false).unwrap();
             assert!(Label::with_font(&node, &font).is_none());
         }
+    }
+
+    #[test]
+    fn board_mask_strokes_share_a_group_only_when_needed() {
+        let mut font = synthetic_font();
+        let source = LABEL.replace("B.Cu", "F.Mask");
+        let node = parse_single_root(&source, false).unwrap();
+        let mut graphics = Vec::new();
+        let mut apertures = Vec::new();
+        for count in [2, 1] {
+            font[usize::from(b'A' - 32)].lines.truncate(count);
+            let label = Label::with_font(&node, &font).unwrap();
+            let id = label.id;
+            label.append(&mut graphics, &mut apertures, None).unwrap();
+            assert!(graphics.is_empty());
+            assert_eq!(apertures.len(), count);
+            for (i, a) in apertures.drain(..).enumerate() {
+                assert_eq!(a.id, uuid_v5(&id, i.to_string().as_bytes()));
+                assert_eq!(a.layer, "F.Mask");
+                assert_eq!(a.net, None);
+                assert_eq!(a.expansion_nm, 0);
+                assert_eq!(
+                    a.group_id,
+                    if count > 1 {
+                        parse_uuid_node(&node)
+                    } else {
+                        None
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn footprint_copper_uses_the_rotated_anchor_but_never_a_pad_net() {
+        let font = synthetic_font();
+        let source = LABEL.replace("gr_text", "fp_text user");
+        let fp = parse_single_root("(footprint X (at 10 20 90))", false).unwrap();
+        let mut graphics = Vec::new();
+        let mut apertures = Vec::new();
+        for layer in ["B.Cu", "B.Mask"] {
+            let text = source.replace("B.Cu", layer);
+            let node = parse_single_root(&text, false).unwrap();
+            Label::with_font(&node, &font)
+                .unwrap()
+                .on_footprint(&fp)
+                .unwrap()
+                .append(&mut graphics, &mut apertures, Some(23))
+                .unwrap();
+        }
+        assert_eq!((graphics.len(), apertures.len()), (2, 2));
+        for (copper, mask) in graphics.iter().zip(apertures) {
+            assert_eq!((copper.layer.as_str(), copper.net), ("B.Cu", 0));
+            assert_eq!(
+                (mask.layer.as_str(), mask.net, mask.expansion_nm),
+                ("B.Mask", Some(23), 0)
+            );
+            assert_eq!(mask.id, copper.id);
+            assert_eq!(mask.shape, copper.shape);
+        }
+        assert!(matches!(
+            graphics[0].shape,
+            GraphicShape::Segment {
+                start: [12_409_800, 18_400_000],
+                end: [12_409_800, 19_600_000],
+                width_nm: 100_000
+            }
+        ));
+    }
+
+    #[test]
+    fn align_each_line_before_mirroring_and_rotating() {
+        let font = synthetic_font();
+        for (justify, x, y) in [
+            ("left top", 1_065_789, 2_994_800),
+            ("right", -265_789, 2_409_800),
+            ("bottom", 400_000, 1_824_800),
+            ("right bottom mirror", 2_265_789, 1_824_800),
+        ] {
+            let text = LABEL.replace("mirror", justify).replace("1 2 90", "1 2");
+            let node = parse_single_root(&text, false).unwrap();
+            let strokes = Label::with_font(&node, &font).unwrap().render().unwrap();
+            let GraphicShape::Segment { start, .. } = strokes[0].shape else {
+                panic!("expected segment")
+            };
+            assert_eq!(start, [x, y], "{justify}");
+        }
+        let text = LABEL
+            .replace("mirror", "right top")
+            .replace("\"A\"", "\"AA\\nA\"");
+        let node = parse_single_root(&text, false).unwrap();
+        let strokes = Label::with_font(&node, &font).unwrap().render().unwrap();
+        // Two strokes per A, two letters on the first line and one on the second.
+        assert_eq!(strokes.len(), 6);
+        let start = |i: usize| match strokes[i].shape {
+            GraphicShape::Segment { start, .. } => start,
+            _ => panic!("expected segment"),
+        };
+        assert_eq!(start(0), [1_994_800, 4_465_789]);
+        assert_eq!(start(2), [1_994_800, 3_265_789]);
+        assert_eq!(start(4), [1_994_800 + 1_609_944, 3_265_789]);
     }
 
     #[test]
@@ -410,14 +579,20 @@ mod tests {
             ("90)", "90.0001)"),
             ("90)", "45)"),
             ("1.2)", "1.2000001)"),
-            ("mirror", "left"),
+            ("mirror", "left right"),
+            ("mirror", "left left"),
+            ("mirror", "top bottom"),
+            ("mirror", "mirror mirror"),
+            ("mirror", "center"),
+            ("mirror", "\"left\""),
+            ("mirror", ""),
             ("(font", "(font (face \"Other\")"),
             ("(font", "(font (italic yes)"),
             ("(effects", "(effects (hide yes)"),
             ("(effects", "(effects (justify mirror)"),
             ("(at", "(at 0 0) (at"),
             ("(layer", "(knockout yes) (layer"),
-            ("B.Cu", "F.Mask"),
+            ("B.Cu", "F.SilkS"),
             ("0.1)", "0.4)"),
             ("\"A\"", "\"µ\""),
             ("\"A\"", "\"~{A}\""),

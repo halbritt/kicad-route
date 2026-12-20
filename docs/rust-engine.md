@@ -142,9 +142,13 @@ This optional Rust exporter verifies the file's SHA-256 before reading its
 Basic Latin glyphs. It uses the same file for the life of the process. The
 router does not bundle or download KiCad font data.
 
-On board format `20260206`, Rust can then render centered board-level
-`gr_text` on copper and `fp_text user` on solder mask in axis-aligned
-footprints, including mirrored and multiline labels at quarter turns.
+On board format `20260206`, the exporter can render board labels
+(`gr_text`) and footprint labels (`fp_text user`) on copper or solder mask.
+It supports quarter turns, mirroring, multiple lines and horizontal and
+vertical alignment. The footprint must also be axis-aligned. Copper text
+has no net. A mask label gets no extra expansion and inherits a net only
+from a footprint with one distinct nonzero pad net.
+
 Use the default stroke font, letters, digits, spaces and simple
 punctuation. The exporter limits each label to 128 bytes and the board to
 65,536 text segments. For other styles, fields, text locations, or a

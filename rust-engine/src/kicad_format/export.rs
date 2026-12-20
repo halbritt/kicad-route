@@ -4414,16 +4414,37 @@ pub(crate) fn export_with_original(
         // Footprint graphics (fp_line, fp_arc, fp_circle, fp_rect, fp_poly + non-shape checks)
         for fp_g in fp.children() {
             let tag = fp_g.head().unwrap_or("");
-            if tag == "fp_text"
-                && (node_is_hidden_text(fp_g)
-                    || !node_layer_name(fp_g).is_some_and(is_mask_layer_name))
-            {
+            if tag == "fp_text" {
+                if node_is_hidden_text(fp_g) {
+                    continue;
+                }
+                let Some(layer) = node_layer_name(fp_g) else {
+                    continue;
+                };
+                if is_copper_layer_name(layer) && !layers.cu_set.contains(layer) {
+                    return Err(FormatError::fallback(
+                        FallbackReason::CopperOrMaskText,
+                        "footprint copper on disabled layer is not represented",
+                    ));
+                }
+                if layers.cu_set.contains(layer) || (is_mask_layer_name(layer) && !allow_bridges) {
+                    strokes::Label::parse(fp_g)
+                        .and_then(|label| label.on_footprint(fp))
+                        .and_then(|label| {
+                            label.append(&mut graphics, &mut mask_apertures, fp_mask_net)
+                        })
+                        .ok_or_else(|| {
+                            FormatError::fallback(
+                                FallbackReason::CopperOrMaskText,
+                                "unsupported footprint label",
+                            )
+                        })?;
+                }
                 continue;
             }
             if !matches!(
                 tag,
                 "fp_line"
-                    | "fp_text"
                     | "fp_arc"
                     | "fp_circle"
                     | "fp_rect"
@@ -4500,25 +4521,9 @@ pub(crate) fn export_with_original(
                     "footprint copper on disabled layer is not represented",
                 ));
             } else if is_mask_layer_name(layer) && !allow_bridges {
-                let (extracted, exp_nm) = if tag == "fp_text" {
-                    let shapes = strokes::Label::parse(fp_g)
-                        .and_then(|label| label.on_footprint(fp))
-                        .and_then(strokes::Label::render)
-                        .ok_or_else(|| {
-                            FormatError::fallback(
-                                FallbackReason::CopperOrMaskText,
-                                "footprint mask label requires Python/pcbnew export",
-                            )
-                        })?;
-                    // Text already defines the opening. Only PCB_SHAPE has
-                    // a separate solder-mask expansion in the KiCad bridge.
-                    (shapes.into_iter().map(|g| (g.id, g.shape)).collect(), 0)
-                } else {
-                    (
-                        parse_graphic_shape(fp_g, Some((fp_at, fp_mdeg)), "footprint solder-mask")?,
-                        bds.solder_mask_expansion_nm.max(0),
-                    )
-                };
+                let extracted =
+                    parse_graphic_shape(fp_g, Some((fp_at, fp_mdeg)), "footprint solder-mask")?;
+                let exp_nm = bds.solder_mask_expansion_nm.max(0);
                 let base_id = parse_uuid_node(fp_g).unwrap_or_else(|| {
                     extracted
                         .first()
@@ -4849,21 +4854,22 @@ pub(crate) fn export_with_original(
     for gr in root.children() {
         let tag = gr.head().unwrap_or("");
         if tag == "gr_text" && !node_is_hidden_text(gr) {
-            if let Some(layer) = node_layer_name(gr).filter(|l| is_copper_layer_name(l)) {
-                if !layers.cu_set.contains(layer) {
+            if let Some(layer) =
+                node_layer_name(gr).filter(|l| is_copper_layer_name(l) || is_mask_layer_name(l))
+            {
+                if is_copper_layer_name(layer) && !layers.cu_set.contains(layer) {
                     return Err(FormatError::unsupported(
                         "board copper on disabled layer is not represented",
                     ));
                 }
-                let shapes = strokes::Label::parse(gr)
-                    .and_then(strokes::Label::render)
+                strokes::Label::parse(gr)
+                    .and_then(|label| label.append(&mut graphics, &mut mask_apertures, None))
                     .ok_or_else(|| {
                         FormatError::fallback(
                             FallbackReason::CopperOrMaskText,
-                            "unsupported copper label",
+                            "unsupported board label",
                         )
                     })?;
-                graphics.extend(shapes);
             }
             continue;
         }
