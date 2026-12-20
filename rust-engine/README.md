@@ -305,6 +305,13 @@ proposed span and accounts for every inspection.
 Automatic dispatch requires 2,048 to 8,192 contacts, at least 64 planned
 steps and enough unused search storage. Other forests use the CPU.
 
+Each worker creates a private stream on its first GPU batch in a solve.
+Contact, nearest-terminal and forest searches on that worker share a
+device buffer that grows to fit the largest batch. Each call waits
+for the stream before returning.
+The worker releases both resources when the solve ends or a device
+operation fails. A failed batch falls back to the CPU.
+
 For large zoned boards, `KICAD_ROUTE_CUDA=prewarm` can overlap device
 initialization with KiCad's source refill during Rust export. This needs
 at least two threads. It still uses the ordinary batch thresholds.

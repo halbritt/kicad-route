@@ -302,6 +302,35 @@ mod tests {
 
     #[test]
     #[ignore = "requires a CUDA device"]
+    fn device_minima_match_across_nested_workspace_scopes() {
+        let compare = |n: usize| {
+            // Change the output offset and leave empty groups between runs.
+            let mut groups = vec![BTreeSet::new(); 11];
+            for i in 0..n {
+                groups[i % 7].insert(([i as i64 * 100, 0], (i % 2) as u8));
+            }
+            let work = WorkBudget::new(Limits::default());
+            let packed = Packed::new(&groups, &work).unwrap();
+            assert_eq!(
+                run(&packed.points, groups.len(), 100).unwrap(),
+                super::super::scalar_minima(&groups, 100, &work).unwrap()
+            );
+        };
+        {
+            let _outer = cuda::Workspace::enter();
+            compare(2);
+            {
+                let _inner = cuda::Workspace::enter();
+                compare(257);
+                compare(9);
+            }
+            compare(65);
+        }
+        compare(31);
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
     fn device_matches_scalar_including_ties_and_partial_warps() {
         for n in [2, 9, 31, 33, 255, 8_192] {
             let mut groups = vec![BTreeSet::new(); 19];

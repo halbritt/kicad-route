@@ -5,6 +5,89 @@
 #include <cstdint>
 #include <numeric>
 
+// Every device call completes its private stream before handing control
+// back to the router. Reuse that stream and its largest buffer only on
+// the same worker and within the same solve. Bare calls release at once.
+namespace {
+struct Workspace {
+    cudaStream_t stream;
+    void *buffer;
+    size_t capacity;
+    unsigned depth;
+    int device;
+
+    cudaError_t release() {
+        if (!stream) return cudaSuccess;
+        int current = device;
+        auto status = cudaGetDevice(&current);
+        const bool change = status == cudaSuccess && current != device;
+        if (change) status = cudaSetDevice(device);
+        auto freed = buffer ? cudaFree(buffer) : cudaSuccess;
+        auto closed = cudaStreamDestroy(stream);
+        buffer = nullptr;
+        capacity = 0;
+        stream = nullptr;
+        if (change) {
+            auto restored = cudaSetDevice(current);
+            if (status == cudaSuccess) status = restored;
+        }
+        if (status == cudaSuccess) status = freed;
+        return status == cudaSuccess ? closed : status;
+    }
+
+    template<class T>
+    cudaError_t reserve(T **output, size_t bytes) {
+        int id;
+        auto status = cudaGetDevice(&id);
+        if (status != cudaSuccess) return status;
+        if (stream && device != id) return cudaErrorInvalidDevice;
+        if (!stream) {
+            cudaStream_t fresh = nullptr;
+            status = cudaStreamCreateWithFlags(&fresh, cudaStreamNonBlocking);
+            if (status != cudaSuccess) return status;
+            device = id;
+            stream = fresh;
+        }
+        if (capacity < bytes) {
+            if (buffer) {
+                status = cudaFree(buffer);
+                buffer = nullptr;
+                capacity = 0;
+                if (status != cudaSuccess) return status;
+            }
+            void *allocation = nullptr;
+            status = cudaMalloc(&allocation, bytes);
+            if (status != cudaSuccess) return status;
+            buffer = allocation;
+            capacity = bytes;
+        }
+        *output = static_cast<T*>(buffer);
+        return cudaSuccess;
+    }
+
+    cudaError_t finish(cudaError_t status) {
+        if (stream) {
+            auto sync = cudaStreamSynchronize(stream);
+            if (status == cudaSuccess) status = sync;
+        }
+        if (status == cudaSuccess && depth) return status;
+        auto released = release();
+        return status == cudaSuccess ? released : status;
+    }
+};
+
+thread_local Workspace workspace{};
+}
+
+extern "C" void route_begin_workspace() {
+    ++workspace.depth;
+}
+
+extern "C" int route_end_workspace() {
+    if (!workspace.depth) return cudaErrorInvalidValue;
+    return --workspace.depth ? cudaSuccess : workspace.release();
+}
+
 struct alignas(16) Terminal {
     int x, y;
     unsigned group, layers;
@@ -76,15 +159,13 @@ static __global__ void nearest(const Terminal *points, unsigned n, unsigned grid
         atomicMin(minima + p.group, best | (static_cast<unsigned long long>(i) << 16));
 }
 
-// The caller supplies checked, nonempty arrays. One bounded allocation and
-// a private stream per invocation allow concurrent independent portfolio arms.
+// The caller supplies checked, nonempty arrays. Each portfolio arm owns
+// its stream and uses one buffer for the input and component minima.
 extern "C" int route_nearest_groups(const Terminal *host, unsigned n, unsigned grid,
                                     unsigned groups, unsigned long long *output) {
-    cudaStream_t stream;
-    auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-    if (status != cudaSuccess) return status;
     Terminal *points = nullptr;
-    status = cudaMalloc(&points, n * sizeof(Terminal) + groups * sizeof(unsigned long long));
+    auto status = workspace.reserve(&points, n * sizeof(Terminal) + groups * sizeof(unsigned long long));
+    const auto stream = workspace.stream;
     if (status == cudaSuccess) {
         unsigned long long *minima = reinterpret_cast<unsigned long long *>(points + n);
         status = cudaMemcpyAsync(points, host, n * sizeof(Terminal), cudaMemcpyHostToDevice, stream);
@@ -97,13 +178,8 @@ extern "C" int route_nearest_groups(const Terminal *host, unsigned n, unsigned g
         if (status == cudaSuccess)
             status = cudaMemcpyAsync(output, minima, groups * sizeof(*minima),
                                      cudaMemcpyDeviceToHost, stream);
-        const auto sync = cudaStreamSynchronize(stream);
-        if (status == cudaSuccess) status = sync;
-        const auto released = cudaFree(points);
-        if (status == cudaSuccess) status = released;
     }
-    cudaStreamDestroy(stream);
-    return status;
+    return workspace.finish(status);
 }
 
 extern "C" int route_warm() {
@@ -188,13 +264,11 @@ static __global__ void contacts(const int4 *boxes, unsigned n, unsigned short *o
 
 extern "C" int route_contacts(const int32_t *host, unsigned n, unsigned short *out) {
     if (!n || n > 65535) return cudaErrorInvalidValue;
-    cudaStream_t stream;
-    auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-    if (status != cudaSuccess) return status;
     const unsigned bytes = 32 * n * sizeof(unsigned short);
     const unsigned tiles = (n + contact_tile - 1) / contact_tile;
     int4 *boxes = nullptr;
-    status = cudaMalloc(&boxes, (n + tiles) * sizeof(int4) + bytes);
+    auto status = workspace.reserve(&boxes, (n + tiles) * sizeof(int4) + bytes);
+    const auto stream = workspace.stream;
     if (status == cudaSuccess) {
         auto *words = reinterpret_cast<unsigned short*>(boxes + n + tiles);
         status = cudaMemcpyAsync(boxes, host, n * sizeof(int4), cudaMemcpyHostToDevice, stream);
@@ -208,13 +282,8 @@ extern "C" int route_contacts(const int32_t *host, unsigned n, unsigned short *o
         }
         if (status == cudaSuccess)
             status = cudaMemcpyAsync(out, words, bytes, cudaMemcpyDeviceToHost, stream);
-        const auto sync = cudaStreamSynchronize(stream);
-        const auto released = cudaFree(boxes);
-        if (status == cudaSuccess) status = sync;
-        if (status == cudaSuccess) status = released;
     }
-    cudaStreamDestroy(stream);
-    return status;
+    return workspace.finish(status);
 }
 
 // Grow a forest over components containing one or more layer-constrained
@@ -436,13 +505,11 @@ extern "C" int route_forest(const ForestPin *host, const uint32_t *starts,
     const bool seed = steps > 1 && starts[1] >= 64 && starts[1] == n - groups + 1;
     const bool single_tail = groups == n || seed;
     const unsigned count = single_tail ? groups : n;
-    cudaStream_t stream;
-    auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
-    if (status != cudaSuccess) return status;
     uint2 *order = nullptr;
     const unsigned bytes = steps * sizeof(uint2) + n * sizeof(ForestPin)
                            + (groups + 1) * sizeof(unsigned);
-    status = cudaMalloc(&order, bytes);
+    auto status = workspace.reserve(&order, bytes);
+    const auto stream = workspace.stream;
     if (status == cudaSuccess) {
         auto *pins = reinterpret_cast<ForestPin*>(order + steps);
         auto *offsets = reinterpret_cast<unsigned*>(pins + n);
@@ -475,11 +542,6 @@ extern "C" int route_forest(const ForestPin *host, const uint32_t *starts,
         }
         if (status == cudaSuccess)
             status = cudaMemcpyAsync(output, order, steps * sizeof(uint2), cudaMemcpyDeviceToHost, stream);
-        const auto sync = cudaStreamSynchronize(stream);
-        const auto released = cudaFree(order);
-        if (status == cudaSuccess) status = sync;
-        if (status == cudaSuccess) status = released;
     }
-    cudaStreamDestroy(stream);
-    return status;
+    return workspace.finish(status);
 }

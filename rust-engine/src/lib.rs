@@ -4019,6 +4019,8 @@ fn solve_engine_with_thermal_contacts(
     source: &str,
     contacts: &std::collections::BTreeSet<(String, String)>,
 ) -> Output {
+    #[cfg(feature = "cuda")]
+    let _workspace = cuda::Workspace::enter();
     #[cfg(feature = "route-trace")]
     engine.work.start_trace();
     let routed = if contacts.is_empty() {

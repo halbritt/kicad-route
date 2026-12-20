@@ -51,3 +51,37 @@ pub(crate) fn during_reference<T>(threads: usize, reference: impl FnOnce() -> T)
         result
     })
 }
+
+// A guard lives on the current solver thread through unwinding. No CUDA
+// initialization occurs until the first eligible device batch.
+pub(crate) struct Workspace(std::marker::PhantomData<*mut ()>);
+
+impl Workspace {
+    pub(crate) fn enter() -> Self {
+        unsafe extern "C" {
+            fn route_begin_workspace();
+        }
+        // SAFETY: opens one thread-local scope, balanced by Drop.
+        unsafe { route_begin_workspace() };
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn route_end_workspace() -> i32;
+        }
+        // SAFETY: the guard cannot leave its originating thread. Device
+        // routines synchronize all their work before returning.
+        let status = unsafe { route_end_workspace() };
+        if status != 0 && std::env::var_os("KICAD_ROUTE_CUDA_TRACE").is_some() {
+            // Dropping during unwinding must tolerate a closed stderr.
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "route_end_workspace device_status={status}"
+            );
+        }
+    }
+}
