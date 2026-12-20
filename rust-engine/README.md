@@ -96,6 +96,14 @@ segments on the same net and layer. The bridge leaves existing copper and
 coupled routes alone. It reapplies the edits and repeats the native checks.
 Any refill repair uses the remaining work and expansion budgets.
 
+When KiCad upgrades legacy footprint text during refill, it can assign
+random identifiers to new hidden fields. For a full-board route the Rust
+bridge derives stable IDs from the original footprint ID and field name.
+It skips existing and referenced IDs. If any field changes, the bridge
+stages the revised candidate for another native refill, DRC and connectivity
+check before verifying the pours. This extra pass takes time from the same
+operation deadline. Modern footprints and filtered routes skip this step.
+
 When a refill repair competes with cheaper portfolio routes, each board
 gets its own KiCad check in a private directory. An idle worker can check
 the repair alongside up to three alternatives. The router considers the

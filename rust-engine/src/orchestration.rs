@@ -2,6 +2,7 @@ mod companions;
 mod dangling;
 mod early_drc;
 mod exit_search;
+mod legacy_fields;
 #[cfg(target_os = "linux")]
 mod lifetime;
 mod measured_refill;
@@ -4219,6 +4220,7 @@ fn run_rust_apply_validate<'scope>(
     };
     let mut early_drc = None;
     let mut request_refill = has_copper_zones;
+    let mut check_migration = needs_refill && config.routing_options.net_filters.is_empty();
     let mut attempt = 0usize;
     loop {
         let (t_apply, early_report) = early_drc.take().map_or_else(
@@ -4777,6 +4779,27 @@ fn run_rust_apply_validate<'scope>(
                         "candidate still has unconnected items after native DRC".to_owned(),
                         Some(after_child.clone()),
                     ))
+                } else if let Some(bytes) = check_migration
+                    .then(|| {
+                        legacy_fields::stable_fields(&admitted.source_bytes, &saved_candidate_bytes)
+                    })
+                    .flatten()
+                {
+                    // Never edit an accepted board. Stage KiCad's migration
+                    // as a fresh candidate, with its own refill, DRC and
+                    // connectivity checks before checking pour contacts.
+                    result.phases.push(PhaseRecord {
+                        phase: "native_apply_validate".to_owned(),
+                        status: "ok".to_owned(),
+                        elapsed_ms: t_apply.elapsed().as_millis() as u64,
+                        detail: Some("rechecking migrated footprint field IDs".to_owned()),
+                        child: Some(after_child),
+                    });
+                    applied.bytes = bytes;
+                    request_refill = false;
+                    check_migration = false;
+                    attempt += 1;
+                    continue;
                 } else if has_copper_zones {
                     let pour_report_path = attempt_dir.join("pour-facts.json");
                     run_pour_facts_check(
