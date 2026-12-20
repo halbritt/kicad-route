@@ -48,11 +48,15 @@ board that was published. Read both the process exit code and the result. Run
 `route-native --help` on the executable for options covering rules, limits, pair
 routing and length matching.
 
-For a single unfilled `gr_circle` on Edge.Cuts with a horizontal or vertical
-radius, the Rust bridge can reproduce KiCad's polygon, including the start
-vertex and the bounds of the tessellated ring. It uses the board or project
-maximum error. Mixed outlines, unsupported tolerances and coordinates close
-to a rounding tie use the normal `pcbnew` fallback in automatic mode.
+The Rust bridge accepts an unfilled `gr_circle` as the board perimeter or
+as a cutout inside an unfilled `gr_rect` or four rectangular `gr_line`
+segments on Edge.Cuts. It uses the board or project maximum error and
+preserves KiCad's vertex order, winding, cutout order and polygon bounds.
+Cutouts must be strictly inside the rectangle. Both the nominal circle and
+its polygon must have bounding boxes more than 16 nm from the perimeter
+and from every other cutout box. Automatic mode falls back to `pcbnew`
+for other combinations, unsupported tolerances, sub-nanometer input
+coordinates and ambiguous rounding.
 
 The Rust bridge also handles a single unfilled `gr_poly` on Edge.Cuts.
 The polygon must be simple, with 3 to 512 straight edges. Rust preserves

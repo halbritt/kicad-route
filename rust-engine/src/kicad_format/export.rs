@@ -782,7 +782,7 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
     }
     check_pcb_text_variables(root, None)?;
 
-    let mut checked_arcs = false;
+    let mut checked_outline = false;
     let mut remaining_strokes = strokes::MAX_STROKES;
     let stroke_format = strokes::supported_version(root);
     for child in root.children() {
@@ -842,17 +842,15 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                     }
                 }
             }
-            "gr_rect" if node_layer_name(child) == Some("Edge.Cuts") => {
-                rectangular_primitive(root, child)?;
-            }
-            "gr_arc" if node_layer_name(child) == Some("Edge.Cuts") => {
-                if !checked_arcs {
+            "gr_rect" | "gr_circle" | "gr_arc"
+                if !checked_outline && node_layer_name(child) == Some("Edge.Cuts") =>
+            {
+                if tag == "gr_arc" {
                     rounded::parse(root)?;
-                    checked_arcs = true;
+                } else {
+                    rounded::primitives(root)?;
                 }
-            }
-            "gr_circle" if node_layer_name(child) == Some("Edge.Cuts") => {
-                rounded::circle(root, child)?;
+                checked_outline = true;
             }
             "gr_poly" if node_layer_name(child) == Some("Edge.Cuts") => {
                 polygon_primitive(root, child)?;
@@ -1185,41 +1183,11 @@ fn try_rectangular_edge_cuts(edges: &[(Point, Point)]) -> Option<Bounds> {
     }
 }
 
-// KiCad emits an explicit polygon for a rectangle primitive. Unlike the
-// equivalent four line segments it is retained in the exported request,
-// including KiCad's corner order, so edge tests and work charges agree.
-fn rectangular_primitive(
-    root: &SexprNode<'_>,
-    rect: &SexprNode<'_>,
-) -> Result<Bounds, FormatError> {
-    let fallback = || {
-        FormatError::fallback(
-            FallbackReason::EdgeCutsGraphicPrimitive,
-            "complex or mixed Edge.Cuts rectangle requires Python/pcbnew export",
-        )
-    };
-    let (min, max) = primitive_points(root, rect, "start", fallback)?;
-    if min[0] >= max[0] || min[1] >= max[1] {
-        return Err(fallback());
-    }
-    Ok(Bounds { min, max })
-}
-
 fn check_unfilled_primitive(
-    root: &SexprNode<'_>,
     shape: &SexprNode<'_>,
     geometry: &[&str],
     fallback: fn() -> FormatError,
 ) -> Result<(), FormatError> {
-    if root
-        .children()
-        .iter()
-        .filter(|n| node_layer_name(n) == Some("Edge.Cuts"))
-        .count()
-        != 1
-    {
-        return Err(fallback());
-    }
     let mut seen = BTreeSet::new();
     for field in shape.children() {
         let tag = field.head().ok_or_else(fallback)?;
@@ -1233,29 +1201,45 @@ fn check_unfilled_primitive(
             return Err(fallback());
         }
     }
-    if !matches!(shape.find_child("fill").map(|f| f.children()), Some([v]) if matches!(v.as_str(), Some("no" | "none")))
-    {
-        return Err(fallback());
+    match (shape.head(), shape.find_child("fill").map(|f| f.children())) {
+        (Some("gr_line"), None) => {}
+        (Some("gr_line"), _) => return Err(fallback()),
+        (_, Some([v])) if matches!(v.as_str(), Some("no" | "none")) => {}
+        _ => return Err(fallback()),
     }
     Ok(())
 }
 
+// KiCad parses decimal millimeters as doubles before converting to
+// nanometers. Sub-nanometer inputs can round differently in decimal.
+fn primitive_point(
+    node: &SexprNode<'_>,
+    fallback: fn() -> FormatError,
+) -> Result<Point, FormatError> {
+    let [x, y] = node.children() else {
+        return Err(fallback());
+    };
+    let coord = |v: &SexprNode<'_>| {
+        let nm = parse_mm_to_nm(v.as_str().ok_or_else(fallback)?, true).map_err(|_| fallback())?;
+        if nm.unsigned_abs() > (i32::MAX / 2) as u64 {
+            return Err(fallback());
+        }
+        Ok(nm)
+    };
+    Ok([coord(x)?, coord(y)?])
+}
+
 fn primitive_points(
-    root: &SexprNode<'_>,
     shape: &SexprNode<'_>,
     first: &str,
     fallback: fn() -> FormatError,
 ) -> Result<(Point, Point), FormatError> {
-    check_unfilled_primitive(root, shape, &[first, "end"], fallback)?;
-    let corner = |tag| {
-        let n = shape
-            .find_child(tag)
-            .filter(|n| n.children().len() == 2)
-            .ok_or_else(fallback)?;
-        parse_xy_pair(n)
-    };
-    Ok((corner(first)?, corner("end")?))
+    check_unfilled_primitive(shape, &[first, "end"], fallback)?;
+    let point = |tag| primitive_point(shape.find_child(tag).ok_or_else(fallback)?, fallback);
+    Ok((point(first)?, point("end")?))
 }
+
+const OUTLINE_GAP_NM: i64 = 16;
 
 fn stable_outline_ring(ring: &[Point]) -> bool {
     // Keep the squared distance products within the router's coordinate
@@ -1275,7 +1259,7 @@ fn stable_outline_ring(ring: &[Point]) -> bool {
     // edge's dominant axis the closest gap is at most sqrt(2) * 11 nm.
     // Round outward and let KiCad resolve such pairs, including thin strips.
     geometry::is_simple_ring_by(ring, |a, b, c, d| {
-        geometry::segments_near(a, b, c, d, 2 * 16, true)
+        geometry::segments_near(a, b, c, d, 2 * i128::from(OUTLINE_GAP_NM), true)
     })
 }
 
@@ -1289,7 +1273,16 @@ fn polygon_primitive(
             "complex or mixed Edge.Cuts polygon requires Python/pcbnew export",
         )
     };
-    check_unfilled_primitive(root, shape, &["pts"], fallback)?;
+    if root
+        .children()
+        .iter()
+        .filter(|n| node_layer_name(n) == Some("Edge.Cuts"))
+        .count()
+        != 1
+    {
+        return Err(fallback());
+    }
+    check_unfilled_primitive(shape, &["pts"], fallback)?;
     let nodes = shape.find_child("pts").ok_or_else(fallback)?.children();
     // Bound the quadratic simplicity check, as for curved outlines.
     if !(3..=512).contains(&nodes.len()) {
@@ -1299,19 +1292,13 @@ fn polygon_primitive(
     let mut min = [i64::MAX; 2];
     let mut max = [i64::MIN; 2];
     for xy in nodes {
-        if xy.head() != Some("xy") || xy.children().len() != 2 {
+        if xy.head() != Some("xy") {
             return Err(fallback());
         }
-        let mut pt = [0; 2];
-        for (i, coord) in xy.children().iter().enumerate() {
-            let nm = parse_mm_to_nm(coord.as_str().ok_or_else(fallback)?, true)
-                .map_err(|_| fallback())?;
-            if nm.unsigned_abs() > (i32::MAX / 2) as u64 {
-                return Err(fallback());
-            }
-            pt[i] = nm;
-            min[i] = min[i].min(nm);
-            max[i] = max[i].max(nm);
+        let pt = primitive_point(xy, fallback)?;
+        for i in 0..2 {
+            min[i] = min[i].min(pt[i]);
+            max[i] = max[i].max(pt[i]);
         }
         ring.push(pt);
     }
@@ -1349,34 +1336,16 @@ fn parse_board_bounds_and_outline(
         let (bounds, outline) = polygon_primitive(root, poly)?;
         return Ok((bounds, Some(outline)));
     }
-    if let Some(circle) = root
-        .find_children("gr_circle")
-        .find(|n| node_layer_name(n) == Some("Edge.Cuts"))
-    {
-        return rounded::circle(root, circle)?.outline(max_error);
+    if root.children().iter().any(|n| {
+        matches!(n.head(), Some("gr_rect" | "gr_circle")) && node_layer_name(n) == Some("Edge.Cuts")
+    }) {
+        return rounded::primitives(root)?.outline(max_error);
     }
     if root
         .find_children("gr_arc")
         .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
     {
         return rounded::parse(root)?.outline(max_error);
-    }
-    if let Some(rect) = root
-        .find_children("gr_rect")
-        .find(|n| node_layer_name(n) == Some("Edge.Cuts"))
-    {
-        let bounds = rectangular_primitive(root, rect)?;
-        let (min, max) = (bounds.min, bounds.max);
-        let poly = OutlinePolygon {
-            outer: vec![max, [min[0], max[1]], min, [max[0], min[1]]],
-            holes: Vec::new(),
-        };
-        return Ok((
-            bounds,
-            Some(BoardOutline {
-                polygons: vec![poly],
-            }),
-        ));
     }
     let mut edges: Vec<(Point, Point)> = Vec::new();
     for gr in root.find_children("gr_line") {

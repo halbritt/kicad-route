@@ -717,6 +717,59 @@ fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
 }
 
 #[test]
+fn circular_cutouts_keep_kicad_winding_order_and_rounding() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    let rect = r#"(gr_rect (start 0 0) (end 40 30) (fill no) (layer "Edge.Cuts"))"#;
+    let cutouts = r#"
+        (gr_circle (center 32 22) (end 33.5 22) (fill no) (layer "Edge.Cuts"))
+        (gr_circle (center 10 5) (end 10 7) (fill no) (layer "Edge.Cuts"))
+        (gr_circle (center 8 22) (end 6.5 22) (fill no) (layer "Edge.Cuts"))
+        (gr_circle (center 23 21.5) (end 23 19.5) (fill no) (layer "Edge.Cuts"))
+        (gr_circle (center 21 6) (end 22 6) (fill no) (layer "Edge.Cuts"))"#;
+    let export = |body: &str| {
+        export_snapshot_from_bytes(
+            format!("{header}{body})").as_bytes(),
+            Some(br#"{"board":{"design_settings":{"rules":{"max_error":0.005}}}}"#),
+            None,
+            ExportOptions::default(),
+        )
+    };
+    // KiCad 10.0.9 GetBoardPolygonOutlines. Two holes tie at maximum y,
+    // and a third has the same nominal extent but a different polygon.
+    for perimeter in [rect, minimal_board_header().strip_prefix(header).unwrap()] {
+        let input = export(&format!("{cutouts}{perimeter}")).unwrap().input;
+        assert_eq!(input.bounds.min, [0, 0]);
+        assert_eq!(input.bounds.max, [40_000_000, 30_000_000]);
+        let outline = input.board_outline.unwrap();
+        assert_eq!(outline.polygons[0].holes.len(), 5);
+        assert_eq!(
+            sha256_hex(&serde_json::to_vec(&outline).unwrap()),
+            "f64cd7f9c2ba01a258e9f83eb40f3179b578f0e59d30d05c6c1d3f0ca5395534"
+        );
+    }
+    for extra in [
+        r#"(gr_circle (center 10 5) (end 11 5) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_circle (center 12 5) (end 13 5) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_circle (center 2 15) (end 0 15) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_circle (center 14.1234565 15) (end 15.1234565 15) (fill no) (layer "Edge.Cuts"))"#,
+        // Positive nominal gap, but KiCad's approximation crosses the edge.
+        r#"(gr_circle (center 1.001 15) (end 2.001 15) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_circle (center 45 15) (end 46 15) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_circle (center 20 15) (end 21 15) (fill yes) (layer "Edge.Cuts"))"#,
+        r#"(gr_line (start 0 0) (end 1 1) (layer "Edge.Cuts"))"#,
+    ] {
+        assert!(
+            matches!(
+                export(&format!("{rect}{cutouts}{extra}")),
+                Err(FormatError::Fallback(..))
+            ),
+            "{extra}"
+        );
+    }
+    assert!(matches!(export(cutouts), Err(FormatError::Fallback(..))));
+}
+
+#[test]
 fn single_circle_matches_kicad_ring_order_and_polygon_bounds() {
     let header = minimal_board_header().split("(gr_line").next().unwrap();
     let board = |end: &str| {
@@ -737,7 +790,8 @@ fn single_circle_matches_kicad_ring_order_and_polygon_bounds() {
         )
     };
     // KiCad 10.0.9 GetBoardPolygonOutlines, one case for each remainder
-    // of the subdivision count modulo four, and all four end directions.
+    // of the subdivision count modulo four, all four end directions,
+    // absolute half-nanometer rounding on the axes, and a diagonal radius.
     for (end, error, min, max, expected) in [
         (
             "27 46",
@@ -767,6 +821,20 @@ fn single_circle_matches_kicad_ring_order_and_polygon_bounds() {
             [37_000_000, 41_000_500],
             "12d6013c55a6a66840dca73595cb06833ebe2cd39c4020da868bbb0463c8e83e",
         ),
+        (
+            "42 31",
+            "0.005",
+            [12_002_486, 15_997_513],
+            [42_000_000, 46_002_488],
+            "c100bef3d7b0523626e193cfd686e5d89b538664c40a3047d1db97fc1c756723",
+        ),
+        (
+            "30 35",
+            "0.010",
+            [22_004_933, 25_995_057],
+            [32_000_000, 36_004_943],
+            "7fbbd5d040c19c400616a9cbd5a0aec497bfef562f9b3579c34d40527ecea1ba",
+        ),
     ] {
         let input = export(&board(end), error).unwrap().input;
         assert_eq!(input.bounds.min, min);
@@ -778,11 +846,11 @@ fn single_circle_matches_kicad_ring_order_and_polygon_bounds() {
     }
     let shape = board("42 31");
     for (source, error) in [
-        (shape.clone(), "0.005"), // An axis vertex lies on a half nanometer.
+        (board("27.216 31"), "0.005"), // A non-axis vertex lies on a half nanometer.
         (shape.clone(), "0.0001"),
         (board("27 31"), "0.010"),
         (board("27.01 31"), "0.010"),
-        (board("30 35"), "0.010"),
+        (board("52 31.005"), "0.010"), // Radius is within 1e-6 nm of a tie.
         (shape.replace("(fill no)", "(fill yes)"), "0.010"),
         (shape.replace("(fill no)", "(fill no) (fill no)"), "0.010"),
         (shape.replace("(center", "(unknown 1) (center"), "0.010"),

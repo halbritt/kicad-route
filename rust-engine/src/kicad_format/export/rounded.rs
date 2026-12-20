@@ -1,4 +1,4 @@
-//! KiCad outlines for a single circle or an orthogonal loop with
+//! KiCad outlines for circles, rectangles and orthogonal loops with
 //! tangent quarter circles. Unknown geometry and ambiguous rounding go
 //! back to pcbnew.
 use super::*;
@@ -21,7 +21,12 @@ fn round(v: f64) -> Result<i64, FormatError> {
 
 // Mid-angles on the mean of the inscribed and circumscribed radii,
 // with the outer radius rounded to nanometers first.
-fn arc_points(r: i64, max_error: Option<i64>, half_angle: f64) -> Result<Vec<Point>, FormatError> {
+fn arc_points(
+    r: i64,
+    max_error: Option<i64>,
+    half_angle: f64,
+    center: Point,
+) -> Result<Vec<Point>, FormatError> {
     let error = max_error
         .filter(|&e| (1_000..=50_000).contains(&e) && 20 * e <= r)
         .ok_or_else(fallback)?;
@@ -31,8 +36,26 @@ fn arc_points(r: i64, max_error: Option<i64>, half_angle: f64) -> Result<Vec<Poi
     let radius = (r + round(r / step.cos())? as f64) / 2.0;
     (0..n)
         .map(|k| {
-            let (sin, cos) = ((2 * k + 1) as f64 * step).sin_cos();
-            Ok([round(radius * cos)?, round(radius * sin)?])
+            let i = 2 * k + 1;
+            if half_angle == PI {
+                // KiCad uses exact sine/cosine on the axes and rounds
+                // the absolute coordinate, including half-nanometer ties.
+                let [x, y] = center;
+                if 2 * i == n {
+                    return Ok([x, (y as f64 + radius).round() as i64]);
+                }
+                if i == n {
+                    return Ok([(x as f64 - radius).round() as i64, y]);
+                }
+                if 2 * i == 3 * n {
+                    return Ok([x, (y as f64 - radius).round() as i64]);
+                }
+            }
+            let (sin, cos) = (i as f64 * step).sin_cos();
+            Ok([
+                center[0] + round(radius * cos)?,
+                center[1] + round(radius * sin)?,
+            ])
         })
         .collect()
 }
@@ -42,17 +65,19 @@ pub(super) struct Circle {
     r: i64,
 }
 
-pub(super) fn circle(root: &SexprNode<'_>, node: &SexprNode<'_>) -> Result<Circle, FormatError> {
-    let (center, end) = primitive_points(root, node, "center", fallback)?;
+fn circle(node: &SexprNode<'_>) -> Result<Circle, FormatError> {
+    let (center, end) = primitive_points(node, "center", fallback)?;
     if center
         .into_iter()
         .chain(end)
         .any(|v| v.unsigned_abs() > 500_000_000)
-        || (center[0] != end[0] && center[1] != end[1])
     {
         return Err(fallback());
     }
-    let r = (center[0] - end[0]).abs() + (center[1] - end[1]).abs();
+    // KiCad rounds the distance to a whole nanometer before subdivision.
+    let dx = (end[0] - center[0]) as f64;
+    let dy = (end[1] - center[1]) as f64;
+    let r = round(dx.hypot(dy))?;
     if !(1..=100_000_000).contains(&r) {
         return Err(fallback());
     }
@@ -60,37 +85,143 @@ pub(super) fn circle(root: &SexprNode<'_>, node: &SexprNode<'_>) -> Result<Circl
 }
 
 impl Circle {
-    pub(super) fn outline(
-        self,
-        max_error: Option<i64>,
-    ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
-        let mut outer = arc_points(self.r, max_error, PI)?;
-        let n = outer.len();
+    fn ring(&self, max_error: Option<i64>) -> Result<(Bounds, Vec<Point>), FormatError> {
+        let mut ring = arc_points(self.r, max_error, PI, self.center)?;
         // KiCad starts the full turn on the positive x-axis, regardless
         // of which point on the circle supplied the radius.
-        outer.insert(0, [self.r, 0]);
+        ring.insert(0, [self.center[0] + self.r, self.center[1]]);
         let mut min = [i64::MAX; 2];
         let mut max = [i64::MIN; 2];
-        for p in &mut outer {
+        for p in &ring {
             for j in 0..2 {
-                p[j] += self.center[j];
                 min[j] = min[j].min(p[j]);
                 max[j] = max[j].max(p[j]);
             }
         }
-        // The simplified ring starts immediately after the rightmost
-        // vertex at minimum y. Keep the exact order in the request.
-        outer.rotate_left(3 * n / 4 + 2);
+        Ok((Bounds { min, max }, ring))
+    }
+}
+
+pub(super) enum Primitives {
+    Disk(Circle),
+    Rectangle(Bounds, Vec<Circle>),
+}
+
+pub(super) fn primitives(root: &SexprNode<'_>) -> Result<Primitives, FormatError> {
+    let rectangle_error = || {
+        FormatError::fallback(
+            FallbackReason::EdgeCutsGraphicPrimitive,
+            "complex or mixed Edge.Cuts rectangle requires Python/pcbnew export",
+        )
+    };
+    let mut rect = None;
+    let mut lines = Vec::new();
+    let mut circles = Vec::new();
+    for node in root
+        .children()
+        .iter()
+        .filter(|n| node_layer_name(n) == Some("Edge.Cuts"))
+    {
+        match node.head() {
+            Some("gr_rect") => {
+                if rect.is_some() || !lines.is_empty() {
+                    return Err(rectangle_error());
+                }
+                let (min, max) = primitive_points(node, "start", rectangle_error)?;
+                if min[0] >= max[0] || min[1] >= max[1] {
+                    return Err(rectangle_error());
+                }
+                rect = Some(Bounds { min, max });
+            }
+            Some("gr_line") if rect.is_none() && lines.len() < 4 => {
+                lines.push(primitive_points(node, "start", fallback)?);
+            }
+            Some("gr_circle") if circles.len() < MAX_EDGES => circles.push(circle(node)?),
+            _ if rect.is_some() => return Err(rectangle_error()),
+            _ => return Err(fallback()),
+        }
+    }
+    if !lines.is_empty() {
+        rect = Some(try_rectangular_edge_cuts(&lines).ok_or_else(fallback)?);
+    }
+    match rect {
+        Some(bounds) => Ok(Primitives::Rectangle(bounds, circles)),
+        None if circles.len() == 1 => Ok(Primitives::Disk(circles.remove(0))),
+        None => Err(fallback()),
+    }
+}
+
+impl Primitives {
+    pub(super) fn outline(
+        self,
+        max_error: Option<i64>,
+    ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
+        let (bounds, outer, holes) = match self {
+            Self::Disk(c) => {
+                let (bounds, mut ring) = c.ring(max_error)?;
+                // The full disk starts just after the rightmost vertex
+                // at minimum y. The extra vertex is on the positive x-axis.
+                let n = ring.len() - 1;
+                ring.rotate_left(3 * n / 4 + 2);
+                (bounds, ring, Vec::new())
+            }
+            Self::Rectangle(bounds, circles) => {
+                // KiCad retains the explicit rectangle, even without cutouts.
+                let (min, max) = (bounds.min, bounds.max);
+                let outer = vec![max, [min[0], max[1]], min, [max[0], min[1]]];
+                (bounds, outer, cutouts(bounds, circles, max_error)?)
+            }
+        };
         Ok((
-            Bounds { min, max },
+            bounds,
             Some(BoardOutline {
-                polygons: vec![OutlinePolygon {
-                    outer,
-                    holes: vec![],
-                }],
+                polygons: vec![OutlinePolygon { outer, holes }],
             }),
         ))
     }
+}
+
+fn cutouts(
+    rect: Bounds,
+    circles: Vec<Circle>,
+    max_error: Option<i64>,
+) -> Result<Vec<Vec<Point>>, FormatError> {
+    let mut boxes = Vec::<Bounds>::with_capacity(circles.len());
+    let mut holes = Vec::with_capacity(circles.len());
+    for c in circles {
+        let (mut b, mut ring) = c.ring(max_error)?;
+        let scan = (-b.max[1], c.center[0]);
+        // Keep both the exact circle and its rounded approximation
+        // away from other edges that KiCad might split or merge.
+        for i in 0..2 {
+            b.min[i] = b.min[i].min(c.center[i] - c.r);
+            b.max[i] = b.max[i].max(c.center[i] + c.r);
+            if b.min[i] - OUTLINE_GAP_NM <= rect.min[i] || b.max[i] + OUTLINE_GAP_NM >= rect.max[i]
+            {
+                return Err(fallback());
+            }
+        }
+        if boxes.iter().any(|a| {
+            (0..2).all(|i| {
+                a.min[i] <= b.max[i] + OUTLINE_GAP_NM && b.min[i] <= a.max[i] + OUTLINE_GAP_NM
+            })
+        }) {
+            return Err(fallback());
+        }
+        boxes.push(b);
+        // A hole winds clockwise and closes at the leftmost vertex
+        // on the final scan line, including horizontal spans.
+        ring.reverse();
+        let last = (0..ring.len())
+            .min_by_key(|&i| (ring[i][1], ring[i][0]))
+            .unwrap();
+        ring.rotate_left(last + 1);
+        holes.push((scan, ring));
+    }
+    // Clipper starts contours at maximum y, breaking ties by ascending x.
+    // Tied boxes overlap in y, so their centers give the same x ordering.
+    holes.sort_unstable_by_key(|(scan, _)| *scan);
+    Ok(holes.into_iter().map(|(_, ring)| ring).collect())
 }
 
 const MAX_EDGES: usize = 512;
@@ -285,7 +416,7 @@ impl Rounded {
         for (point, turn) in self.sections {
             outer.push(point);
             if let Some(q) = turn {
-                for [x, y] in arc_points(q.radius, max_error, FRAC_PI_4)? {
+                for [x, y] in arc_points(q.radius, max_error, FRAC_PI_4, [0, 0])? {
                     outer.push(std::array::from_fn(|i| {
                         q.center[i] + q.from[i] * x + q.to[i] * y
                     }));
