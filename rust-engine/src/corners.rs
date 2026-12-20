@@ -6,6 +6,7 @@ use crate::{
     Engine,
 };
 use std::collections::{BTreeMap, BTreeSet};
+mod junctions;
 
 pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(), Failure> {
     // Keep the declared geometry of grouped, impedance-controlled and matched nets.
@@ -29,7 +30,7 @@ pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(
         .input()
         .iter()
         .map(|t| t.net)
-        .chain(engine.copper.vias().map(|v| v.net))
+        .chain(engine.copper.input_vias().iter().map(|v| v.net))
         .chain(engine.input.zones.iter().map(|z| z.net))
         .chain(engine.input.graphics.iter().map(|g| g.net))
     {
@@ -39,11 +40,22 @@ pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(
             .search_storage(fixed.len().saturating_add(pads.len()).saturating_add(1))?;
         fixed.insert(net);
     }
-    for (net, pins) in pads {
+    let mut via_nets = BTreeSet::new();
+    for v in engine.copper.generated_vias() {
+        engine.work.charge(1)?;
+        engine.work.search_storage(
+            fixed
+                .len()
+                .saturating_add(pads.len())
+                .saturating_add(via_nets.len() + 1),
+        )?;
+        via_nets.insert(v.net);
+    }
+    for (&net, pins) in &pads {
         let [first, second] = pins.as_slice() else {
             continue;
         };
-        if net == 0 || fixed.contains(&net) {
+        if net == 0 || fixed.contains(&net) || via_nets.contains(&net) {
             continue;
         }
         let tracks = engine.copper.net_generated_tracks(net);
@@ -94,7 +106,7 @@ pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(
         engine.copper.remove_net(net, &engine.work)?;
         engine.insert_edges(net, edges)?;
     }
-    Ok(())
+    junctions::shorten(engine, &pads, &fixed, &via_nets)
 }
 
 fn clipped_path(

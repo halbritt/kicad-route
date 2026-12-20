@@ -98,8 +98,38 @@ fn all_bodies(i: &Input, added: &[Track]) -> Vec<(u32, Body)> {
         )
         .collect()
 }
-// Independent box-gap/contact graph: no production partition/search/geometry.
-// Domain here is circular pads and axis-aligned tracks, with integer radii.
+#[test]
+fn diagonal_contact_uses_the_centerline_and_keeps_half_steps() {
+    let diagonal = Body::segment([0, 0], [10, 10], 2);
+    let reversed = Body::segment([10, 10], [0, 0], 2);
+    for (p, q, d4) in [
+        ([1, 7], [1, 9], 72),
+        ([1, 2], [1, 2], 2),
+        ([-4, 0], [-1, 0], 4),
+        ([-1, 5], [11, 5], 0),
+        ([4, 6], [4, 9], 8),
+        ([0, 9], [9, 0], 0),
+        ([0, 3], [7, 10], 18),
+        ([11, 11], [14, 14], 8),
+    ] {
+        let other = Body::segment(p, q, 2);
+        for d in [diagonal, reversed] {
+            assert_eq!(d.distance4(other), d4);
+            assert_eq!(other.distance4(d), d4);
+            assert_eq!(d.contacts(other), d4 <= 4);
+            assert_eq!(d.violates(other, 1), d4 < 36);
+        }
+    }
+    let mut rect = fixture(&[[2, 8]]).pads.remove(0);
+    rect.shape = Shape::Rect {
+        half_size_nm: [2, 1],
+    };
+    assert_eq!(diagonal.distance4(Body::pad(&rect)), 18);
+    rect.at = [6, 6];
+    assert_eq!(diagonal.distance4(Body::pad(&rect)), 0);
+}
+
+// Independent contact graph for circular pads and octilinear segments.
 fn connected(i: &Input, added: &[Track], net: u32) -> bool {
     let bodies: Vec<_> = all_bodies(i, added)
         .into_iter()

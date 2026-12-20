@@ -20,11 +20,19 @@ mise run host:exec -- --timeout 5m -- cargo test --locked --offline --manifest-p
 ```
 
 After routing, the engine can shorten a right-angle bend on a single-layer
-path between two pad lands. It checks the replacement diagonal against all
-neighboring copper before editing the generated tracks. When a full cut is
-blocked, it tests smaller diagonals at the board grid spacing. Existing copper,
-vias, branches and coupled routes keep their geometry. The native bridge
-then applies the board's refill and validation checks.
+path between two pad lands. When a full cut is blocked, it tests smaller
+diagonals at the board grid spacing.
+
+On nets with branches or vias, the router also checks for acute and right
+angles where exactly two generated segments meet. It tries a shorter path
+along the grid axes and diagonals between the same endpoints. The new path
+must clear nearby copper, retain pad and via contacts and preserve branch
+connections. The router checks the whole net before committing the change.
+This pass skips nets with existing copper, planes, protected groups and
+coupled routes. It also skips stacks with internal layers where a pour spans
+several layers and later stitching can need the original free channels.
+Via locations stay fixed. The native bridge then refills and validates the
+board under its original rules.
 
 ## Route a KiCad board
 
@@ -1218,8 +1226,9 @@ none of the budget tests extends that helper's domain.
 Multi-terminal controls cover 3, 4, 6 and 9 pads, branched joins, connected
 incumbent groups plus isolated tracks, multiple nets, nested reroute/rollback,
 late work/expansion exhaustion and next-ID restoration. An independent
-axis-aligned contact graph checks every terminal and incumbent component,
-generated clearance and item identity. A separate position-only flood fill
+contact graph checks every terminal and incumbent component, generated
+clearance and item identity. The test uses box gaps for axial tracks and
+integer coordinates rotated by 45 degrees for diagonal tracks. A separate position-only flood fill
 classifies 620 small worlds with 3/4/6/8 terminals and optional full-span walls:
 175 connected and 445 disconnected. This proves reachability/completion only
 in that chamber domain, not general path optimality, arbitrary geometry,
