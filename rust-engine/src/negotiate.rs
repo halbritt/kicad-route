@@ -2944,6 +2944,25 @@ fn run_incremental_backlog_passes(
     Ok(passes_used)
 }
 
+fn supports_shared_search(e: &Engine) -> bool {
+    e.layer_count() > 1
+        && e.input.rules.same_net_hole_clearance_nm == 0
+        && !e.effective_rules.allow_blind_buried_vias
+        && !e.effective_rules.allow_microvias
+        && e.input
+            .routing_options
+            .as_ref()
+            .is_none_or(|o| o.bus.is_none())
+}
+
+fn initial_batch(e: &Engine) -> bool {
+    !e.single_face_refill && !e.measured_draft && !e.measure_initial && e.measured_repair.is_none()
+}
+
+fn two_layer_seed(e: &Engine) -> bool {
+    e.strategy().seed_drilled_pairs && e.layer_count() == 2 && initial_batch(e)
+}
+
 pub fn solve_with_adapter(
     tx: &mut Transaction<'_>,
     adapter: &mut dyn RouteUnitAdapter,
@@ -2971,29 +2990,18 @@ pub fn solve_with_adapter(
     // Preserve the normal route while it makes affordable progress. If a
     // difficult unit consumes half the batch, distribute the remaining search
     // across the open nets while retaining already committed branches.
-    let distribute = !tx.engine.single_face_refill
-        && !tx.engine.measured_draft
-        && !tx.engine.measure_initial
-        && tx.engine.measured_repair.is_none()
+    let distribute = initial_batch(tx.engine)
         && units.len() > 1
         && adapter.as_single_ended().is_some()
-        && tx.engine.layer_count() > 1
+        && supports_shared_search(tx.engine)
         && batch_limit.saturating_sub(*expanded) / 2 >= TRIAL_EXPANSION_CAP
-        && tx.engine.input.rules.same_net_hole_clearance_nm == 0
-        && !tx.engine.effective_rules.allow_blind_buried_vias
-        && !tx.engine.effective_rules.allow_microvias
-        && tx
-            .engine
-            .input
-            .routing_options
-            .as_ref()
-            .is_none_or(|o| o.bus.is_none())
-        && tx
-            .engine
-            .input
-            .pads
-            .iter()
-            .any(|p| p.net != 0 && p.drill.is_none());
+        && (two_layer_seed(tx.engine)
+            || tx
+                .engine
+                .input
+                .pads
+                .iter()
+                .any(|p| p.net != 0 && p.drill.is_none()));
     let res = if distribute && crate::search::sampled_connections::channel_search(tx.engine) {
         solve_with_adapter_units(tx, adapter, expanded, batch_limit, &units, true)
     } else if distribute {
@@ -3083,11 +3091,13 @@ fn solve_with_adapter_units_inner(
 
     // On drilled layouts, use one portfolio arm for free-space routing
     // between rows. The normal negotiator must still certify every unit.
+    let shared = units.len() > 1 && supports_shared_search(tx.engine);
+    let multilayer_grid = tx.engine.strategy().bank_skew_first
+        && tx.engine.layer_count() > 2
+        && tx.engine.has_multilayer_refill;
     if units.len() > 1
         && adapter.as_single_ended().is_some()
-        && tx.engine.strategy().bank_skew_first
-        && tx.engine.layer_count() > 2
-        && tx.engine.has_multilayer_refill
+        && (multilayer_grid || (shared && !recover && two_layer_seed(tx.engine)))
         && !tx
             .engine
             .input
@@ -3110,18 +3120,7 @@ fn solve_with_adapter_units_inner(
     let mut routed_rippable_count = 0usize;
     let mut routed_any_count = 0usize;
     let mut pad_counts = BTreeMap::new();
-    if units.len() > 1
-        && tx.engine.layer_count() > 1
-        && tx.engine.input.rules.same_net_hole_clearance_nm == 0
-        && !tx.engine.effective_rules.allow_blind_buried_vias
-        && !tx.engine.effective_rules.allow_microvias
-        && tx
-            .engine
-            .input
-            .routing_options
-            .as_ref()
-            .is_none_or(|o| o.bus.is_none())
-    {
+    if shared {
         // Each additional pad of an active net can require another join.
         // This estimate allocates search effort only. Connectivity is checked
         // against every copper component by the regular routing transaction.

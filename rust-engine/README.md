@@ -242,6 +242,22 @@ tolerance and accepts `--meander-amplitude`. AC chains use
 `--ac-meander-amplitude`. The router rejects a pair tolerance or amplitude
 when the request has no matching operation that uses it.
 
+### Two-layer through-hole routing
+
+On boards with drilled terminals on every active net, the
+`fewest_pins_wide_first` strategy can connect nearby pad pairs across nets
+before ordinary negotiation. Both faces compete in the same search. The
+router spaces grid lines by at least the track width and clearance, widens
+the pitch to fit the storage limit, and converts the configured via cost
+to the new pitch. Existing copper contributes both obstacles and connected
+tree branches. Nets with zones stay with the regular router.
+
+The grid only proposes paths. Each join must pass continuous clearance
+checks and merge real components in a transaction. On retries the search
+also checks individual steps to avoid repeating a blocked crossing.
+Seeding draws from the same work and expansion limits as negotiation.
+Single-face refill, measured repairs and bus routing skip this strategy.
+
 ### Repeated work across routing strategies
 
 Strategies on one board can share two results on the CPU or GPU. For

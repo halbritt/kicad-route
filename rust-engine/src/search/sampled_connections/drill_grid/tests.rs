@@ -153,6 +153,7 @@ fn fill_scan_respects_holes_and_layer_offsets() {
         parent: vec![0; 30],
         score: vec![0; 30],
         round: 0,
+        via_cost: 65,
         via_track: 2,
         via_via: 3,
     };
@@ -164,4 +165,152 @@ fn fill_scan_respects_holes_and_layer_offsets() {
     grid.raster(&e, &poly, 1, &mut labels, 3).unwrap();
     assert_eq!(labels[..15], [0; 15]);
     assert_eq!(labels[15..], [3, 3, 3, 3, 3, 3, 0, 0, 0, 3, 3, 3, 3, 3, 3]);
+}
+
+fn two_layer() -> Input {
+    let mut input = layout();
+    input.layers = vec!["F.Cu".into(), "B.Cu".into()];
+    for pad in &mut input.pads {
+        pad.layers.clone_from(&input.layers);
+    }
+    input.zones.clear();
+    input
+}
+
+#[test]
+fn drilled_seed_respects_existing_tracks_and_vias_on_two_layers() {
+    use crate::model::{Track, Via, ViaKind};
+    let mut input = two_layer();
+    let barrier = Track {
+        id: "00000000-0000-4000-8000-000000000020".into(),
+        net: 2,
+        start: [2_200_000, 2_000_000],
+        end: [2_200_000, 4_700_000],
+        width_nm: 100_000,
+        layer: "F.Cu".into(),
+        locked: true,
+    };
+    let via = Via {
+        id: "00000000-0000-4000-8000-000000000021".into(),
+        net: 2,
+        at: barrier.start,
+        diameter_nm: 300_000,
+        drill_nm: 150_000,
+        start_layer: "F.Cu".into(),
+        end_layer: "B.Cu".into(),
+        kind: ViaKind::Through,
+        locked: true,
+    };
+    input.tracks.push(barrier.clone());
+    input.vias.push(via.clone());
+    let mut e = Engine::new(input).unwrap();
+    assert_eq!(e.components(1).unwrap().len(), 3);
+    let mut count = 0;
+    e.transaction(|tx| seed(tx.engine, &[unit(1)], &mut count, 10_000))
+        .unwrap();
+    assert!((1..=10_000).contains(&count));
+    assert_eq!(e.components(1).unwrap().len(), 1);
+    assert!(e.copper.tracks().any(|t| t == &barrier));
+    assert!(e.copper.vias().any(|v| v == &via));
+    assert!(e.copper.generated().all(|t| t.net == 1));
+    assert!(e.copper.generated_vias().all(|v| v.net == 1));
+}
+
+#[test]
+fn an_existing_pad_connection_is_not_routed_again() {
+    let mut input = two_layer();
+    input.pads.retain(|p| p.at != [3_100_000, 4_400_000]);
+    input.tracks.push(crate::model::Track {
+        id: "00000000-0000-4000-8000-000000000023".into(),
+        net: 1,
+        start: [900_000, 3_500_000],
+        end: [5_100_000, 3_500_000],
+        width_nm: 100_000,
+        layer: "B.Cu".into(),
+        locked: true,
+    });
+    let mut e = Engine::new(input).unwrap();
+    assert_eq!(e.components(1).unwrap().len(), 1);
+    let mut count = 0;
+    e.transaction(|tx| seed(tx.engine, &[unit(1)], &mut count, 10_000))
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(e.copper.generated().count(), 0);
+    assert_eq!(e.copper.generated_vias().count(), 0);
+}
+
+#[test]
+fn fitting_pitch_uses_the_finest_grid_that_fits_the_cell_budget() {
+    assert_eq!(fitting_pitch([600, 400], 100, 35), Some(100));
+    assert_eq!(fitting_pitch([600, 400], 100, 34), Some(101));
+    assert_eq!(fitting_pitch([600, 400], 100, 1), Some(601));
+    assert_eq!(fitting_pitch([400, 600], 700, 1), Some(700));
+    assert_eq!(fitting_pitch([400, 600], 100, 0), None);
+    assert_eq!(fitting_pitch([400, 600], 0, 20), None);
+}
+
+#[test]
+fn grid_vias_follow_the_requested_cost_in_units_of_the_coarse_pitch() {
+    assert_eq!(grid_via_cost(40, 100_000, 200_000), 200);
+    assert_eq!(grid_via_cost(40, 100_000, 300_000), 134);
+    assert_eq!(grid_via_cost(1, 1, 200_000), 1);
+    assert_eq!(grid_via_cost(u64::MAX, 100_000, 1), usize::MAX);
+}
+
+#[test]
+fn retry_avoids_a_crossing_between_clear_grid_points() {
+    let mut input = two_layer();
+    input.tracks.push(crate::model::Track {
+        id: "00000000-0000-4000-8000-000000000022".into(),
+        net: 2,
+        start: [2_200_000, 2_000_000],
+        end: [2_200_000, 4_700_000],
+        width_nm: 100_000,
+        layer: "F.Cu".into(),
+        locked: true,
+    });
+    let mut e = Engine::new(input).unwrap();
+    let mut grid = DrillGrid {
+        x: vec![900_000, 5_100_000],
+        y: vec![3_500_000],
+        w: 2,
+        n: 2,
+        l: 2,
+        owner: vec![1; 4],
+        no_via: vec![true; 2],
+        seen: vec![0; 4],
+        parent: vec![0; 4],
+        score: vec![0; 4],
+        round: 0,
+        via_cost: 100,
+        via_track: 300_000,
+        via_via: 400_000,
+    };
+    let mut count = 0;
+    let mut try_join = |check_clearance| {
+        let path = grid
+            .meet(
+                &e,
+                1,
+                &[0, 2],
+                &[1, 3],
+                0,
+                1,
+                &mut count,
+                50,
+                check_clearance,
+            )
+            .unwrap()
+            .unwrap();
+        let edges = grid.edges(&path);
+        e.transaction(|tx| tx.engine.insert_edges(1, edges))
+            .map_err(Failure::from)
+    };
+    assert_eq!(try_join(false).unwrap_err().status, Status::Unroutable);
+    try_join(true).unwrap();
+    assert_eq!(e.components(1).unwrap().len(), 2);
+    let tracks: Vec<_> = e.copper.generated().collect();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].layer, "B.Cu");
+    assert_eq!(e.copper.generated_vias().count(), 0);
 }

@@ -67,6 +67,7 @@ pub(crate) struct SolveStrategy {
     pub tight_global_passes: bool,
     pub extended_bank_escape: bool,
     pub bank_skew_first: bool,
+    pub seed_drilled_pairs: bool,
 }
 
 impl SolveStrategy {
@@ -85,6 +86,7 @@ impl SolveStrategy {
             tight_global_passes: false,
             extended_bank_escape: false,
             bank_skew_first: false,
+            seed_drilled_pairs: false,
         }
     }
 
@@ -106,6 +108,7 @@ impl SolveStrategy {
                 arm_index: 2,
                 name: "fewest_pins_wide_first",
                 net_order: NetOrderMode::FewestPinsWidth,
+                seed_drilled_pairs: true,
                 smallest_island_first: true,
                 proportional_trial_cap: true,
                 tight_global_passes: true,

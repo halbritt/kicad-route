@@ -13,6 +13,33 @@ use std::{
 };
 
 const STOP: u32 = u32::MAX;
+
+// The two axes keep at least one pitch between consecutive coordinates.
+// Find the smallest pitch whose worst-case grid fits before allocating it.
+fn fitting_pitch(span: [i64; 2], mut pitch: i64, cells: usize) -> Option<i64> {
+    if cells == 0 || pitch <= 0 {
+        return None;
+    }
+    let mut hi = span[0].max(span[1]) + 1;
+    while pitch < hi {
+        let mid = pitch + (hi - pitch) / 2;
+        let [nx, ny] = span.map(|d| (d / mid + 1) as usize);
+        if nx.saturating_mul(ny) > cells {
+            pitch = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(pitch)
+}
+
+// A grid edge costs ten. Convert the engine's via price from ordinary
+// routing steps to these coarser steps, rounding up to a positive cost.
+fn grid_via_cost(base: u64, grid_nm: i64, pitch: i64) -> usize {
+    let scaled = (10 * u128::from(base) * grid_nm as u128).div_ceil(pitch as u128);
+    usize::try_from(scaled).unwrap_or(usize::MAX).max(1)
+}
+
 // Claim centers of narrow channels before filling the remaining intervals.
 // Preserve a full track pitch even when location preferences compete.
 fn axis(e: &Engine, k: usize, pitch: i64, clear: i64) -> Result<Vec<i64>, Failure> {
@@ -88,6 +115,7 @@ struct DrillGrid {
     parent: Vec<usize>,
     score: Vec<usize>,
     round: u32,
+    via_cost: usize,
     via_track: i64,
     via_via: i64,
 }
@@ -210,6 +238,7 @@ impl DrillGrid {
         goal: usize,
         exp: &mut u64,
         end: u64,
+        check_clearance: bool,
     ) -> Result<Option<Vec<usize>>, Failure> {
         let mut queues = [BinaryHeap::new(), BinaryHeap::new()];
         self.round += 2;
@@ -217,6 +246,7 @@ impl DrillGrid {
         let w = self.w;
         let aim = [self.xy(goal), self.xy(origin)];
         let slope = 40;
+        let point = |i: usize| [self.x[i % w], self.y[(i % n) / w]];
 
         for (side, roots) in [sources, goals].iter().enumerate() {
             let (gx, gy) = aim[side];
@@ -259,48 +289,66 @@ impl DrillGrid {
             let (gx, gy) = aim[side];
             let prior = i.abs_diff(self.parent[i]);
             let turn = if prior == 0 || prior >= n { 0 } else { 7 };
-            let penalty = 1;
+            // Both faces are available to each plated through-hole terminal.
+            let penalty = usize::from(self.l > 2);
             let mut meet = None;
-            let mut advance = |j: usize, cost: usize| {
-                if self.owner[j] != 0 && self.owner[j] != net {
-                    return;
+            let mut advance = |j: usize, cost: usize| -> Result<(), Failure> {
+                if meet.is_some() || (self.owner[j] != 0 && self.owner[j] != net) {
+                    return Ok(());
+                }
+                let score = g.saturating_add(cost);
+                if self.seen[j] == self.round - side as u32 && self.score[j] <= score {
+                    return Ok(());
+                }
+                if check_clearance {
+                    let legal = if i / n == j / n {
+                        e.legal_edge_on(net, i / n, point(i), point(j))?
+                    } else {
+                        e.legal_via(
+                            net,
+                            point(i),
+                            0,
+                            self.l - 1,
+                            crate::model::ViaKind::Through,
+                            &[],
+                        )?
+                        .is_some()
+                    };
+                    if !legal {
+                        return Ok(());
+                    }
                 }
                 if self.seen[j] == self.round - (1 - side) as u32 {
-                    if meet.is_none() {
-                        meet = Some(j);
-                    }
-                    return;
-                }
-                let score = g + cost;
-                if self.seen[j] == self.round - side as u32 && self.score[j] <= score {
-                    return;
+                    meet = Some(j);
+                    return Ok(());
                 }
                 let h = (j % w).abs_diff(gx) + ((j % n) / w).abs_diff(gy);
                 self.seen[j] = self.round - side as u32;
                 self.parent[j] = i;
                 self.score[j] = score;
-                q.push(Reverse((score + slope * h, score, (j / n), j)));
+                q.push(Reverse((score.saturating_add(slope * h), score, j / n, j)));
+                Ok(())
             };
             let hx =
                 10 + if prior != 1 { turn } else { 0 } + if (i / n) % 2 != 0 { penalty } else { 0 };
             let hy =
                 10 + if prior != w { turn } else { 0 } + if (i / n) % 2 == 0 { penalty } else { 0 };
             if x > 0 {
-                advance(i - 1, hx)
+                advance(i - 1, hx)?
             }
             if x + 1 < w {
-                advance(i + 1, hx)
+                advance(i + 1, hx)?
             }
             if y > 0 {
-                advance(i - w, hy)
+                advance(i - w, hy)?
             }
             if y + 1 < self.y.len() {
-                advance(i + w, hy)
+                advance(i + w, hy)?
             }
             if !self.no_via[i % n] {
                 for l in 0..self.l {
                     if l != i / n {
-                        advance(i % n + l * n, 65)
+                        advance(i % n + l * n, self.via_cost)?
                     }
                 }
             }
@@ -366,12 +414,17 @@ pub(crate) fn seed(
     exp: &mut u64,
     limit: u64,
 ) -> Result<(), Failure> {
-    if !e.input.tracks.is_empty() || !e.input.vias.is_empty() || e.measured_repair.is_some() {
+    let layer_count = e.layer_count();
+    let two_layer = layer_count == 2;
+    if e.measured_repair.is_some()
+        || (!two_layer && (!e.input.tracks.is_empty() || !e.input.vias.is_empty()))
+    {
         return Ok(());
     }
-    let repair = e.copper.tracks().next().is_some();
+    // Existing two-layer copper belongs to the input trees. The multilayer
+    // second pass uses the first pass's tracks to identify a plane repair.
+    let repair = !two_layer && e.copper.tracks().next().is_some();
 
-    let layer_count = e.layer_count();
     let mut points = BTreeMap::<u32, Vec<Point>>::new();
     let mut ids = BTreeSet::new();
     for u in units {
@@ -401,6 +454,15 @@ pub(crate) fn seed(
     let clearance = (width + 1) / 2 + gap;
     let count = e.input.pads.len();
     let cap = e.limits().max_search_entries;
+    let pitch = if two_layer {
+        let span = [0, 1].map(|k| e.input.bounds.max[k] - e.input.bounds.min[k]);
+        let Some(pitch) = fitting_pitch(span, pitch, cap / (7 * layer_count + 1)) else {
+            return Ok(());
+        };
+        pitch
+    } else {
+        pitch
+    };
     if *exp >= limit
         || count > cap / 16
         || pitch <= 0
@@ -435,6 +497,11 @@ pub(crate) fn seed(
         parent: vec![0; size],
         score: vec![0; size],
         round: 0,
+        via_cost: if two_layer {
+            grid_via_cost(e.base_via_cost(), e.input.rules.grid_nm, pitch)
+        } else {
+            65
+        },
         via_track: (diam + width + 1) / 2 + gap,
         via_via: diam + gap,
     };
@@ -484,7 +551,7 @@ pub(crate) fn seed(
             m.area(a, b, r + width / 2, STOP, 0..layer_count) + m.area(a, b, r + diam / 2, 0, 0..0);
         e.work.charge(cost as u64 + 50)?;
     }
-    if repair {
+    if repair || two_layer {
         for t in e.copper.tracks() {
             let Some(l) = e.layer_index(&t.layer) else {
                 continue;
@@ -510,7 +577,9 @@ pub(crate) fn seed(
             ) + m.area(v.at, v.at, (v.diameter_nm + diam + 1) / 2 + gap, 0, 0..0);
             e.work.charge(cost as u64 + 45)?;
         }
-        return m.stitch(e, &ids, exp, limit);
+        if repair {
+            return m.stitch(e, &ids, exp, limit);
+        }
     }
     // Kruskal supplies a spanning set of pad pairs. Route shorter links
     // across all nets first, then share unused search among failed pairs.
@@ -586,7 +655,20 @@ pub(crate) fn seed(
                     }
                 }
             }
-            let route = m.meet(e, net, &sources, &targets, origin, goal, exp, end)?;
+            // A clear grid point does not imply that the span leading to it
+            // is clear. Check transitions on retry to avoid proposing the
+            // same rejected route. Validate the entire join on every pass.
+            let route = m.meet(
+                e,
+                net,
+                &sources,
+                &targets,
+                origin,
+                goal,
+                exp,
+                end,
+                two_layer && round > 0,
+            )?;
             if let Some(path) = route {
                 let edges = m.edges(&path);
                 let res = e
