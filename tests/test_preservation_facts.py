@@ -341,6 +341,60 @@ def variant(src, tmp_path, name, edit=None, text_edit=None):
     return path
 
 
+def test_repeated_pad_numbers_survive_reordering_and_detect_real_changes(tmp_path):
+    """Saving a board can reorder pads of a switch or a multi-pad connector."""
+    def connector(text, reverse=False, move=False, rename=False):
+        # J2 has four pins. Give two the same number and net, and keep a
+        # literal number with an apostrophe alongside them.
+        start = text.index('(property "Reference" "J2"')
+        pads = list(re.finditer(r'^\t\t\(pad .*?^\t\t\)$', text[start:], re.M | re.S))[:4]
+        a, b, c, d = (p.group() for p in pads)
+        a = a.replace('"/VIN"', '"GND"')
+        b = b.replace('(pad "2"', '(pad "1"')
+        c = c.replace('(pad "3"', "(pad \"1'\"")
+        if move:
+            b = b.replace('(at 0 2.54)', '(at 0 2.55)')
+        if rename:
+            a = a.replace('(pad "1"', "(pad \"1''\"")
+        if reverse:
+            a, b = b, a
+        return text[:start + pads[0].start()] + "\n".join([a, b, c, d]) + text[start + pads[-1].end():]
+
+    original = variant(FIXTURE, tmp_path, "original", text_edit=connector)
+    reordered = variant(FIXTURE, tmp_path, "reordered", text_edit=lambda s: connector(s, reverse=True))
+    reference = facts_of(original, tmp_path, "original")
+    candidate = facts_of(reordered, tmp_path, "reordered")
+    assert run_checks(tmp_path, reference, candidate)["footprints"]["status"] == PASS
+    pads = reference["footprints"]["J2"]["pads"]
+    assert len(pads) == 4 and pads["1'"]["net"] == "/SIG_A_OUT"
+    assert {pads[key]["net"] for key in ("1", "1''")} == {"GND"}
+    for name in ("move", "rename"):
+        path = variant(FIXTURE, tmp_path, name, text_edit=lambda s, field=name: connector(s, **{field: True}))
+        changed = facts_of(path, tmp_path, name)
+        assert run_checks(tmp_path, reference, changed)["footprints"]["status"] == FAIL
+    for n, board in enumerate((original, reordered)):
+        pours, rec = route.pour.extract(board, tmp_path / f"pour-{n}.json")
+        assert pours is not None, rec
+        by_key = {item["pad"]: item["position_mm"] for item in pours["pads"].values()
+                  if item["pad"].startswith("J2.")}
+        assert by_key == {"J2." + key: [v / MM for v in pads[key]["position"]] for key in ("1", "1''")}
+
+
+def test_repeated_references_do_not_hide_footprints(tmp_path):
+    def unannotated(text):
+        return re.sub(r'\(property "Reference" "J[12]"', '(property "Reference" "REF**"', text)
+
+    before = variant(FIXTURE, tmp_path, "unannotated", text_edit=unannotated)
+    facts = facts_of(before, tmp_path, "unannotated")
+    pads = {ref: fp["pads"] for ref, fp in facts["footprints"].items() if ref.startswith("REF**")}
+    assert set(pads) == {"REF**", "REF**'"}
+    assert len({tuple(v["1"]["position"]) for v in pads.values()}) == 2
+    pours, rec = route.pour.extract(before, tmp_path / "unannotated-pour.json")
+    assert pours is not None, rec
+    assert {p["pad"] for p in pours["pads"].values() if p["pad"].startswith("REF**")} == {
+        "REF**.2", "REF**'.2"}
+
+
 def test_facts_of_hdi_board(hdi_dir, tmp_path):
     f = facts_of(hdi_dir / "route_demo.kicad_pcb", tmp_path, "hdi")
     assert f["setup"] is not None and f["stackup"] is not None

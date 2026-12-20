@@ -26,11 +26,11 @@ FAIL when, against the reference:
 from pathlib import Path
 
 from . import common
+from .kicad.pour import SCHEMA
 
 KICAD_SCRIPT = Path(__file__).resolve().parent / "kicad" / "pour.py"
 FACTS_NAME = "baseline-pour.json"
 CHECK = "pour_integrity"
-SCHEMA = 1  # kicad/pour.py's SCHEMA
 
 
 def extract(board, out):

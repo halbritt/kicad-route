@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 
 NM = 1_000_000
-SCHEMA = 1  # bump when the facts change meaning; cached baseline facts of another schema are recomputed
+SCHEMA = 2  # Recompute cached facts with stable duplicate pad labels.
 EDGE_BAND = 20_000  # nm either side of the pad edge
 CELL = 2 * NM  # connectivity grid
 LEAF_VERTICES, LEAF_SIZE = 256, NM // 2  # fill tiles
@@ -64,6 +64,10 @@ def seg_dist2(p, a, b):
 
 def main(board_path, out_path):
     import pcbnew
+    if __package__:
+        from .facts import keyed_footprints, keyed_pads
+    else:
+        from facts import keyed_footprints, keyed_pads
 
     board = pcbnew.LoadBoard(str(board_path))
     bds = board.GetDesignSettings()
@@ -150,17 +154,11 @@ def main(board_path, out_path):
     zones = [z for z in board.Zones() if not z.GetIsRuleArea() and z.GetNetCode() > 0]
     zone_nets = {z.GetNetname() for z in zones}
 
-    # Pads keyed like facts.py: "<ref>.<number>", with ' appended for duplicate numbers.
     pads = {}
-    for fp in board.GetFootprints():
-        seen = set()
-        for pad in fp.Pads():
-            key = pad.GetNumber() or f"<unnumbered@{pad.GetPosition().x},{pad.GetPosition().y}>"
-            while key in seen:
-                key += "'"
-            seen.add(key)
+    for ref, fp in keyed_footprints(board):
+        for key, pad in keyed_pads(fp):
             if pad.GetNetname() in zone_nets:
-                pads[f"{fp.GetReference()}.{key}"] = pad
+                pads[f"{ref}.{key}"] = pad
 
     tracks, vias = [], []
     for t in board.GetTracks():

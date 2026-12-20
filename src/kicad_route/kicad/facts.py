@@ -77,6 +77,36 @@ def setup_block(text):
     return None
 
 
+def _keyed(items, label):
+    """Keep repeated labels stable when KiCad changes the order on save."""
+    groups = {}
+    for item in items:
+        groups.setdefault(label(item), []).append(item)
+    # A literal apostrophe can be part of a number or reference. Reserve
+    # all original labels before allocating suffixes or filtering by net.
+    reserved = set(groups)
+    for key, group in sorted(groups.items()):
+        if len(group) > 1:
+            group.sort(key=lambda item: item.m_Uuid.AsString())
+        for index, item in enumerate(group):
+            if index:
+                while key in reserved:
+                    key += "'"
+                reserved.add(key)
+            yield key, item
+
+
+def keyed_footprints(board):
+    return _keyed(board.GetFootprints(), lambda fp: fp.GetReference())
+
+
+def keyed_pads(footprint):
+    def label(pad):
+        return pad.GetNumber() or f"<unnumbered@{pad.GetPosition().x},{pad.GetPosition().y}>"
+
+    return _keyed(footprint.Pads(), label)
+
+
 def main(board_path, out_path):
     import pcbnew
 
@@ -161,25 +191,22 @@ def main(board_path, out_path):
                 rec.update(text_record(d), **{"class": d.GetClass()})
             copper_graphics.append(rec)
     footprints = {}
-    for fp in board.GetFootprints():
-        ref = fp.GetReference()
+    for ref, fp in keyed_footprints(board):
         for item in fp.GraphicalItems():
             if isinstance(item, pcbnew.PCB_SHAPE) and item.GetLayer() == pcbnew.Edge_Cuts:
                 rec = shape_record(item)
                 rec["footprint"] = ref
                 outline.append(rec)
         pads = {}
-        for pad in fp.Pads():
-            key = pad.GetNumber() or f"<unnumbered@{pad.GetPosition().x},{pad.GetPosition().y}>"
-            while key in pads:
-                key += "'"
+        for key, pad in keyed_pads(fp):
             pads[key] = {
-                "position": xy(pad.GetPosition()), "net": pad.GetNetname(),
+                "number": pad.GetNumber(), "position": xy(pad.GetPosition()), "net": pad.GetNetname(),
                 "size": xy(pad.GetSize(pcbnew.F_Cu)) if hasattr(pad, "GetSize") else None,
                 "drill": xy(pad.GetDrillSize()), "attribute": int(pad.GetAttribute()),
                 "layers": layer_names(pad.GetLayerSet()),
             }
         footprints[ref] = {
+            "reference": fp.GetReference(),
             "fpid": fp.GetFPIDAsString(), "value": fp.GetValue(),
             "position": xy(fp.GetPosition()), "orientation": round(fp.GetOrientationDegrees(), 6),
             "layer": layer_name(fp.GetLayer()), "locked": bool(fp.IsLocked()),
