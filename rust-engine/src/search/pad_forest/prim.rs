@@ -264,6 +264,20 @@ mod tests {
         for limit in 0..=84 {
             check(&tied_pins(), limit);
         }
+        // Spread source visits in multiple groups, including incomplete
+        // powers of two. Later visits can win a tie on original pin index.
+        for size in [12, 13, 17, 32, 65, 129] {
+            let mut pins = tied_pins();
+            let row: Group = (0..size)
+                .map(|i| ([i * 10 - 80, i % 3], 1 << (i % 4), ()))
+                .collect();
+            pins[0].extend_from_slice(&row);
+            pins[1].extend(row.iter().rev().copied());
+            pins.push(row);
+            for limit in [0, 137, 1024, 8192, 5_000_000] {
+                check(&pins, limit);
+            }
+        }
         // Ties between leaves, duplicate sites, and disconnected islands.
         for size in [12, 13, 24, 25, 256, 513] {
             let mut pins = vec![];

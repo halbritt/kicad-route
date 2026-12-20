@@ -117,7 +117,28 @@ impl Tree {
     }
 
     pub fn advance<T>(&mut self, group: usize, pins: &[(Point, u32, T)]) {
-        for (pin, &(at, layers, _)) in pins.iter().enumerate() {
+        // Pins within a component often arrive in spatial order. Consecutive
+        // sources on one side can each improve most of the other side of
+        // the board. Spread the first offers across the component so the
+        // distance bound can prune those subtrees sooner.
+        //
+        // A component advances atomically. Offers take the lexicographic
+        // minimum with the original pin index, including equal distances.
+        let spread = pins.len() > LEAF;
+        let count = if spread {
+            pins.len().next_power_of_two()
+        } else {
+            pins.len()
+        };
+        for i in 0..count {
+            let pin = if spread {
+                i.reverse_bits() >> (count - 1).leading_zeros()
+            } else {
+                i
+            };
+            let Some(&(at, layers, _)) = pins.get(pin) else {
+                continue;
+            };
             Self::visit(
                 &mut self.nodes,
                 1,

@@ -222,6 +222,10 @@ Strategies on one board can share two results on the CPU or GPU. For
 large pad groups, the router computes the first part of the spanning
 forest once for an exact match of ordered pins, groups, layer masks and
 step count. Each strategy checks its own proposed spans against copper.
+When the CPU uses a spatial index, it visits large groups of source
+pins in bit-reversed index order. This samples distant parts of a row
+early, so the search can rule out more boxes by distance. Equal spans
+still use the original pin indices to break ties.
 
 For large nets the router can also reuse the order in which it discovered
 connected components. The board model fixes the source copper. The net
