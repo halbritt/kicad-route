@@ -26,6 +26,7 @@ pub(crate) mod thermal_stitch;
 pub(crate) use pad_forest::route_shared_footprint_branches;
 mod via_cache;
 use via_cache::ViaCache;
+mod priority;
 mod records;
 use records::Records;
 mod reverse_sources;
@@ -3520,7 +3521,7 @@ fn walk_multilayer(
     let l_count = engine.layer_count();
     let mut via_arena = ViaHistoryArena::new();
     let mut tv_arena = TrackViaBlockedArena::new();
-    let mut queue = BinaryHeap::new();
+    let mut queue = priority::Queue::<State>::new(prefer_higher_g);
     let mut best = ForwardRecords::new();
     let track_run_origin = net != 0 && engine.input.rules.same_net_hole_clearance_nm > 0;
     // Compare the subset histories and via counts within each group. All
@@ -4401,7 +4402,7 @@ fn seed_backward_a_star(
     ) -> Result<(), Failure>,
     via_cache: &mut ViaCache,
     mut frontier: Option<&mut crate::negotiate::BlockedFrontier>,
-    q_bwd: &mut BinaryHeap<Reverse<(u64, TieG, Position)>>,
+    q_bwd: &mut priority::Queue<Position>,
     best_bwd: &mut BackwardRecords,
     best_fwd: &BiForwardRecords,
     best_mu: &mut Option<(u64, MeetRecord)>,
@@ -5063,14 +5064,14 @@ fn walk_multilayer_bidirectional(
     let via_bound = engine.layer_policy.scale(via_cost);
     let mut reverse_sources: Option<ReverseSources> = None;
 
-    let mut q_fwd: BinaryHeap<Reverse<(u64, TieG, Position)>> = BinaryHeap::new();
+    let mut q_fwd = priority::Queue::<Position>::new(prefer_higher_g);
     let mut best_fwd = BiForwardRecords::new();
     // An ordinary forward key has exactly one meeting cost: its best
     // forward cost. Count this logical entry for the same storage bound
     // without keeping a second hash map in lockstep with the first.
     let mut meet_entries = 0usize;
 
-    let mut q_bwd: BinaryHeap<Reverse<(u64, TieG, Position)>> = BinaryHeap::new();
+    let mut q_bwd = priority::Queue::<Position>::new(prefer_higher_g);
     let mut best_bwd = BackwardRecords::new();
 
     let mut via_cache = ViaCache::new(only_through_vias);
@@ -5204,8 +5205,8 @@ fn walk_multilayer_bidirectional(
                 q_bwd.pop();
             }
             if let Some((mu, ref rec)) = best_mu {
-                let min_f_fwd = q_fwd.peek().map_or(u64::MAX, |Reverse((f, _, _))| *f);
-                let min_f_bwd = q_bwd.peek().map_or(u64::MAX, |Reverse((f, _, _))| *f);
+                let min_f_fwd = q_fwd.peek().map_or(u64::MAX, |Reverse((f, _, _))| f);
+                let min_f_bwd = q_bwd.peek().map_or(u64::MAX, |Reverse((f, _, _))| f);
                 // A complete connection already exists on the current copper.
                 // At the negotiated trial boundary, keep it before another
                 // expansion could trigger rip-up of an unrelated routed net.
@@ -5299,7 +5300,7 @@ fn walk_multilayer_bidirectional(
                 if let (Some((mu, _)), Some(sources), Some(Reverse((f, _, _)))) =
                     (&best_mu, &reverse_sources, q_bwd.peek())
                 {
-                    if cannot_improve_incumbent(cost, *f, *mu, || {
+                    if cannot_improve_incumbent(cost, f, *mu, || {
                         // A clipped contact can leave its original lattice.
                         // Reverse distances exist only on seeded phases.
                         engine.work.charge(1)?;
@@ -5914,7 +5915,7 @@ fn walk_multilayer_bidirectional(
             let cost = tie_g.g;
             if via_only_unpopped == 0 {
                 if let (Some((mu, _)), Some(Reverse((f, _, _)))) = (&best_mu, q_fwd.peek()) {
-                    if cannot_improve_incumbent(cost, *f, *mu, || {
+                    if cannot_improve_incumbent(cost, f, *mu, || {
                         heuristic(bkey.at, bkey.layer as usize).map(Some)
                     })? {
                         continue;
