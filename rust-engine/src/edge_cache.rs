@@ -12,7 +12,13 @@ pub(crate) struct EdgeCache {
     vias: Table<ViaKey, Option<(i64, i64)>>,
 }
 
-type Table<K, V> = OnceCell<Box<[Cell<Option<Entry<K, V>>>]>>;
+type Table<K, V> = OnceCell<Slots<K, V>>;
+
+#[derive(Debug)]
+struct Slots<K: Copy, V: Copy> {
+    entries: Box<[Cell<Option<Entry<K, V>>>]>,
+    tags: Box<[Cell<u16>]>,
+}
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 struct EdgeKey {
@@ -71,25 +77,37 @@ impl EdgeCache {
         if work.limits().max_search_entries == 0 {
             return check();
         }
-        let entries = table.get_or_init(|| {
+        let slots = table.get_or_init(|| {
             let size = 1 << work.limits().max_search_entries.min(capacity).ilog2();
-            vec![Cell::new(None); size].into_boxed_slice()
+            Slots {
+                entries: vec![Cell::new(None); size].into_boxed_slice(),
+                tags: vec![Cell::new(0); size].into_boxed_slice(),
+            }
         });
         let mut hash = rustc_hash::FxHasher::default();
         key.hash(&mut hash);
-        let slot = &entries[hash.finish() as usize & (entries.len() - 1)];
-        if let Some(entry) = slot.get() {
-            if entry.generation == self.generation
-                && entry.key == key
-                && work.try_replay(u64::from(entry.units))
-            {
-                generated.set(entry.generated);
-                return Ok(entry.value);
+        let h = hash.finish();
+        let i = h as usize & (slots.entries.len() - 1);
+        let slot = &slots.entries[i];
+        // Discard likely misses before touching the full entry. The tag
+        // is only a filter. Even on a collision we check the complete key
+        // and generation, and observe the same work and control boundaries.
+        let tag = (h >> (usize::BITS / 2)) as u16 ^ self.generation as u16;
+        if slots.tags[i].get() == tag {
+            if let Some(entry) = slot.get() {
+                if entry.generation == self.generation
+                    && entry.key == key
+                    && work.try_replay(u64::from(entry.units))
+                {
+                    generated.set(entry.generated);
+                    return Ok(entry.value);
+                }
             }
         }
         let start = work.used();
         let value = check()?;
         if let Ok(units) = u32::try_from(work.used() - start) {
+            slots.tags[i].set(tag);
             slot.set(Some(Entry {
                 key,
                 generation: self.generation,
@@ -163,6 +181,72 @@ mod tests {
     use crate::model::Track;
     use crate::model::{Limits, Status};
     use crate::state::CopperStore;
+
+    #[test]
+    fn matching_tag_still_requires_the_key_and_full_generation() {
+        let work = WorkBudget::new(Limits {
+            max_search_entries: 1,
+            ..Limits::default()
+        });
+        let blocked = Cell::new(false);
+        let mut cache = EdgeCache::default();
+        let (a, b) = ([8, 2], [7, -9]);
+        let query = |cache: &EdgeCache, net, result: bool| {
+            cache
+                .query(net, 1, a, b, &work, &blocked, || {
+                    work.charge(3)?;
+                    blocked.set(!result);
+                    Ok(result)
+                })
+                .unwrap()
+        };
+
+        assert!(!query(&cache, 1, false));
+        let slots = cache.edges.get().unwrap();
+        let first = slots.tags[0].get();
+        assert!(query(&cache, 2, true));
+        // Model a collision in the one-slot table without depending on
+        // the hasher or searching for a particular pair of keys.
+        slots.tags[0].set(first);
+        assert!(!query(&cache, 1, false));
+        assert!(blocked.get());
+        assert_eq!(work.used(), 9);
+
+        // The tag repeats after 2^16 generations. The entry is stale.
+        cache.generation += 1 << 16;
+        assert!(query(&cache, 1, true));
+        assert!(!blocked.get());
+        assert!(cache
+            .query(1, 1, b, a, &work, &blocked, || unreachable!())
+            .unwrap());
+        assert_eq!(work.used(), 15);
+    }
+
+    #[test]
+    fn generation_wrap_discards_both_tables() {
+        let mut cache = EdgeCache::default();
+        let blocked = Cell::new(false);
+        let work = WorkBudget::new(Limits::default());
+        let a = [11, -53];
+        let b = [9, 4];
+        let edge = |cache: &EdgeCache, legal| {
+            cache
+                .query(4, 0, a, b, &work, &blocked, || Ok(legal))
+                .unwrap()
+        };
+        let via = |cache: &EdgeCache, dims| {
+            cache
+                .via(4, a, (0, 1), ViaKind::Micro, &work, &blocked, || Ok(dims))
+                .unwrap()
+        };
+        assert!(edge(&cache, true));
+        assert!(via(&cache, Some((7, 3))).is_some());
+        cache.generation = u32::MAX;
+        cache.invalidate();
+        assert_eq!(cache.generation, 0);
+        assert!(!edge(&cache, false));
+        assert_eq!(via(&cache, None), None);
+    }
 
     #[test]
     fn via_replay_checks_span_kind_generation_and_control_boundaries() {
