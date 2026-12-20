@@ -234,6 +234,38 @@ unsafe fn try_close_range(first: u32, last: u32) -> bool {
     libc::syscall(libc::SYS_close_range, first, last, 0u32) == 0
 }
 
+/// Exit notification for an unreaped child. The caller still owns the
+/// child, checks cancellation and enforces the output and time limits.
+pub(super) struct ChildExit(Option<std::os::fd::OwnedFd>);
+
+impl ChildExit {
+    pub(super) fn new(pid: u32) -> Self {
+        use std::os::fd::FromRawFd;
+        // SAFETY: pidfd_open takes integer arguments. A successful call
+        // gives us a new close-on-exec descriptor with sole ownership.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        Self((fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as c_int) }))
+    }
+
+    pub(super) fn wait(&self) {
+        if let Some(fd) = &self.0 {
+            let mut event = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: event is writable and fd stays open throughout poll.
+            // Signals return control to the cancellation check immediately.
+            let rc = unsafe { libc::poll(&mut event, 1, 10) };
+            if rc >= 0 || io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                return;
+            }
+        }
+        // Older kernels and restricted environments may lack pidfds.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub(super) struct NativeGroup {
     pub(super) id: c_int,
     writer: Option<UnixStream>,

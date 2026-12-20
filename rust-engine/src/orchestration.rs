@@ -46,7 +46,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -1070,7 +1070,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     mut reader: R,
     limit: usize,
     overflow: Arc<AtomicBool>,
-    done: Arc<AtomicUsize>,
+    done: std::sync::mpsc::Sender<()>,
 ) -> thread::JoinHandle<PipeCapture> {
     thread::spawn(move || {
         let mut capture = PipeCapture {
@@ -1099,7 +1099,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
                 Err(_) => break,
             }
         }
-        done.fetch_add(1, Ordering::Release);
+        let _ = done.send(());
         capture
     })
 }
@@ -1300,19 +1300,20 @@ fn run_bounded_child_with_env(
     let stderr = child.stderr.take().expect("piped stderr");
 
     let overflow = Arc::new(AtomicBool::new(false));
-    let readers_done = Arc::new(AtomicUsize::new(0));
+    let (done, readers_done) = std::sync::mpsc::channel();
+    #[cfg(target_os = "linux")]
+    let exit = lifetime::ChildExit::new(pid);
+    #[cfg(target_os = "linux")]
+    let wait = || exit.wait();
+    #[cfg(not(target_os = "linux"))]
+    let wait = || thread::sleep(Duration::from_millis(10));
     let out_handle = spawn_pipe_reader(
         stdout,
         max_output_bytes,
         Arc::clone(&overflow),
-        Arc::clone(&readers_done),
+        done.clone(),
     );
-    let err_handle = spawn_pipe_reader(
-        stderr,
-        max_output_bytes,
-        Arc::clone(&overflow),
-        Arc::clone(&readers_done),
-    );
+    let err_handle = spawn_pipe_reader(stderr, max_output_bytes, Arc::clone(&overflow), done);
 
     let mut guard = ChildGroupGuard {
         child: Some(child),
@@ -1350,7 +1351,7 @@ fn run_bounded_child_with_env(
             timed_out = true;
             break;
         }
-        thread::sleep(Duration::from_millis(10));
+        wait();
     }
 
     if output_exceeded || cancelled || timed_out {
@@ -1367,7 +1368,7 @@ fn run_bounded_child_with_env(
                     break;
                 }
             }
-            thread::sleep(Duration::from_millis(10));
+            wait();
         }
         if !reaped {
             #[cfg(unix)]
@@ -1375,17 +1376,20 @@ fn run_bounded_child_with_env(
             if let Some(mut ch) = guard.child.take() {
                 exit_status = ch.wait().ok();
             }
-        } else if readers_done.load(Ordering::Acquire) < 2 {
+        } else if readers_done.try_iter().count() < 2 {
             // A grandchild may have survived and kept pipes open after leader exit.
             #[cfg(unix)]
             send_pgid_signal(pgid, unix_sys::SIGKILL);
         }
     } else {
         let pipe_wait = Instant::now() + Duration::from_millis(50);
-        while readers_done.load(Ordering::Acquire) < 2 && Instant::now() < pipe_wait {
-            thread::sleep(Duration::from_millis(2));
-        }
-        if readers_done.load(Ordering::Acquire) < 2 {
+        // Limit the total wait for both pipes, including descendants
+        // that may have inherited a writer after the child exited.
+        if (0..2).any(|_| {
+            readers_done
+                .recv_timeout(pipe_wait.saturating_duration_since(Instant::now()))
+                .is_err()
+        }) {
             #[cfg(unix)]
             send_pgid_signal(pgid, unix_sys::SIGKILL);
         }
@@ -6936,6 +6940,29 @@ pub fn run_cli(args: &[OsString]) -> u8 {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_exit_and_pipe_eof_are_independent() {
+        let run = |script: &str| {
+            run_bounded_child(
+                Path::new("/bin/sh"),
+                &["-c".into(), script.into()],
+                Instant::now() + Duration::from_secs(5),
+                1024,
+                None,
+            )
+        };
+        let result = run("printf stdout; printf stderr >&2");
+        assert!(result.succeeded());
+        assert_eq!(result.record.stdout_bytes, 6);
+        assert_eq!(result.record.stderr_bytes, 6);
+
+        let closed = run("exec 1>&- 2>&-; sleep 0.02; exit 17");
+        assert_eq!(closed.record.exit_code, Some(17));
+        assert!(!closed.record.timed_out);
+        assert!(!closed.succeeded());
+    }
 
     fn make_stub_bridge(dir: &Path) -> PathBuf {
         let bridge = dir.join("stub_bridge.py");
