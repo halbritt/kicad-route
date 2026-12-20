@@ -411,6 +411,43 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires a CUDA device"]
+    fn device_grid_distance_and_rank_boundaries_preserve_order_and_work() {
+        use super::super::device::dispatch;
+        let check = |groups: &[Group]| {
+            let order = dispatch(groups, u64::MAX, usize::MAX, |_, _| true).expect("GPU required");
+            let expected = collect(&mut Prim::cpu(groups), groups.len(), 100_000_000);
+            assert!(expected.1.is_ok());
+            let actual = collect(
+                &mut Prim::with_order(groups, order),
+                groups.len(),
+                100_000_000,
+            );
+            assert_eq!(actual, expected);
+        };
+        // A pitch of 5792 nm would turn the first nonzero cost into
+        // a false tie with group 2 if the low 25 bits were dropped.
+        for pitch in [0, 5792, 5793, 1_000_000, 200_000_000] {
+            let mut groups = vec![vec![([100_000_000, -100_000_000], 1, ())]; 128];
+            groups[1][0].0[0] -= pitch;
+            groups[3][0].0[1] += pitch;
+            groups[4][0] = ([100_000_000 - pitch, -100_000_000 + pitch], 2, ());
+            check(&groups);
+            groups[0].resize(64, ([100_000_000, -100_000_000], 1, ()));
+            check(&groups);
+        }
+        // Local pin 511 in group 511 has rank 2^18 - 1. Its layer
+        // is the only way to reach that group from the root.
+        for target in [510, 511] {
+            let mut groups = vec![vec![([0, 0], 1, ())]; 512];
+            groups[target] = vec![([0, 0], 2, ()); 512];
+            groups[target][511] = ([0, 0], 1, ());
+            check(&groups);
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
     fn device_forest_matches_cpu_choices_and_work_boundaries() {
         use super::super::device::dispatch;
         let pins = tied_pins();

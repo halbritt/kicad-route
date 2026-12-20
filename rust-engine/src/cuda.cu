@@ -3,6 +3,7 @@
 // an exact lexicographic tie breaker, independent of warp scheduling.
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <numeric>
 
 struct alignas(16) Terminal {
     int x, y;
@@ -219,6 +220,12 @@ static_assert(sizeof(ForestPin) == 16 && sizeof(uint2) == 8);
 struct Choice {
     unsigned long long distance;
     unsigned origin, dest;
+
+    static __device__ constexpr Choice unreachable(unsigned rank) {
+        return {~0ull, ~0u, rank};
+    }
+    __device__ bool active() const { return dest != ~0u; }
+    __device__ uint2 edge() const { return make_uint2(dest, origin); }
 };
 
 static __device__ __forceinline__ Choice least(Choice a, Choice b) {
@@ -246,7 +253,7 @@ static __device__ __forceinline__ Choice warp_min(Choice best) {
 // All incoming edges to a site share its destination rank.
 static __device__ __forceinline__ Choice relax(Choice c, ForestPin pin,
                                                 ForestPin source, unsigned index) {
-    if (c.dest != ~0u && (pin.layers & source.layers)) {
+    if (c.active() && (pin.layers & source.layers)) {
         // Coordinates are within +/- 100,000,000 nm.
         const long long dx = pin.x - source.x, dy = pin.y - source.y;
         const auto dist = static_cast<unsigned long long>(dx * dx + dy * dy);
@@ -254,6 +261,65 @@ static __device__ __forceinline__ Choice relax(Choice c, ForestPin pin,
             c.distance = dist;
             c.origin = index;
         }
+    }
+    return c;
+}
+
+// On a common grid of pitch p, distinct squared distances differ by
+// at least p^2. Dropping 25 low bits preserves every comparison and tie
+// when p^2 >= 2^25. The resulting cost fits below the unreachable value
+// even at opposite corners of the coordinate range checked by Rust.
+constexpr unsigned grid_shift = 25;
+static_assert((2ull * 200000000 * 200000000 >> grid_shift) < ~0u);
+
+// Up to 8192 source pins fit in 14 bits with a spare code for a restart.
+// The low 18 bits carry the destination rank. Reserve the all-ones key
+// for a removed site, distinct from every unreachable active site.
+struct GridChoice {
+    unsigned long long key;
+    static constexpr unsigned bits = 18;
+    static constexpr unsigned mask = (1u << bits) - 1;
+
+    static __device__ constexpr GridChoice unreachable(unsigned rank) {
+        return {(~0ull << bits) | rank};
+    }
+    __device__ bool active() const { return key != ~0ull; }
+    __device__ uint2 edge() const {
+        const unsigned from = unsigned(key) >> bits;
+        return make_uint2(key & mask, from == (~0u >> bits) ? ~0u : from);
+    }
+};
+
+static bool fits_grid(const ForestPin *pins, unsigned n, unsigned first) {
+    unsigned pitch = 0;
+    for (unsigned i = 1; i < n; ++i) {
+        // The root is removed before the first reduction.
+        if (i >= first && pins[i].rank >= GridChoice::mask) return false;
+        pitch = std::gcd(pitch, pins[i].x - pins[0].x);
+        pitch = std::gcd(pitch, pins[i].y - pins[0].y);
+        if (pitch && 1ull * pitch * pitch < (1ull << grid_shift)) return false;
+    }
+    return true;
+}
+
+static __device__ __forceinline__ GridChoice least(GridChoice a, GridChoice b) {
+    return {min(a.key, b.key)};
+}
+
+static __device__ __forceinline__ GridChoice warp_min(GridChoice best) {
+    const unsigned d = best.key >> 32;
+    const unsigned cost = __reduce_min_sync(~0u, d);
+    const unsigned pair = __reduce_min_sync(~0u, d == cost ? unsigned(best.key) : ~0u);
+    return {(static_cast<unsigned long long>(cost) << 32) | pair};
+}
+
+static __device__ __forceinline__ GridChoice relax(GridChoice c, ForestPin pin,
+                                                   ForestPin source, unsigned index) {
+    if (c.active() && (pin.layers & source.layers)) {
+        const long long dx = pin.x - source.x, dy = pin.y - source.y;
+        const auto cost = static_cast<unsigned long long>(dx * dx + dy * dy) >> grid_shift;
+        const unsigned pair = (index << GridChoice::bits) | (c.key & GridChoice::mask);
+        c.key = min(c.key, (cost << 32) | pair);
     }
     return c;
 }
@@ -279,18 +345,18 @@ static __global__ void initial_sources(const ForestPin *pins, unsigned *origins,
 // N destinations and only updates them from the latest selected group.
 constexpr unsigned forest_threads = 1024;
 static_assert(forest_threads / 32 == 32);
-template<unsigned N, bool SingleTail>
+template<unsigned N, bool SingleTail, class Candidate>
 static __global__ void __launch_bounds__(forest_threads)
 prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups,
      unsigned steps, uint2 *order) {
-    constexpr Choice none{~0ull, ~0u, ~0u};
-    __shared__ Choice group[forest_threads / 32];
+    constexpr auto none = Candidate::unreachable(~0u);
+    __shared__ Candidate group[forest_threads / 32];
     __shared__ uint2 range;
     const unsigned tid = threadIdx.x;
     // Slot j > 0 has destination rank j and flat source index skip + j
     // in the single-pin tail. Preserve flat indices for all source ties.
     const unsigned skip = SingleTail ? n - groups : 0;
-    Choice choices[N];
+    Candidate choices[N];
     ForestPin sites[N];
 
     #pragma unroll
@@ -298,7 +364,7 @@ prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups
         const unsigned j = tid + k * forest_threads;
         sites[k] = pins[min(skip + j, n - 1)];
         choices[k] = none;
-        if (skip + j < n) choices[k].dest = sites[k].rank;
+        if (skip + j < n) choices[k] = Candidate::unreachable(sites[k].rank);
         if constexpr (SingleTail) {
             if (skip && j && j < groups) {
                 const unsigned i = offsets[j];
@@ -324,7 +390,7 @@ prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups
                 c = j == src.x ? none : relax(c, p, pins[i], i);
             } else {
                 if (j >= src.x && j < src.y) c = none;
-                if (c.dest != ~0u) {
+                if (c.active()) {
                     for (unsigned index = src.x; index < src.y; ++index)
                         c = relax(c, p, pins[index], index);
                 }
@@ -338,11 +404,12 @@ prim(const ForestPin *pins, const unsigned *offsets, unsigned n, unsigned groups
         if (tid < 32) {
             best = warp_min(group[tid]);
             if (tid == 0) {
-                order[step] = make_uint2(best.dest, best.origin);
+                const auto edge = best.edge();
+                order[step] = edge;
                 if constexpr (SingleTail) {
-                    range = make_uint2(best.dest, best.dest + 1);
+                    range = make_uint2(edge.x, edge.x + 1);
                 } else {
-                    const unsigned g = best.dest % groups;
+                    const unsigned g = edge.x % groups;
                     range = make_uint2(offsets[g], offsets[g + 1]);
                 }
             }
@@ -386,12 +453,16 @@ extern "C" int route_forest(const ForestPin *host, const uint32_t *starts,
                 kernel<<<1, forest_threads, 0, stream>>>(pins, offsets, n, groups, steps, order);
                 return cudaGetLastError();
             };
-            if (count <= 1024) status = single_tail ? launch(prim<1, true>) : launch(prim<1, false>);
-            else if (count <= 2048) status = single_tail ? launch(prim<2, true>) : launch(prim<2, false>);
-            else if (count <= 3072) status = single_tail ? launch(prim<3, true>) : launch(prim<3, false>);
-            else if (count <= 4096) status = single_tail ? launch(prim<4, true>) : launch(prim<4, false>);
-            else if (count <= 6144) status = single_tail ? launch(prim<6, true>) : launch(prim<6, false>);
-            else status = single_tail ? launch(prim<8, true>) : launch(prim<8, false>);
+            const auto run = [&](auto candidate) {
+                using C = decltype(candidate);
+                if (count <= 1024) return single_tail ? launch(prim<1, true, C>) : launch(prim<1, false, C>);
+                if (count <= 2048) return single_tail ? launch(prim<2, true, C>) : launch(prim<2, false, C>);
+                if (count <= 3072) return single_tail ? launch(prim<3, true, C>) : launch(prim<3, false, C>);
+                if (count <= 4096) return single_tail ? launch(prim<4, true, C>) : launch(prim<4, false, C>);
+                if (count <= 6144) return single_tail ? launch(prim<6, true, C>) : launch(prim<6, false, C>);
+                return single_tail ? launch(prim<8, true, C>) : launch(prim<8, false, C>);
+            };
+            status = steps >= 64 && fits_grid(host, n, starts[1]) ? run(GridChoice{}) : run(Choice{});
         }
         if (status == cudaSuccess)
             status = cudaMemcpyAsync(output, order, steps * sizeof(uint2), cudaMemcpyDeviceToHost, stream);

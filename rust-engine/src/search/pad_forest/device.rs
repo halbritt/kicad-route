@@ -11,6 +11,8 @@ struct Site {
     rank: u32,
 }
 const _: () = assert!(std::mem::size_of::<Site>() == 16);
+// The compact CUDA distance key bounds the diameter using this limit.
+const _: () = assert!(crate::model::MAX_NM <= 100_000_000);
 
 unsafe extern "C" {
     fn route_forest(
