@@ -112,6 +112,21 @@ def test_idle_is_explicit():
     assert worker._parse_response('{"edits":[],"hypothesis":""}', {_PATH: "fn old() {}\n"}) == (None, "")
 
 
+@pytest.mark.parametrize("edits", [[], [_edit("old", "new")]])
+def test_hypothesis_limit_includes_abstentions(edits):
+    source = {_PATH: "fn old() {}\n"}
+    result = {"edits": edits, "hypothesis": "µ" * 500}
+    patch, hypothesis = worker._parse_response(json.dumps(result), source)
+    assert bool(patch) == bool(edits)
+    assert hypothesis == result["hypothesis"]
+    result["hypothesis"] += "x"
+    with pytest.raises(worker.ProposalError, match="501 characters, maximum 500"):
+        worker._parse_response(json.dumps(result), source)
+    result["hypothesis"] = "first line\nsecond line"
+    with pytest.raises(worker.ProposalError, match="one-line hypothesis"):
+        worker._parse_response(json.dumps(result), source)
+
+
 def _git(tree, *args, **kwargs):
     return subprocess.run(["git", *args], cwd=tree, check=True, capture_output=True, text=True, **kwargs)
 

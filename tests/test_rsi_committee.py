@@ -85,6 +85,8 @@ def test_proposal_deadline_leaves_collection_time_and_requires_every_reply(monke
 
     def publish(repo, seat, resolution, stage, instructions, directory, deadline, until):
         assert deadline in instructions and "date -u" in instructions
+        assert "one line of at most 500 characters, including when abstaining" in instructions
+        assert "edits=[]" in instructions
         published.append((seat, datetime.fromisoformat(deadline), until))
         return seat
 
@@ -102,6 +104,7 @@ def test_proposal_deadline_leaves_collection_time_and_requires_every_reply(monke
     start = datetime.now(committee.timezone.utc)
     with pytest.raises(committee.Error, match="Missing or unhandled"):
         committee.propose(None, CONFIG, {"case": {"passes": False}}, [], tmp_path)
+    assert not json.loads((tmp_path / "selection.json").read_text()).get("response_received")
     end = datetime.now(committee.timezone.utc)
     assert [s for s, _, _ in published] == SEATS
     for _, deadline, until in published:

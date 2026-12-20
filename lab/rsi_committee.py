@@ -149,9 +149,11 @@ def exchange(committee, stage, packet, directory, until):
     deadline = (now + timedelta(seconds=remaining - min(10, remaining / 10))).isoformat()
     target = (now + timedelta(seconds=remaining / 2)).isoformat()
     rules = (
-        'A separate vote follows. Focus on one mechanism. If the evidence cannot support an edit, '
-        'return edits=[] with the missing measurement by the target time. '
-        'Independently propose one patch. Reply as {"hypothesis":"...", "edits":'
+        'A separate vote follows. Independently propose at most one patch for one mechanism. '
+        f'Keep hypothesis on one line of at most {worker.MAX_HYPOTHESIS_CHARS} characters, including when abstaining. '
+        'If the evidence cannot support an edit, return edits=[] by the target time '
+        'and name only the missing measurement in hypothesis. '
+        'Reply as {"hypothesis":"...", "edits":'
         '[{"path":"rust-engine/src/...", "before":"...", "after":"..."}]}.'
         if stage == "propose" else
         'Vote independently on the enclosed anonymous candidates. Rank ALL IDs best first, exactly once. '
@@ -237,6 +239,11 @@ def propose(tree, config, development, history, out):
     audit["prompt_sha256"] = sha(brief)
     write(out / "selection.json", audit)
     replies = exchange(committee, "propose", brief, out / "propose", propose_until)
+    # The target has been served once all three replies arrive. Record it
+    # before proposal validation, as the single-proposer path does. Missing
+    # replies and provider failures raise in exchange and never reach here.
+    audit["response_received"] = True
+    write(out / "selection.json", audit)
     unique = {}
     for seat in MODELS:
         result = replies[seat]
@@ -246,7 +253,6 @@ def propose(tree, config, development, history, out):
             raise Error(f"Invalid {seat} proposal: {exc}") from exc
         if patch:
             unique.setdefault(sha(patch), dict(patch=patch, hypothesis=hypothesis))
-    audit["response_received"] = True
     choices = {chr(65 + i): unique[key] for i, key in enumerate(sorted(unique))}
     audit["candidates"] = {i: sha(c["patch"]) for i, c in choices.items()}
     write(out / "selection.json", audit)

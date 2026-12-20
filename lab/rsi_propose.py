@@ -23,6 +23,7 @@ _QUOTA_PATH = "/api/machine/quotas/v1"
 _QUOTA_URLS = ("https://usage.harm.org" + _QUOTA_PATH, "http://127.0.0.1:8796" + _QUOTA_PATH)
 _PROFILES = ("codex", "codex-harm", "codex-3")
 _MAX_RESPONSE = 64 * 1024
+MAX_HYPOTHESIS_CHARS = 500
 _MAX_EVIDENCE = 32 * 1024
 _MAX_SOURCE = 600 * 1024
 _FOCUS = (
@@ -630,7 +631,7 @@ def _prompt(source: dict, development: dict, history: list, iteration: int, time
         "before string verbatim from the given source, including indentation and any needed newlines. "
         "Supply the replacement as after, using the exact same repository-relative path. "
         "Each edit refers to original source and must not overlap another edit. "
-        "Write a one-line hypothesis of at most 500 characters that names the board result addressed, "
+        f"Write a one-line hypothesis of at most {MAX_HYPOTHESIS_CHARS} characters that names the board result addressed, "
         "the mechanism and the expected measured effect. "
         "Use an empty edits array only if the evidence and the supplied source cannot identify a "
         "mechanism. In that case use the hypothesis to name the one measurement that would identify it. "
@@ -653,9 +654,11 @@ def _parse_response(response: str, source: dict[str, str]) -> tuple[str | None, 
             or not isinstance(result["edits"], list) or len(result["edits"]) > 24):
         raise ProposalError("Codex must return a hypothesis and an edits array with at most 24 edits")
     hypothesis = result["hypothesis"]
-    if (not isinstance(hypothesis, str) or len(hypothesis) > 500 or len(hypothesis.splitlines()) > 1
+    if isinstance(hypothesis, str) and len(hypothesis) > MAX_HYPOTHESIS_CHARS:
+        raise ProposalError(f"Proposal hypothesis has {len(hypothesis)} characters, maximum {MAX_HYPOTHESIS_CHARS}")
+    if (not isinstance(hypothesis, str) or len(hypothesis.splitlines()) > 1
             or "\x00" in hypothesis or (result["edits"] and not hypothesis.strip())):
-        raise ProposalError("Codex must supply a concise one-line hypothesis with its edits")
+        raise ProposalError("A proposal requires a one-line hypothesis with its edits")
     locations = {}
     for edit in result["edits"]:
         if (not isinstance(edit, dict) or set(edit) != {"path", "before", "after"}

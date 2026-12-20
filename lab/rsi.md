@@ -113,6 +113,9 @@ Example configuration fields follow.
 | carbon | Agy | gemini-4-carbon-high |
 
 1. All three receive separate Cairn requests for one independent patch each.
+   Each reply has a one-line hypothesis of at most 500 characters. This
+   limit also applies to abstentions. To abstain, return an empty edits
+   array and name the missing measurement in the hypothesis.
    They read the same temporary development brief. It contains no board files,
    private grades or campaign paths. The sessions have ordinary host access.
    Use dedicated trusted sessions and restrict their assignment to the supplied
@@ -140,9 +143,12 @@ records the last observed non-idle members and remaining time at that change.
 A timeout before ballot dispatch means no member was asked to vote.
 
 Missing or malformed replies, unavailable subscription capacity or
-session drift stop the attempt. There is no model substitution. The timer
-remains armed. For a changed session verify a fresh readiness exchange and
-replace its binding between cycles under `controller.lock`. The roster and
+session drift stop the attempt. The timer remains armed and the models
+stay fixed. The controller records the development target as served after
+receiving all three proposal objects, even if an edit or hypothesis later
+fails validation. A missing reply or provider failure during collection
+leaves the target unserved. For a changed session verify a fresh readiness
+exchange and replace its binding between cycles under `controller.lock`. The roster and
 implementation are part of the proposal policy digest. Changing them starts
 new proposer history and preserves previous measurements and evidence.
 

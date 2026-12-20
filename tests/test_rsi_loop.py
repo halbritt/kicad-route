@@ -490,6 +490,28 @@ def test_actual_invalid_response_counts_as_served(lab):
     assert a["served"] and a["status"] == "errored" and b["slot"]["ordinal"] == 1
 
 
+def test_invalid_abstention_serves_the_target_without_a_ballot(lab, monkeypatch):
+    from lab import rsi_committee
+
+    config, evaluator, _ = lab
+    roster = {s: {"agent_id": s, "execution_id": "demo"} for s in rsi_committee.MODELS}
+    config.update(balanced_targets=True, cairn_committee={"repo": "/collection", "members": roster})
+    replies = {seat: {"hypothesis": "Need a trace", "edits": []} for seat in roster}
+    replies["fable"]["hypothesis"] = "x" * 501
+    exchange = Mock(return_value=replies)
+    monkeypatch.setattr(rsi_committee, "exchange", exchange)
+    first = rsi.once(config, evaluator, rsi_committee)
+    assert first["status"] == "errored" and first["served"]
+    assert "501 characters, maximum 500" in first["reason"]
+    assert "candidates" not in first["selection"]
+    assert "patch_sha256" not in first
+    exchange.assert_called_once()
+    assert exchange.call_args.args[1] == "propose"
+    replies["fable"]["hypothesis"] = "Need a trace"
+    second = rsi.once(config, evaluator, rsi_committee)
+    assert second["status"] == "no-change" and second["slot"]["ordinal"] == 1
+
+
 def test_committee_scored_once_without_private_inputs(lab, monkeypatch):
     from lab import rsi_committee
 
