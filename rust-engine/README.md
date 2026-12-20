@@ -48,15 +48,22 @@ board that was published. Read both the process exit code and the result. Run
 `route-native --help` on the executable for options covering rules, limits, pair
 routing and length matching.
 
-The Rust bridge accepts an unfilled `gr_circle` as the board perimeter or
-as a cutout inside an unfilled `gr_rect` or four rectangular `gr_line`
-segments on Edge.Cuts. It uses the board or project maximum error and
-preserves KiCad's vertex order, winding, cutout order and polygon bounds.
-Cutouts must be strictly inside the rectangle. Both the nominal circle and
-its polygon must have bounding boxes more than 16 nm from the perimeter
-and from every other cutout box. Automatic mode falls back to `pcbnew`
-for other combinations, unsupported tolerances, sub-nanometer input
-coordinates and ambiguous rounding.
+On Edge.Cuts the Rust bridge accepts an unfilled `gr_circle` perimeter
+or a rectangle with up to 512 isolated rectangular or circular cutouts.
+Use unfilled `gr_rect` and `gr_circle` shapes. One rectangle, including
+the perimeter, may instead consist of four axis-aligned `gr_line` segments.
+Rust uses the board or project maximum error for circles and preserves
+KiCad's vertex order, winding, cutout order and polygon bounds.
+
+Cutouts must lie strictly inside the perimeter. Each cutout box must be
+more than 16 nm from the perimeter and from every other cutout box.
+Circle boxes include both the nominal circle and its polygon. Rectangular
+cutouts must be wider and taller than 16 nm. For a four-line rectangle,
+Rust requires sides longer than 0.01 mm and keeps other shape endpoints
+outside a 0.01 mm margin in at least one axis at each corner. KiCad can
+join nearby endpoints while assembling a loop. Automatic mode falls back
+to `pcbnew` for ambiguous geometry, unsupported tolerances, sub-nanometer
+coordinates and uncertain rounding.
 
 The Rust bridge also handles a single unfilled `gr_poly` on Edge.Cuts.
 The polygon must be simple, with 3 to 512 straight edges. Rust preserves

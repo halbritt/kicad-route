@@ -62,6 +62,7 @@ fn arc_points(
 
 pub(super) struct Circle {
     center: Point,
+    end: Point,
     r: i64,
 }
 
@@ -81,7 +82,7 @@ fn circle(node: &SexprNode<'_>) -> Result<Circle, FormatError> {
     if !(1..=100_000_000).contains(&r) {
         return Err(fallback());
     }
-    Ok(Circle { center, r })
+    Ok(Circle { center, end, r })
 }
 
 impl Circle {
@@ -104,7 +105,7 @@ impl Circle {
 
 pub(super) enum Primitives {
     Disk(Circle),
-    Rectangle(Bounds, Vec<Circle>),
+    Rectangle(Bounds, Vec<Bounds>, Vec<Circle>),
 }
 
 pub(super) fn primitives(root: &SexprNode<'_>) -> Result<Primitives, FormatError> {
@@ -114,7 +115,7 @@ pub(super) fn primitives(root: &SexprNode<'_>) -> Result<Primitives, FormatError
             "complex or mixed Edge.Cuts rectangle requires Python/pcbnew export",
         )
     };
-    let mut rect = None;
+    let mut rectangles = Vec::new();
     let mut lines = Vec::new();
     let mut circles = Vec::new();
     for node in root
@@ -124,31 +125,85 @@ pub(super) fn primitives(root: &SexprNode<'_>) -> Result<Primitives, FormatError
     {
         match node.head() {
             Some("gr_rect") => {
-                if rect.is_some() || !lines.is_empty() {
+                if rectangles.len() > MAX_EDGES {
                     return Err(rectangle_error());
                 }
                 let (min, max) = primitive_points(node, "start", rectangle_error)?;
                 if min[0] >= max[0] || min[1] >= max[1] {
                     return Err(rectangle_error());
                 }
-                rect = Some(Bounds { min, max });
+                rectangles.push(Bounds { min, max });
             }
-            Some("gr_line") if rect.is_none() && lines.len() < 4 => {
+            Some("gr_line") if lines.len() < 4 => {
                 lines.push(primitive_points(node, "start", fallback)?);
             }
             Some("gr_circle") if circles.len() < MAX_EDGES => circles.push(circle(node)?),
-            _ if rect.is_some() => return Err(rectangle_error()),
+            _ if !rectangles.is_empty() => return Err(rectangle_error()),
             _ => return Err(fallback()),
         }
     }
     if !lines.is_empty() {
-        rect = Some(try_rectangular_edge_cuts(&lines).ok_or_else(fallback)?);
+        let bounds = try_rectangular_edge_cuts(&lines).ok_or_else(|| {
+            if rectangles.is_empty() {
+                fallback()
+            } else {
+                rectangle_error()
+            }
+        })?;
+        // KiCad can join the last line to an unused closed shape before it
+        // closes the loop. Its endpoint search includes both the start and
+        // end of rectangles and circles (DEFAULT_CHAINING_EPSILON_MM = 0.01).
+        const CHAIN_NM: i64 = 10_000;
+        let near_corner = |p: Point| {
+            (0..2).all(|i| {
+                (p[i] - bounds.min[i])
+                    .abs()
+                    .min((p[i] - bounds.max[i]).abs())
+                    <= CHAIN_NM
+            })
+        };
+        if (0..2).any(|i| bounds.max[i] - bounds.min[i] <= CHAIN_NM)
+            || rectangles
+                .iter()
+                .any(|r| near_corner(r.min) || near_corner(r.max))
+            || circles
+                .iter()
+                .any(|c| near_corner(c.center) || near_corner(c.end))
+        {
+            return Err(fallback());
+        }
+        rectangles.push(bounds);
     }
-    match rect {
-        Some(bounds) => Ok(Primitives::Rectangle(bounds, circles)),
-        None if circles.len() == 1 => Ok(Primitives::Disk(circles.remove(0))),
-        None => Err(fallback()),
+    // File order does not identify the perimeter. A rectangle containing
+    // all other rectangles must be the only one with maximum width.
+    if let Some((i, _)) = rectangles
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, b)| b.max[0] - b.min[0])
+    {
+        let outer = rectangles.swap_remove(i);
+        if rectangles.len() + circles.len() > MAX_EDGES
+            || rectangles.iter().any(|b| {
+                (0..2).any(|j| {
+                    b.max[j] - b.min[j] <= OUTLINE_GAP_NM
+                        || b.min[j] - OUTLINE_GAP_NM <= outer.min[j]
+                        || b.max[j] + OUTLINE_GAP_NM >= outer.max[j]
+                })
+            })
+        {
+            return Err(rectangle_error());
+        }
+        Ok(Primitives::Rectangle(outer, rectangles, circles))
+    } else if circles.len() == 1 {
+        Ok(Primitives::Disk(circles.remove(0)))
+    } else {
+        Err(fallback())
     }
+}
+
+fn rectangle_ring(bounds: Bounds) -> Vec<Point> {
+    let (min, max) = (bounds.min, bounds.max);
+    vec![max, [min[0], max[1]], min, [max[0], min[1]]]
 }
 
 impl Primitives {
@@ -165,11 +220,13 @@ impl Primitives {
                 ring.rotate_left(3 * n / 4 + 2);
                 (bounds, ring, Vec::new())
             }
-            Self::Rectangle(bounds, circles) => {
+            Self::Rectangle(bounds, rectangles, circles) => {
                 // KiCad retains the explicit rectangle, even without cutouts.
-                let (min, max) = (bounds.min, bounds.max);
-                let outer = vec![max, [min[0], max[1]], min, [max[0], min[1]]];
-                (bounds, outer, cutouts(bounds, circles, max_error)?)
+                (
+                    bounds,
+                    rectangle_ring(bounds),
+                    cutouts(bounds, rectangles, circles, max_error)?,
+                )
             }
         };
         Ok((
@@ -183,24 +240,14 @@ impl Primitives {
 
 fn cutouts(
     rect: Bounds,
+    rectangles: Vec<Bounds>,
     circles: Vec<Circle>,
     max_error: Option<i64>,
 ) -> Result<Vec<Vec<Point>>, FormatError> {
-    let mut boxes = Vec::<Bounds>::with_capacity(circles.len());
-    let mut holes = Vec::with_capacity(circles.len());
-    for c in circles {
-        let (mut b, mut ring) = c.ring(max_error)?;
-        let scan = (-b.max[1], c.center[0]);
-        // Keep both the exact circle and its rounded approximation
-        // away from other edges that KiCad might split or merge.
-        for i in 0..2 {
-            b.min[i] = b.min[i].min(c.center[i] - c.r);
-            b.max[i] = b.max[i].max(c.center[i] + c.r);
-            if b.min[i] - OUTLINE_GAP_NM <= rect.min[i] || b.max[i] + OUTLINE_GAP_NM >= rect.max[i]
-            {
-                return Err(fallback());
-            }
-        }
+    let count = circles.len() + rectangles.len();
+    let mut boxes = Vec::<Bounds>::with_capacity(count);
+    let mut holes = Vec::with_capacity(count);
+    let mut add = |b: Bounds, scan: (i64, i64), mut ring: Vec<Point>| {
         if boxes.iter().any(|a| {
             (0..2).all(|i| {
                 a.min[i] <= b.max[i] + OUTLINE_GAP_NM && b.min[i] <= a.max[i] + OUTLINE_GAP_NM
@@ -217,9 +264,28 @@ fn cutouts(
             .unwrap();
         ring.rotate_left(last + 1);
         holes.push((scan, ring));
+        Ok(())
+    };
+    for b in rectangles {
+        add(b, (-b.max[1], b.min[0]), rectangle_ring(b))?;
+    }
+    for c in circles {
+        let (mut b, ring) = c.ring(max_error)?;
+        let scan = (-b.max[1], c.center[0]);
+        // Keep both the exact circle and its rounded approximation
+        // away from other edges that KiCad might split or merge.
+        for i in 0..2 {
+            b.min[i] = b.min[i].min(c.center[i] - c.r);
+            b.max[i] = b.max[i].max(c.center[i] + c.r);
+            if b.min[i] - OUTLINE_GAP_NM <= rect.min[i] || b.max[i] + OUTLINE_GAP_NM >= rect.max[i]
+            {
+                return Err(fallback());
+            }
+        }
+        add(b, scan, ring)?;
     }
     // Clipper starts contours at maximum y, breaking ties by ascending x.
-    // Tied boxes overlap in y, so their centers give the same x ordering.
+    // Tied boxes overlap in y, so any x inside each gives the same order.
     holes.sort_unstable_by_key(|(scan, _)| *scan);
     Ok(holes.into_iter().map(|(_, ring)| ring).collect())
 }

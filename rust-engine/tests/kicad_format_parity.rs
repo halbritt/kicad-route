@@ -717,6 +717,88 @@ fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
 }
 
 #[test]
+fn rectangular_cutouts_preserve_kicad_scan_order_and_winding() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    let outer = r#"(gr_rect (start 0 0) (end 40 30) (fill no) (layer "Edge.Cuts"))"#;
+    let slot = r#"(gr_rect (start 2 1) (end 6 9) (fill no) (layer "Edge.Cuts"))"#;
+    let lines = r#"
+        (gr_line (start 2 1) (end 6 1) (layer "Edge.Cuts"))
+        (gr_line (start 2 9) (end 2 1) (layer "Edge.Cuts"))
+        (gr_line (start 6 9) (end 2 9) (layer "Edge.Cuts"))
+        (gr_line (start 6 1) (end 6 9) (layer "Edge.Cuts"))"#;
+    let export = |body: &str| {
+        export_snapshot_from_bytes(
+            format!("{header}{body})").as_bytes(),
+            Some(br#"{"board":{"design_settings":{"rules":{"max_error":0.005}}}}"#),
+            None,
+            ExportOptions::default(),
+        )
+    };
+    // KiCad 10.0.9 GetBoardPolygonOutlines for two rectangles tied at y=9
+    // and a circle whose polygon ends just short of its nominal maximum.
+    let extra = r#"
+        (gr_circle (center 12 7) (end 14 7) (fill no) (layer "Edge.Cuts"))
+        (gr_rect (start 20 3) (end 28 9) (fill no) (layer "Edge.Cuts"))"#;
+    for (perimeter, first) in [
+        (outer, slot),
+        (minimal_board_header().strip_prefix(header).unwrap(), slot),
+        (outer, lines),
+    ] {
+        let input = export(&format!("{extra}{perimeter}{first}")).unwrap().input;
+        assert_eq!(input.bounds.min, [0, 0]);
+        assert_eq!(input.bounds.max, [40_000_000, 30_000_000]);
+        let outline = input.board_outline.unwrap();
+        assert_eq!(outline.polygons[0].holes.len(), 3);
+        assert_eq!(
+            sha256_hex(&serde_json::to_vec(&outline).unwrap()),
+            "1fa73b81ae2a5ce5d82306b474affa78d61154cf95cc2173077f5d424e55d316"
+        );
+    }
+    for shape in [
+        slot,
+        r#"(gr_rect (start 3 2) (end 4 3) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_rect (start 5 6) (end 10 10) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_rect (start 6 1) (end 9 8) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_rect (start 6.000016 1) (end 9 8) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_rect (start 0 10) (end 1 12) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_rect (start 41 4) (end 42 5) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_rect (start 11 1) (end 11 4) (fill no) (layer "Edge.Cuts"))"#,
+        r#"(gr_rect (start 11 1) (end 12 4) (fill yes) (layer "Edge.Cuts"))"#,
+        r#"(gr_circle (center 7 2) (end 8 2) (fill no) (layer "Edge.Cuts"))"#,
+    ] {
+        assert!(
+            matches!(
+                export(&format!("{outer}{slot}{shape}")),
+                Err(FormatError::Fallback(..))
+            ),
+            "{shape}"
+        );
+    }
+
+    // A nearby unused rectangle can be chained to the four line segments
+    // in KiCad, depending on the order. Leave the tolerance boundary to it.
+    let adjacent = |x: &str| {
+        export(&format!(
+            r#"{outer}{lines}(gr_rect (start {x} 9) (end 10 15) (fill no) (layer "Edge.Cuts"))"#
+        ))
+    };
+    for x in ["6.001", "6.009999", "6.01"] {
+        assert!(matches!(adjacent(x), Err(FormatError::Fallback(..))), "{x}");
+    }
+    assert_eq!(
+        adjacent("6.010001")
+            .unwrap()
+            .input
+            .board_outline
+            .unwrap()
+            .polygons[0]
+            .holes
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn circular_cutouts_keep_kicad_winding_order_and_rounding() {
     let header = minimal_board_header().split("(gr_line").next().unwrap();
     let rect = r#"(gr_rect (start 0 0) (end 40 30) (fill no) (layer "Edge.Cuts"))"#;
