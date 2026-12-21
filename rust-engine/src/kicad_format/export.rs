@@ -2222,9 +2222,15 @@ fn parse_pad_shape_node(
             if !geometry::union_is_connected(&pad_probe, &work)
                 .map_err(|f| FormatError::unsupported(f.reason))?
             {
-                return Err(FormatError::invalid(format!(
-                    "{label}: padstack_invalid (custom pad shape must resolve to a single polygon)"
-                )));
+                // An edge shared by two pieces can form one valid KiCad
+                // outline without satisfying our positive overlap rule.
+                // Let pcbnew distinguish that case from a split padstack.
+                return Err(FormatError::fallback(
+                    FallbackReason::UnsupportedNativeFeature,
+                    format!(
+                        "{label}: compound pad primitives need at least 1 nm of positive overlap"
+                    ),
+                ));
             }
             Ok(Shape::Union { shapes })
         }

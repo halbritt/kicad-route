@@ -350,7 +350,8 @@ def test_partial_polygon_keeps_the_one_nm_protruding_round_anchor(native_board):
     assert min(x for x, _ in polygon["vertices"]) == pad["at"][0] - 99999
 
 
-def test_valid_edge_touching_custom_copper_reports_unsupported_through_route_native(native_board, tmp_path):
+@pytest.mark.parametrize("mode", ["auto", "rust", "python"])
+def test_valid_edge_touching_custom_copper_reports_unsupported_through_route_native(native_board, tmp_path, mode):
     board = pcbnew.LoadBoard(str(native_board))
     _custom_j1(board, [(100000, -200000), (500000, -200000), (500000, 200000), (100000, 200000)],
                anchor=pcbnew.PAD_SHAPE_RECT)
@@ -361,11 +362,29 @@ def test_valid_edge_touching_custom_copper_reports_unsupported_through_route_nat
     rules.write_text(json.dumps(RULES))
     done = subprocess.run(["cargo", "run", "--locked", "--offline", "--manifest-path",
                            str(ROOT / "rust-engine/Cargo.toml"), "--", "route-native", str(native_board),
-                           str(output), "--rules", str(rules), "--operation-result", str(result)],
+                           str(output), "--rules", str(rules), "--operation-result", str(result),
+                           "--bridge-mode", mode],
                           cwd=ROOT, capture_output=True, text=True, timeout=60)
     assert done.returncode == 2 and not output.exists()
     failure = json.loads(result.read_text())
     assert failure["status"] == "unsupported" and "positive overlap" in failure["reason"]
+
+
+def test_native_disjoint_custom_pad_remains_invalid_in_auto_mode(native_board, tmp_path):
+    board = pcbnew.LoadBoard(str(native_board))
+    _custom_j1(board, [(400000, 0), (800000, 0), (800000, 300000), (400000, 300000)])
+    save(native_board, board)
+    output, result = tmp_path / "out.kicad_pcb", tmp_path / "operation.json"
+    done = subprocess.run(
+        ["cargo", "run", "--locked", "--offline", "--manifest-path",
+         str(ROOT / "rust-engine/Cargo.toml"), "--", "route-native", str(native_board),
+         str(output), "--operation-result", str(result)],
+        cwd=ROOT, capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == 2 and not output.exists()
+    failure = json.loads(result.read_text())
+    assert failure["status"] == "invalid"
+    assert "padstack_invalid" in failure["reason"] and "2 outlines" in failure["reason"]
 
 
 def _filled_custom_circle(pad, layer, x, y, radius):
