@@ -326,10 +326,23 @@ fn cutouts(
 
 const MAX_EDGES: usize = 512;
 const CHAIN_NM: i64 = 10_000;
+mod joined;
+
 pub(super) struct Rounded {
-    outer: Contour,
-    holes: Vec<Contour>,
+    geometry: Perimeter,
     curves: Vec<OutlineCurve>,
+}
+
+enum Perimeter {
+    Aligned(Contour, Vec<Contour>),
+    Joined(Box<joined::Joined>),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Piece {
+    start: Point,
+    end: Point,
+    mid: Option<Point>,
 }
 
 struct Contour {
@@ -353,8 +366,8 @@ fn ordered(a: Point, b: Point) -> (Point, Point) {
 // midpoint distinguishes a circular arc from a straight line.
 type Edges = BTreeMap<(Point, Point), Option<Point>>;
 
-fn read_edges(root: &SexprNode<'_>) -> Result<Edges, FormatError> {
-    let mut edges = Edges::new();
+fn read_edges(root: &SexprNode<'_>) -> Result<Vec<Piece>, FormatError> {
+    let mut pieces = Vec::new();
     for n in root
         .children()
         .iter()
@@ -387,11 +400,14 @@ fn read_edges(root: &SexprNode<'_>) -> Result<Edges, FormatError> {
         }
 
         let point = |tag| primitive_point(n.find_child(tag).ok_or_else(fallback)?, fallback);
-        let (a, b) = ordered(point("start")?, point("end")?);
-        if a == b
-            || a.into_iter()
-                .chain(b)
-                .any(|v| v % 100 != 0 || !(0..=500_000_000).contains(&v))
+        let start = point("start")?;
+        let end = point("end")?;
+        if start == end
+            || pieces.len() == MAX_EDGES
+            || start
+                .into_iter()
+                .chain(end)
+                .any(|v| !(-500_000_000..=500_000_000).contains(&v))
         {
             return Err(fallback());
         }
@@ -402,14 +418,12 @@ fn read_edges(root: &SexprNode<'_>) -> Result<Edges, FormatError> {
         } else {
             None
         };
-        if edges.len() == MAX_EDGES || edges.insert((a, b), mid).is_some() {
-            return Err(fallback());
-        }
+        pieces.push(Piece { start, end, mid });
     }
-    if edges.values().all(Option::is_none) {
+    if pieces.iter().all(|p| p.mid.is_none()) {
         return Err(fallback());
     }
-    Ok(edges)
+    Ok(pieces)
 }
 
 struct Midpoints {
@@ -552,7 +566,30 @@ fn trace_contour(
 }
 
 pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
-    let edges = read_edges(root)?;
+    let pieces = read_edges(root)?;
+    let mut edges = Edges::new();
+    for p in &pieces {
+        if edges.insert(ordered(p.start, p.end), p.mid).is_some() {
+            return Err(fallback());
+        }
+    }
+    let mut curves: Vec<_> = edges
+        .iter()
+        .filter_map(|(&(start, end), &mid)| mid.map(|mid| OutlineCurve::Arc { start, mid, end }))
+        .collect();
+    curves.sort_unstable();
+    if pieces.iter().any(|p| {
+        p.start
+            .into_iter()
+            .chain(p.end)
+            .any(|v| v < 0 || v % 100 != 0)
+    }) {
+        let shape = joined::Joined::parse(&pieces)?;
+        return Ok(Rounded {
+            geometry: Perimeter::Joined(Box::new(shape)),
+            curves,
+        });
+    }
     let mut neighbors: BTreeMap<Point, Vec<Point>> = BTreeMap::new();
     for &(a, b) in edges.keys() {
         neighbors.entry(a).or_default().push(b);
@@ -597,14 +634,8 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
         }
         contours.sort_unstable_by_key(|c| (-c.bounds.max[1], c.bounds.min[0]));
     }
-    let mut curves: Vec<_> = edges
-        .into_iter()
-        .filter_map(|((start, end), mid)| mid.map(|mid| OutlineCurve::Arc { start, mid, end }))
-        .collect();
-    curves.sort_unstable();
     Ok(Rounded {
-        outer,
-        holes: contours,
+        geometry: Perimeter::Aligned(outer, contours),
         curves,
     })
 }
@@ -673,15 +704,23 @@ impl Rounded {
         self,
         max_error: Option<i64>,
     ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
-        let bounds = self.outer.bounds;
-        let mut outer = self.outer.ring(max_error)?;
-        // The top horizontal line is first. KiCad starts the simplified
-        // contour immediately after its right endpoint.
-        outer.rotate_left(2);
-        let mut holes = Vec::with_capacity(self.holes.len());
-        for hole in self.holes {
-            holes.push(hole_ring(hole.ring(max_error)?));
-        }
+        let (bounds, outer, holes) = match self.geometry {
+            Perimeter::Aligned(outside, windows) => {
+                let bounds = outside.bounds;
+                let mut outer = outside.ring(max_error)?;
+                // KiCad starts after the first horizontal line.
+                outer.rotate_left(2);
+                let mut holes = Vec::with_capacity(windows.len());
+                for hole in windows {
+                    holes.push(hole_ring(hole.ring(max_error)?));
+                }
+                (bounds, outer, holes)
+            }
+            Perimeter::Joined(shape) => {
+                let (bounds, outer) = shape.polygon(max_error)?;
+                (bounds, outer, Vec::new())
+            }
+        };
         Ok((
             bounds,
             Some(BoardOutline {

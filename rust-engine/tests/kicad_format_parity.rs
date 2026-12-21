@@ -767,6 +767,149 @@ fn semicircular_slots_round_absolute_axis_ties_before_centering() {
     }
 }
 
+fn signed_rounded_board(variant: u8) -> String {
+    let mut parts = [
+        "gr_line (start -10 -4) (end 6 -4)",
+        "gr_arc (start 6.000001 -4.000001) (mid 7.414214 -3.414214) (end 8 -2)",
+        "gr_line (start 8 -2) (end 8 14)",
+        "gr_arc (start 8 14) (mid 7.414214 15.414214) (end 6.000001 15.999999)",
+        "gr_line (start 6 16) (end -10 16)",
+        "gr_arc (start -10 16) (mid -11.414214 15.414214) (end -11.999999 14.000001)",
+        "gr_line (start -12 14) (end -12 -2)",
+        "gr_arc (start -12 -2) (mid -11.414214 -3.414214) (end -10 -4)",
+    ];
+    match variant {
+        0 => (),
+        1 => parts[0] = "gr_line (start 6 -4) (end -10 -4)",
+        2 => parts.rotate_left(1),
+        3 => parts.rotate_right(1),
+        4 => parts[7] = "gr_arc (start -10 -4) (mid -11.414214 -3.414214) (end -12 -2)",
+        5 => parts[1] = "gr_arc (start 6.000002 -4.000001) (mid 7.414214 -3.414214) (end 8 -2)",
+        6 => parts[3] = "gr_arc (start 8 14) (mid 7.414214 15.414218) (end 6.000001 15.999999)",
+        7 => parts[6] = "gr_line (start -12 14.000001) (end -12 -2)",
+        8 => parts[5] = parts[3],
+        9 | 10 => {
+            // The nominal quarter turn is just on a side-count boundary.
+            parts[7] =
+                "gr_arc (start -12.000001 -2.000001) (mid -11.414214 -3.414214) (end -10 -4)";
+            if variant == 9 {
+                parts[0] = "gr_line (start 6 -4) (end -10 -4)";
+            } else {
+                parts.rotate_right(1);
+            }
+        }
+        _ => unreachable!(),
+    }
+    let mut board = minimal_board_header()
+        .split("(gr_line")
+        .next()
+        .unwrap()
+        .to_owned();
+    for (i, drawing) in parts.iter().enumerate() {
+        board.push_str(&format!(r#"({drawing} (stroke (width 0.05) (type solid)) (layer "Edge.Cuts") (uuid "11000000-0000-4000-8000-{i:012}"))"#));
+    }
+    board.push(')');
+    board
+}
+
+#[test]
+fn signed_arc_joins_match_kicad_in_both_traversal_directions() {
+    // KiCad 10.0.9 GetBoardPolygonOutlines. Both the seed and the first
+    // line direction can change which endpoints move before interpolation.
+    for (variant, error, vertices, expected) in [
+        (
+            0,
+            "0.005",
+            52,
+            "f6b97a73992712a3454299f27420f43b94a69d2685ceb54831615a96de266b60",
+        ),
+        (
+            1,
+            "0.005",
+            52,
+            "0ce93366390149b5ff69b6418b87578a847602a573e625dc79e8807aa9eba197",
+        ),
+        (
+            2,
+            "0.005",
+            52,
+            "db92645c420643c0290f2debfa7011a50e9fc631b34be548b62bcacb12b930ad",
+        ),
+        (
+            3,
+            "0.005",
+            52,
+            "f6b97a73992712a3454299f27420f43b94a69d2685ceb54831615a96de266b60",
+        ),
+        (
+            0,
+            "0.01",
+            40,
+            "83a9b5ab2a6a19686dec04ed08231267eecba72f775c7dcc2f370ffb349894b1",
+        ),
+        (
+            1,
+            "0.01",
+            40,
+            "f3260bfa89deb8ca9a290803afcff09210d7d2a862690200f2b0e3325555f8c4",
+        ),
+        (
+            2,
+            "0.01",
+            40,
+            "cd30096549e09383b07a593627b1d6b41e449554626fa83ec58473709af92edb",
+        ),
+        (
+            3,
+            "0.01",
+            40,
+            "83a9b5ab2a6a19686dec04ed08231267eecba72f775c7dcc2f370ffb349894b1",
+        ),
+    ] {
+        let project =
+            format!(r#"{{"board":{{"design_settings":{{"rules":{{"max_error":{error}}}}}}}}}"#);
+        let snapshot = export_snapshot_from_bytes(
+            signed_rounded_board(variant).as_bytes(),
+            Some(project.as_bytes()),
+            None,
+            ExportOptions::default(),
+        )
+        .unwrap();
+        let outline = snapshot.input.board_outline.unwrap();
+        let ring = &outline.polygons[0].outer;
+        assert_eq!(ring.len(), vertices);
+        assert_eq!(sha256_hex(&serde_json::to_vec(ring).unwrap()), expected);
+        // Clearance uses the original source curve, including its 1 nm offset.
+        assert_eq!(outline.curves.len(), 4);
+        assert!(outline.curves.contains(&OutlineCurve::Arc {
+            start: [6_000_001, -4_000_001],
+            mid: [7_414_214, -3_414_214],
+            end: [8_000_000, -2_000_000],
+        }));
+    }
+}
+
+#[test]
+fn ambiguous_signed_joins_defer_to_the_native_reader() {
+    let pro = br#"{"board":{"design_settings":{"rules":{"max_error":0.005}}}}"#;
+    // A reversed arc, a larger gap, a displaced midpoint, unequal corner
+    // offsets, a duplicate and ambiguous side counts need the native reader.
+    for variant in 4..=10 {
+        assert!(
+            matches!(
+                export_snapshot_from_bytes(
+                    signed_rounded_board(variant).as_bytes(),
+                    Some(pro),
+                    None,
+                    ExportOptions::default()
+                ),
+                Err(FormatError::Fallback(..))
+            ),
+            "unexpected export for variant {variant}"
+        );
+    }
+}
+
 #[test]
 fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
     let header = minimal_board_header().split("(gr_line").next().unwrap();
