@@ -1,8 +1,8 @@
 //! KiCad outlines for circles, rectangles and orthogonal loops with
-//! tangent quarter circles. Unknown geometry and ambiguous rounding go
-//! back to pcbnew.
+//! tangent quarter circles and semicircular slots. Leave unknown geometry
+//! and ambiguous rounding to pcbnew.
 use super::*;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
 
 fn fallback() -> FormatError {
     FormatError::fallback(
@@ -26,6 +26,8 @@ fn arc_points(
     max_error: Option<i64>,
     half_angle: f64,
     center: Point,
+    from: Point,
+    to: Point,
 ) -> Result<Vec<Point>, FormatError> {
     let error = max_error
         .filter(|&e| (1_000..=50_000).contains(&e) && 20 * e <= r)
@@ -37,25 +39,26 @@ fn arc_points(
     (0..n)
         .map(|k| {
             let i = 2 * k + 1;
-            if half_angle == PI {
-                // KiCad uses exact sine/cosine on the axes and rounds
-                // the absolute coordinate, including half-nanometer ties.
-                let [x, y] = center;
-                if 2 * i == n {
-                    return Ok([x, (y as f64 + radius).round() as i64]);
-                }
-                if i == n {
-                    return Ok([(x as f64 - radius).round() as i64, y]);
-                }
-                if 2 * i == 3 * n {
-                    return Ok([x, (y as f64 - radius).round() as i64]);
-                }
+            // KiCad uses exact sine/cosine on the axes and rounds
+            // the absolute coordinate, including half-nanometer ties.
+            let axis = if half_angle == FRAC_PI_2 && i == n || half_angle == PI && 2 * i == n {
+                Some(to)
+            } else if half_angle == PI && i == n {
+                Some(from.map(|v| -v))
+            } else if half_angle == PI && 2 * i == 3 * n {
+                Some(to.map(|v| -v))
+            } else {
+                None
+            };
+            if let Some(dir) = axis {
+                return Ok(std::array::from_fn(|j| {
+                    (center[j] as f64 + dir[j] as f64 * radius).round() as i64
+                }));
             }
             let (sin, cos) = (i as f64 * step).sin_cos();
-            Ok([
-                center[0] + round(radius * cos)?,
-                center[1] + round(radius * sin)?,
-            ])
+            let x = round(radius * cos)?;
+            let y = round(radius * sin)?;
+            Ok(std::array::from_fn(|j| center[j] + from[j] * x + to[j] * y))
         })
         .collect()
 }
@@ -87,7 +90,7 @@ fn circle(node: &SexprNode<'_>) -> Result<Circle, FormatError> {
 
 impl Circle {
     fn ring(&self, max_error: Option<i64>) -> Result<(Bounds, Vec<Point>), FormatError> {
-        let mut ring = arc_points(self.r, max_error, PI, self.center)?;
+        let mut ring = arc_points(self.r, max_error, PI, self.center, [1, 0], [0, 1])?;
         // KiCad starts the full turn on the positive x-axis, regardless
         // of which point on the circle supplied the radius.
         ring.insert(0, [self.center[0] + self.r, self.center[1]]);
@@ -105,6 +108,7 @@ impl Circle {
 
 pub(super) enum Primitives {
     Disk(Circle),
+    Separate(Vec<Bounds>),
     Rectangle(Bounds, Vec<Bounds>, Vec<Circle>),
 }
 
@@ -153,7 +157,6 @@ pub(super) fn primitives(root: &SexprNode<'_>) -> Result<Primitives, FormatError
         // KiCad can join the last line to an unused closed shape before it
         // closes the loop. Its endpoint search includes both the start and
         // end of rectangles and circles (DEFAULT_CHAINING_EPSILON_MM = 0.01).
-        const CHAIN_NM: i64 = 10_000;
         let near_corner = |p: Point| {
             (0..2).all(|i| {
                 (p[i] - bounds.min[i])
@@ -173,6 +176,18 @@ pub(super) fn primitives(root: &SexprNode<'_>) -> Result<Primitives, FormatError
             return Err(fallback());
         }
         rectangles.push(bounds);
+    }
+    // Disjoint, closed rectangles are separate islands of material.
+    // Keep nesting, mixed drawings and near contacts on their own paths.
+    if lines.is_empty()
+        && circles.is_empty()
+        && (2..=MAX_EDGES).contains(&rectangles.len())
+        && rectangles.iter().enumerate().all(|(i, a)| {
+            (0..2).all(|k| a.max[k] - a.min[k] > OUTLINE_GAP_NM)
+                && rectangles[..i].iter().all(|b| apart(a, b, OUTLINE_GAP_NM))
+        })
+    {
+        return Ok(Primitives::Separate(rectangles));
     }
     // File order does not identify the perimeter. A rectangle containing
     // all other rectangles must be the only one with maximum width.
@@ -201,6 +216,10 @@ pub(super) fn primitives(root: &SexprNode<'_>) -> Result<Primitives, FormatError
     }
 }
 
+fn apart(a: &Bounds, b: &Bounds, gap: i64) -> bool {
+    (0..2).any(|k| a.min[k] > b.max[k] + gap || b.min[k] > a.max[k] + gap)
+}
+
 fn rectangle_ring(bounds: Bounds) -> Vec<Point> {
     let (min, max) = (bounds.min, bounds.max);
     vec![max, [min[0], max[1]], min, [max[0], min[1]]]
@@ -215,37 +234,53 @@ impl Primitives {
             center: c.center,
             radius_nm: c.r,
         };
-        let mut curves: Vec<_> = match &self {
-            Self::Disk(c) => vec![curve(c)],
-            Self::Rectangle(_, _, circles) => circles.iter().map(curve).collect(),
-        };
-        curves.sort_unstable();
-        let (bounds, outer, holes) = match self {
+        let single = |outer, holes| vec![OutlinePolygon { outer, holes }];
+        let (bounds, polygons, mut curves) = match self {
+            Self::Separate(mut parts) => {
+                // Clipper scans the largest y first, left to right on ties.
+                parts.sort_unstable_by_key(|b| (-b.max[1], b.min[0]));
+                let mut bounds = parts[0];
+                let mut polygons = Vec::with_capacity(parts.len());
+                for part in parts {
+                    for i in 0..2 {
+                        bounds.min[i] = bounds.min[i].min(part.min[i]);
+                        bounds.max[i] = bounds.max[i].max(part.max[i]);
+                    }
+                    polygons.push(OutlinePolygon {
+                        outer: rectangle_ring(part),
+                        holes: Vec::new(),
+                    });
+                }
+                (bounds, polygons, Vec::new())
+            }
             Self::Disk(c) => {
                 let (bounds, mut ring) = c.ring(max_error)?;
                 // The full disk starts just after the rightmost vertex
                 // at minimum y. The extra vertex is on the positive x-axis.
                 let n = ring.len() - 1;
                 ring.rotate_left(3 * n / 4 + 2);
-                (bounds, ring, Vec::new())
+                (bounds, single(ring, Vec::new()), vec![curve(&c)])
             }
             Self::Rectangle(bounds, rectangles, circles) => {
-                // KiCad retains the explicit rectangle, even without cutouts.
-                (
-                    bounds,
-                    rectangle_ring(bounds),
-                    cutouts(bounds, rectangles, circles, max_error)?,
-                )
+                let curves = circles.iter().map(curve).collect();
+                let holes = cutouts(bounds, rectangles, circles, max_error)?;
+                (bounds, single(rectangle_ring(bounds), holes), curves)
             }
         };
-        Ok((
-            bounds,
-            Some(BoardOutline {
-                curves,
-                polygons: vec![OutlinePolygon { outer, holes }],
-            }),
-        ))
+        curves.sort_unstable();
+        Ok((bounds, Some(BoardOutline { curves, polygons })))
     }
+}
+
+fn hole_ring(mut ring: Vec<Point>) -> Vec<Point> {
+    // A hole winds clockwise and closes at the leftmost vertex
+    // on the final scan line, including horizontal spans.
+    ring.reverse();
+    let last = (0..ring.len())
+        .min_by_key(|&i| (ring[i][1], ring[i][0]))
+        .unwrap();
+    ring.rotate_left(last + 1);
+    ring
 }
 
 fn cutouts(
@@ -257,23 +292,12 @@ fn cutouts(
     let count = circles.len() + rectangles.len();
     let mut boxes = Vec::<Bounds>::with_capacity(count);
     let mut holes = Vec::with_capacity(count);
-    let mut add = |b: Bounds, scan: (i64, i64), mut ring: Vec<Point>| {
-        if boxes.iter().any(|a| {
-            (0..2).all(|i| {
-                a.min[i] <= b.max[i] + OUTLINE_GAP_NM && b.min[i] <= a.max[i] + OUTLINE_GAP_NM
-            })
-        }) {
+    let mut add = |b: Bounds, scan: (i64, i64), ring: Vec<Point>| {
+        if boxes.iter().any(|a| !apart(a, &b, OUTLINE_GAP_NM)) {
             return Err(fallback());
         }
         boxes.push(b);
-        // A hole winds clockwise and closes at the leftmost vertex
-        // on the final scan line, including horizontal spans.
-        ring.reverse();
-        let last = (0..ring.len())
-            .min_by_key(|&i| (ring[i][1], ring[i][0]))
-            .unwrap();
-        ring.rotate_left(last + 1);
-        holes.push((scan, ring));
+        holes.push((scan, hole_ring(ring)));
         Ok(())
     };
     for b in rectangles {
@@ -301,28 +325,36 @@ fn cutouts(
 }
 
 const MAX_EDGES: usize = 512;
+const CHAIN_NM: i64 = 10_000;
 pub(super) struct Rounded {
-    bounds: Bounds,
-    sections: Vec<(Point, Option<Quarter>)>,
+    outer: Contour,
+    holes: Vec<Contour>,
     curves: Vec<OutlineCurve>,
 }
 
-struct Quarter {
+struct Contour {
+    bounds: Bounds,
+    sections: Vec<(Point, Option<Turn>)>,
+}
+
+struct Turn {
     center: Point,
     radius: i64,
     from: Point,
     to: Point,
+    half_angle: f64,
 }
 
 fn ordered(a: Point, b: Point) -> (Point, Point) {
     (a.min(b), a.max(b))
 }
 
-pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
-    let mut lines = BTreeSet::new();
-    let mut arcs = BTreeMap::new();
-    let mut min = [i64::MAX; 2];
-    let mut max = [i64::MIN; 2];
+// Each edge is identified by its unordered endpoints. A present
+// midpoint distinguishes a circular arc from a straight line.
+type Edges = BTreeMap<(Point, Point), Option<Point>>;
+
+fn read_edges(root: &SexprNode<'_>) -> Result<Edges, FormatError> {
+    let mut edges = Edges::new();
     for n in root
         .children()
         .iter()
@@ -353,78 +385,70 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
                 return Err(fallback());
             }
         }
-        let pair = |tag| {
-            let p = n
-                .find_child(tag)
-                .filter(|v| v.children().len() == 2)
-                .ok_or_else(fallback)?;
-            parse_xy_pair(p).map_err(|_| fallback())
-        };
-        let (a, b) = ordered(pair("start")?, pair("end")?);
-        for p in [a, b] {
-            for j in 0..2 {
-                if p[j] % 100 != 0 || !(0..=500_000_000).contains(&p[j]) {
-                    return Err(fallback());
-                }
-                min[j] = min[j].min(p[j]);
-                max[j] = max[j].max(p[j]);
-            }
+
+        let point = |tag| primitive_point(n.find_child(tag).ok_or_else(fallback)?, fallback);
+        let (a, b) = ordered(point("start")?, point("end")?);
+        if a == b
+            || a.into_iter()
+                .chain(b)
+                .any(|v| v % 100 != 0 || !(0..=500_000_000).contains(&v))
+        {
+            return Err(fallback());
         }
-        if is_arc {
-            if arcs.len() == MAX_EDGES || arcs.insert((a, b), pair("mid")?).is_some() {
+        let mid = if is_arc {
+            Some(point("mid")?)
+        } else if seen.contains("mid") {
+            return Err(fallback());
+        } else {
+            None
+        };
+        if edges.len() == MAX_EDGES || edges.insert((a, b), mid).is_some() {
+            return Err(fallback());
+        }
+    }
+    if edges.values().all(Option::is_none) {
+        return Err(fallback());
+    }
+    Ok(edges)
+}
+
+struct Midpoints {
+    rounded: bool,
+    truncated: bool,
+}
+
+impl Midpoints {
+    fn turn(
+        &mut self,
+        a: Point,
+        b: Point,
+        mid: Point,
+        enter: Point,
+        exit: Point,
+    ) -> Result<Turn, FormatError> {
+        if enter == exit.map(|v| -v) {
+            // A semicircle must turn into a slot. Its extreme point
+            // must be the exact midpoint on the incoming tangent.
+            let center: Point = std::array::from_fn(|i| (a[i] + b[i]) / 2);
+            let from = [-enter[1], enter[0]];
+            let radius = (a[0] - center[0]) * from[0] + (a[1] - center[1]) * from[1];
+            if !(100_000..=20_000_000).contains(&radius)
+                || (0..2).any(|i| {
+                    a[i] != center[i] + from[i] * radius || mid[i] != center[i] + enter[i] * radius
+                })
+            {
                 return Err(fallback());
             }
-        } else if seen.contains("mid") || lines.len() == MAX_EDGES || !lines.insert((a, b)) {
-            return Err(fallback());
-        }
-    }
-    if arcs.is_empty() || arcs.len() + lines.len() > MAX_EDGES {
-        return Err(fallback());
-    }
-
-    // KiCad records individual drawings in arbitrary order and direction.
-    // Follow exactly one loop clockwise from its upper-left tangent.
-    let mut neighbors: BTreeMap<Point, Vec<Point>> = BTreeMap::new();
-    for &(a, b) in lines.iter().chain(arcs.keys()) {
-        if a == b {
-            return Err(fallback());
-        }
-        neighbors.entry(a).or_default().push(b);
-        neighbors.entry(b).or_default().push(a);
-    }
-    if neighbors.values().any(|v| v.len() != 2 || v[0] == v[1]) {
-        return Err(fallback());
-    }
-    let start = *neighbors
-        .keys()
-        .min_by_key(|p| (p[1], p[0]))
-        .ok_or_else(fallback)?;
-    let mut a = start;
-    let mut b = *neighbors[&start]
-        .iter()
-        .find(|p| p[1] == a[1] && p[0] > a[0])
-        .ok_or_else(fallback)?;
-    let mut sections = Vec::with_capacity(neighbors.len());
-    let mut rounded = true;
-    let mut truncated = true;
-    for _ in 0..neighbors.len() {
-        let other = |p, from| {
-            let pair = &neighbors[&p];
-            if pair[0] == from {
-                pair[1]
-            } else {
-                pair[0]
-            }
-        };
-        let next = other(b, a);
-        let turn = if let Some(&mid) = arcs.get(&ordered(a, b)) {
-            // The preceding and following lines fix the two radial unit
-            // vectors, including for an inside (concave) quarter circle.
-            let enter = direction(other(a, b), a)?;
-            let exit = direction(b, next)?;
+            Ok(Turn {
+                center,
+                radius,
+                from,
+                to: enter,
+                half_angle: FRAC_PI_2,
+            })
+        } else {
             let radius = (a[0] - b[0]).abs();
             if !(100_000..=20_000_000).contains(&radius)
-                || min.iter().any(|v| *v < radius)
                 || enter[0] * exit[0] + enter[1] * exit[1] != 0
             {
                 return Err(fallback());
@@ -433,29 +457,76 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
             if (0..2).any(|i| b[i] != center[i] + enter[i] * radius) {
                 return Err(fallback());
             }
-            // A board must consistently round or truncate the absolute
-            // midpoint. A 0.7 nm maximum error per axis keeps the radial
-            // error inside KiCad's 1 nm centre snap tolerance.
+            // Use the same midpoint convention for every quarter arc.
+            // A 0.7 nm maximum error per axis keeps the radial error
+            // inside KiCad's 1 nm centre snap tolerance.
             let d = radius as f64 * FRAC_1_SQRT_2;
-            truncated &= (0.3..=0.7).contains(&d.fract());
+            self.truncated &= (0.3..=0.7).contains(&d.fract());
             for i in 0..2 {
                 let part = (enter[i] - exit[i]) as f64 * d;
-                rounded &= mid[i] == center[i] + part.round() as i64;
-                truncated &= mid[i] == center[i] + part.floor() as i64;
+                self.rounded &= mid[i] == center[i] + part.round() as i64;
+                self.truncated &= mid[i] == center[i] + part.floor() as i64;
             }
-            if !(rounded || truncated) {
+            if !(self.rounded || self.truncated) {
                 return Err(fallback());
             }
-            Some(Quarter {
+            Ok(Turn {
                 center,
                 radius,
                 from: exit.map(|v| -v),
                 to: enter,
+                half_angle: FRAC_PI_4,
             })
+        }
+    }
+}
+
+fn trace_contour(
+    start: Point,
+    remaining: &mut BTreeSet<Point>,
+    neighbors: &BTreeMap<Point, Vec<Point>>,
+    edges: &Edges,
+    midpoints: &mut Midpoints,
+) -> Result<Contour, FormatError> {
+    // Every vertex has exactly two incident edges.
+    let other = |p, from| {
+        let pair = &neighbors[&p];
+        if pair[0] == from {
+            pair[1]
+        } else {
+            pair[0]
+        }
+    };
+    let mut min = start;
+    let mut max = start;
+    let mut a = start;
+    let mut b = *neighbors[&start]
+        .iter()
+        .find(|p| p[1] == a[1] && p[0] > a[0])
+        .ok_or_else(fallback)?;
+    let mut sections = Vec::new();
+    loop {
+        if !remaining.remove(&a) {
+            return Err(fallback());
+        }
+        for j in 0..2 {
+            min[j] = min[j].min(a[j]);
+            max[j] = max[j].max(a[j]);
+        }
+        let next = other(b, a);
+        let turn = if let Some(mid) = edges[&ordered(a, b)] {
+            // Tangent unit vectors from the adjoining lines fix the
+            // center and orientation, even for concave corners.
+            if edges[&ordered(other(a, b), a)].is_some() || edges[&ordered(b, next)].is_some() {
+                return Err(fallback());
+            }
+            let enter = direction(other(a, b), a)?;
+            let exit = direction(b, next)?;
+            Some(midpoints.turn(a, b, mid, enter, exit)?)
         } else {
             let dir = direction(a, b)?;
             // Collinear edges can be simplified away by KiCad.
-            if lines.contains(&ordered(b, next)) && direction(b, next)?[0].abs() == dir[0].abs() {
+            if edges[&ordered(b, next)].is_none() && direction(b, next)?[0].abs() == dir[0].abs() {
                 return Err(fallback());
             }
             None
@@ -467,17 +538,73 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
             break;
         }
     }
-    if sections.len() != neighbors.len() {
+    if sections.iter().any(|(_, q)| {
+        q.as_ref()
+            .is_some_and(|q| min.iter().any(|&v| v < q.radius))
+    }) {
         return Err(fallback());
     }
-    let mut curves: Vec<_> = arcs
+
+    Ok(Contour {
+        bounds: Bounds { min, max },
+        sections,
+    })
+}
+
+pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
+    let edges = read_edges(root)?;
+    let mut neighbors: BTreeMap<Point, Vec<Point>> = BTreeMap::new();
+    for &(a, b) in edges.keys() {
+        neighbors.entry(a).or_default().push(b);
+        neighbors.entry(b).or_default().push(a);
+    }
+    if neighbors.values().any(|v| v.len() != 2) {
+        return Err(fallback());
+    }
+    // KiCad records individual drawings in arbitrary order and direction.
+    // Follow each loop clockwise from its upper-left tangent.
+    let mut remaining: BTreeSet<_> = neighbors.keys().copied().collect();
+    let mut midpoints = Midpoints {
+        rounded: true,
+        truncated: true,
+    };
+    let mut contours = Vec::new();
+    while let Some(&start) = remaining.iter().min_by_key(|p| (p[1], p[0])) {
+        contours.push(trace_contour(
+            start,
+            &mut remaining,
+            &neighbors,
+            &edges,
+            &mut midpoints,
+        )?);
+    }
+    // Restrict multiple loops to rounded rectangles. Keep every window
+    // inside the part of the perimeter clear of all four corner arcs.
+    let mut contours = contours.into_iter();
+    let outer = contours.next().ok_or_else(fallback)?;
+    let mut contours: Vec<_> = contours.collect();
+    if !contours.is_empty() {
+        let inset = outer.corner_inset()? + CHAIN_NM;
+        for (i, hole) in contours.iter().enumerate() {
+            hole.corner_inset()?;
+            let b = &hole.bounds;
+            if (0..2).any(|k| {
+                b.min[k] <= outer.bounds.min[k] + inset || b.max[k] >= outer.bounds.max[k] - inset
+            }) || contours[..i].iter().any(|c| !apart(b, &c.bounds, CHAIN_NM))
+            {
+                return Err(fallback());
+            }
+        }
+        contours.sort_unstable_by_key(|c| (-c.bounds.max[1], c.bounds.min[0]));
+    }
+    let mut curves: Vec<_> = edges
         .into_iter()
-        .map(|((start, end), mid)| OutlineCurve::Arc { start, mid, end })
+        .filter_map(|((start, end), mid)| mid.map(|mid| OutlineCurve::Arc { start, mid, end }))
         .collect();
     curves.sort_unstable();
     Ok(Rounded {
-        bounds: Bounds { min, max },
-        sections,
+        outer,
+        holes: contours,
         curves,
     })
 }
@@ -490,39 +617,76 @@ fn direction(a: Point, b: Point) -> Result<Point, FormatError> {
     Ok(d.map(i64::signum))
 }
 
+impl Contour {
+    fn corner_inset(&self) -> Result<i64, FormatError> {
+        let mut inset = 0;
+        if self.sections.len() != 8 {
+            return Err(fallback());
+        }
+        for (i, (_, q)) in self.sections.iter().enumerate() {
+            match q {
+                None if i % 2 == 0 => {}
+                Some(q)
+                    if i % 2 == 1
+                        && q.half_angle == FRAC_PI_4
+                        && q.from[0] * q.to[1] - q.from[1] * q.to[0] == 1 =>
+                {
+                    inset = inset.max(q.radius);
+                }
+                _ => return Err(fallback()),
+            }
+        }
+        Ok(inset)
+    }
+
+    fn ring(self, max_error: Option<i64>) -> Result<Vec<Point>, FormatError> {
+        let mut ring = Vec::with_capacity(self.sections.len());
+        for (point, turn) in self.sections {
+            ring.push(point);
+            if let Some(q) = turn {
+                ring.extend(arc_points(
+                    q.radius,
+                    max_error,
+                    q.half_angle,
+                    q.center,
+                    q.from,
+                    q.to,
+                )?);
+            }
+            if ring.len() > 4096 {
+                return Err(fallback());
+            }
+        }
+        if !stable_outline_ring(&ring)
+            || ring
+                .iter()
+                .any(|p| (0..2).any(|j| p[j] < self.bounds.min[j] || p[j] > self.bounds.max[j]))
+        {
+            return Err(fallback());
+        }
+        Ok(ring)
+    }
+}
+
 impl Rounded {
     pub(super) fn outline(
         self,
         max_error: Option<i64>,
     ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
-        let mut outer = Vec::with_capacity(self.sections.len());
-        for (point, turn) in self.sections {
-            outer.push(point);
-            if let Some(q) = turn {
-                for [x, y] in arc_points(q.radius, max_error, FRAC_PI_4, [0, 0])? {
-                    outer.push(std::array::from_fn(|i| {
-                        q.center[i] + q.from[i] * x + q.to[i] * y
-                    }));
-                }
-            }
-            if outer.len() > 4096 {
-                return Err(fallback());
-            }
-        }
-        if !geometry::is_valid_simple_ring(&outer) {
-            return Err(fallback());
-        }
+        let bounds = self.outer.bounds;
+        let mut outer = self.outer.ring(max_error)?;
         // The top horizontal line is first. KiCad starts the simplified
         // contour immediately after its right endpoint.
         outer.rotate_left(2);
+        let mut holes = Vec::with_capacity(self.holes.len());
+        for hole in self.holes {
+            holes.push(hole_ring(hole.ring(max_error)?));
+        }
         Ok((
-            self.bounds,
+            bounds,
             Some(BoardOutline {
                 curves: self.curves,
-                polygons: vec![OutlinePolygon {
-                    outer,
-                    holes: vec![],
-                }],
+                polygons: vec![OutlinePolygon { outer, holes }],
             }),
         ))
     }

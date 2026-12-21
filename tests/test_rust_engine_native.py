@@ -2211,6 +2211,122 @@ def test_route_native_end_to_end_under_guarded_cli(native_board, guarded_cli):
     assert all(row.get('allowed', True) for row in observed)
 
 
+@pytest.mark.parametrize('shape', ['islands', 'slots', 'window'])
+def test_route_native_edge_loops_match_pcbnew(native_board, guarded_cli, shape):
+    board = pcbnew.LoadBoard(str(native_board))
+    for item in list(board.GetDrawings()):
+        board.Remove(item)
+
+    def graphic(kind, a, b, mid=None):
+        def point(p):
+            return pcbnew.VECTOR2I(*(round(q * 1_000_000) for q in p))
+        edge = pcbnew.PCB_SHAPE(board)
+        edge.SetLayer(pcbnew.Edge_Cuts)
+        edge.SetShape(kind)
+        edge.SetWidth(50_000)
+        if mid is None:
+            edge.SetStart(point(a))
+            edge.SetEnd(point(b))
+        else:
+            edge.SetArcGeometry(point(a), point(mid), point(b))
+        board.Add(edge)
+
+    def rounded_box(x, y, w, h):
+        # One-millimeter corners. Reverse alternate sides.
+        d = 2 ** -0.5
+        start = (x + 1, y)
+        for dx, dy in ((1, -1), (1, 1), (-1, 1), (-1, -1)):
+            cx = x + (w - 1 if dx > 0 else 1)
+            cy = y + (h - 1 if dy > 0 else 1)
+            a, b = (cx, cy + dy), (cx + dx, cy)
+            if dx == dy:
+                a, b = b, a
+            side = (a, start) if dx == dy else (start, a)
+            graphic(pcbnew.SHAPE_T_SEGMENT, *side)
+            graphic(pcbnew.SHAPE_T_ARC, a, b, (cx + d * dx, cy + d * dy))
+            start = b
+
+    if shape == 'islands':
+        for a, b in [((24, 6), (28, 20)), ((0, 0), (20, 20)), ((8, 22), (14, 26))]:
+            graphic(pcbnew.SHAPE_T_RECT, a, b)
+    elif shape == 'slots':
+        for y, direction in [(0, 1), (20, -1)]:
+            for x, lip in [(0, 8.5), (20, 11.5)]:
+                graphic(pcbnew.SHAPE_T_SEGMENT, (x, y), (lip, y))
+                graphic(pcbnew.SHAPE_T_SEGMENT, (lip, y), (lip, y + direction))
+            graphic(pcbnew.SHAPE_T_ARC, (11.5, y + direction), (8.5, y + direction),
+                    (10, y + direction * 2.5))
+        for x in (0, 20):
+            graphic(pcbnew.SHAPE_T_SEGMENT, (x, 20), (x, 0))
+    else:
+        rounded_box(2, 4, 5, 4)
+        rounded_box(0, 0, 20, 20)
+
+    # Half-nanometer ties in the slot polygons round before centering.
+    for item in [*board.GetFootprints(), *board.GetDrawings(), *board.GetTracks()]:
+        item.Move(pcbnew.VECTOR2I(140_000_000, 180_000_000))
+    assert pcbnew.SaveBoard(str(native_board), board)
+    _assert_protected_bridge_parity(native_board, guarded_cli)
+
+
+def test_route_native_undrilled_offsets_and_linked_copper_holes(native_board, guarded_cli):
+    board = pcbnew.LoadBoard(str(native_board))
+    for pad in board.GetPads():
+        pad.SetShape(pcbnew.PAD_SHAPE_RECT)
+        pad.SetSize(pcbnew.VECTOR2I(1_600_000, 1_200_000))
+        pad.SetOrientationDegrees(90)
+        pad.SetOffset(pcbnew.VECTOR2I(400_000, 0))
+    assert pcbnew.SaveBoard(str(native_board), board)
+    # A solid copper drawing with two holes. The two horizontal links
+    # each run in both directions. Neither belongs to the copper outline.
+    drawing = """
+    (gr_poly (pts
+        (xy 18 5) (xy 17 5) (xy 16.75 2.5) (xy 15.75 2.6)
+        (xy 15 4) (xy 14 4) (xy 13.5 2.7) (xy 12 3) (xy 11.5 5)
+        (xy 12.5 6) (xy 13.7 6.5) (xy 14 4) (xy 15 4)
+        (xy 15.5 6.1) (xy 16.6 6.2) (xy 17 5) (xy 18 5)
+        (xy 17.9 7.5) (xy 10.5 7.8) (xy 10.8 1.2) (xy 17.8 1.5))
+        (stroke (width 0.01) (type solid)) (fill solid) (layer "B.Cu")
+        (uuid "77000000-0000-4000-8000-000000000001"))
+    (gr_rect (start 14 15) (end 12 13) (stroke (width 0.15) (type solid))
+        (fill solid) (layer "B.Mask") (uuid "77000000-0000-4000-8000-000000000002"))
+    """
+    native_board.write_text(native_board.read_text().rstrip()[:-1] + drawing + ')\n')
+    request = _assert_protected_bridge_parity(native_board, guarded_cli)
+    assert len(request['graphics'][0]['shape']['holes']) == 2
+    assert request['mask_apertures'][0]['shape']['outer'][0] == [12_000_000, 13_000_000]
+    assert len(request['pads']) == 2
+    for pad in request['pads']:
+        assert 'drill' not in pad
+        assert pad['at'][1] == 10_000_000
+        assert pad['shape']['center_2x'] == [2 * pad['at'][0], 19_200_000]
+
+
+def _assert_protected_bridge_parity(native_board, guarded_cli):
+    source = native_board.read_bytes()
+    rules = native_board.with_name('rules.json')
+    rules.write_text(json.dumps(RULES))
+    run, _ = guarded_cli
+    engine = _built_rust_engine(run)
+    requests = []
+    for mode, backend in [('auto', 'rust'), ('python', 'python')]:
+        output = native_board.with_name(f'{mode}.kicad_pcb')
+        # With explicit protection both bridges serialize the typed request.
+        result = run([str(engine), 'route-native', str(native_board), str(output),
+                      '--rules', str(rules), '--bridge-mode', mode, '--threads', '1',
+                      '--protect', 'existing'])
+        op = json.loads(result.stdout)
+        assert op['status'] == 'complete' and op['publication']['published']
+        assert op['export_backend'] == backend
+        requests.append(op['request']['request_json'])
+        report = bridge.native_violations(output, output.with_suffix('.json'))
+        assert not report['unconnected_items']
+        assert not [v for v in report['violations'] if v['severity'] == 'error']
+    assert requests[0] == requests[1]
+    assert native_board.read_bytes() == source
+    return json.loads(requests[0])
+
+
 @pytest.mark.parametrize('mode', ['unsupported_pro', 'unsupported_dru', 'dangling_pro', 'symlinked_board_with_bad_dru'])
 def test_route_native_rejects_bad_and_dangling_sidecars_before_python(
         native_board, guarded_cli, tmp_path, mode):

@@ -19,6 +19,7 @@ use crate::{
     rules::{parse_kicad_pro, BoardDesignSettings, DruItemKind, EffectiveRules, NetClassDef},
 };
 use sha2::{Digest, Sha256};
+mod fractured;
 mod rounded;
 mod strokes;
 use std::{
@@ -1664,9 +1665,9 @@ fn parse_pad_drill(
     pad_node: &SexprNode<'_>,
     pad_at: Point,
     pad_mdeg: i64,
-) -> Result<Option<(DrillShape, Point)>, FormatError> {
+) -> Result<(Option<DrillShape>, Point), FormatError> {
     let Some(drill_node) = pad_node.find_child("drill") else {
-        return Ok(None);
+        return Ok((None, [0, 0]));
     };
     let mut offset = [0i64, 0i64];
     let mut oval = false;
@@ -1694,7 +1695,9 @@ fn parse_pad_drill(
         }
     }
     if dims.is_empty() {
-        return Ok(None);
+        // KiCad also writes the copper offset of undrilled SMD pads
+        // inside (drill ...). Keep the anchor at the original position.
+        return Ok((None, offset));
     }
     let dx = dims[0];
     let dy = dims.get(1).copied().unwrap_or(dx);
@@ -1725,7 +1728,7 @@ fn parse_pad_drill(
     } else {
         DrillShape::Circle { diameter_nm: dx }
     };
-    Ok(Some((shape, offset)))
+    Ok((Some(shape), offset))
 }
 
 fn build_rect_or_box_exact(
@@ -2563,19 +2566,21 @@ fn parse_graphic_shape(
                     "degenerate rectangle graphic is not represented",
                 ));
             }
-            let mut area2: i128 = 0;
-            for i in 0..corners.len() {
-                let j = (i + 1) % corners.len();
-                area2 += i128::from(corners[i][0]) * i128::from(corners[j][1])
-                    - i128::from(corners[j][0]) * i128::from(corners[i][1]);
-            }
-            if area2 < 0 {
-                corners.reverse();
+            orient_outer_ring(&mut corners);
+            // Board rectangles are normalized by KiCad on load. Footprint
+            // drawings use their own transformed frame.
+            if fp_origin.is_none() {
+                let first = (0..corners.len())
+                    .min_by_key(|&i| (corners[i][1], corners[i][0]))
+                    .unwrap();
+                corners.rotate_left(first);
+            } else {
+                corners = start_at_lower_right(corners);
             }
             Ok(vec![(
                 base_id,
                 GraphicShape::Polygon {
-                    outer: start_at_lower_right(corners),
+                    outer: corners,
                     holes: Vec::new(),
                     width_nm,
                     filled,
@@ -2601,13 +2606,16 @@ fn parse_graphic_shape(
                     "degenerate polygon graphic is not represented",
                 ));
             }
+            let (outer, holes) = if filled {
+                fractured::graphic_rings(outer)?
+            } else {
+                (outer, Vec::new())
+            };
             Ok(vec![(
                 base_id,
                 GraphicShape::Polygon {
-                    // KiCad simplifies solid polygons and preserves the
-                    // drawing order of unfilled outlines.
-                    outer: if filled { filled_polygon(outer) } else { outer },
-                    holes: Vec::new(),
+                    outer,
+                    holes,
                     width_nm,
                     filled,
                 },
@@ -2620,13 +2628,16 @@ fn parse_graphic_shape(
     }
 }
 
-fn orient_outer_ring(points: &mut [Point]) {
-    let area: i128 = points
+fn ring_area2(points: &[Point]) -> i128 {
+    points
         .iter()
         .zip(points.iter().cycle().skip(1))
         .map(|(a, b)| i128::from(a[0]) * i128::from(b[1]) - i128::from(b[0]) * i128::from(a[1]))
-        .sum();
-    if area < 0 {
+        .sum()
+}
+
+fn orient_outer_ring(points: &mut [Point]) {
+    if ring_area2(points) < 0 {
         points.reverse();
     }
 }
@@ -3380,14 +3391,20 @@ fn default_kicad_netclass() -> NetClassDef {
     }
 }
 
+#[derive(Default)]
+struct ProjectMetadata {
+    text_vars: BTreeMap<String, String>,
+    explicit_patterns: bool,
+}
+
 fn apply_pro_to_bds(
     bds: &mut BoardDesignSettings,
     pro_bytes: Option<&[u8]>,
     setup_mask: SetupMaskPresence,
-) -> Result<BTreeMap<String, String>, FormatError> {
+) -> Result<ProjectMetadata, FormatError> {
     let Some(bytes) = pro_bytes else {
         bds.netclasses = vec![default_kicad_netclass()];
-        return Ok(BTreeMap::new());
+        return Ok(ProjectMetadata::default());
     };
     let pro = parse_kicad_pro(bytes).map_err(|f| {
         if f.status == crate::model::Status::Unsupported {
@@ -3507,7 +3524,17 @@ fn apply_pro_to_bds(
             ));
         }
     }
-    Ok(text_vars)
+    // A legacy class can carry a list of nets. The resolver translates
+    // these to patterns internally, but pcbnew only exports implicit
+    // Default labels for an explicit project pattern list.
+    let explicit_patterns = json_doc
+        .pointer("/net_settings/netclass_patterns")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    Ok(ProjectMetadata {
+        text_vars,
+        explicit_patterns,
+    })
 }
 
 fn extract_npth_mask_apertures(
@@ -3807,19 +3834,13 @@ fn populate_netclass_assignments(
     nets: &[Net],
     layers: &[String],
     bounds: Bounds,
+    explicit_patterns: bool,
 ) -> Result<(), FormatError> {
     let Some(bytes) = pro_bytes else {
         return Ok(());
     };
     let pro_text = std::str::from_utf8(bytes)
         .map_err(|e| FormatError::invalid(format!(".kicad_pro UTF-8 error: {e}")))?;
-    let pro = parse_kicad_pro(bytes).map_err(|f| {
-        if f.status == crate::model::Status::Unsupported {
-            FormatError::unsupported(f.reason)
-        } else {
-            FormatError::invalid(f.reason)
-        }
-    })?;
     let mut probe_input = Input {
         version: INPUT_VERSION,
         source_id: "0".repeat(64),
@@ -3854,7 +3875,6 @@ fn populate_netclass_assignments(
             FormatError::invalid(f.reason)
         }
     })?;
-    let has_patterns = !pro.patterns.is_empty();
     let mut nc_assign: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for n in nets {
         if n.id == 0 {
@@ -3863,7 +3883,9 @@ fn populate_netclass_assignments(
         // KiCad includes Default in compound names when it supplies missing fields.
         // The bridge emits constituents in lexical order, independently of priority.
         let mut members = eff.net(n.id).class_members.clone();
-        if members.is_empty() || (!has_patterns && members.len() == 1 && members[0] == "Default") {
+        if members.is_empty()
+            || (!explicit_patterns && members.len() == 1 && members[0] == "Default")
+        {
             continue;
         }
         members.sort_unstable();
@@ -3931,8 +3953,8 @@ pub(crate) fn export_with_original(
     let stackup = parse_stackup(original.unwrap_or(root))?;
     let (mut bds, tent_front, tent_back, _allow_bridges_in_fp, setup_mask) =
         parse_setup_settings(root, &layers)?;
-    let pro_text_vars = apply_pro_to_bds(&mut bds, pro_bytes, setup_mask)?;
-    check_pcb_text_variables(root, Some(&pro_text_vars))?;
+    let metadata = apply_pro_to_bds(&mut bds, pro_bytes, setup_mask)?;
+    check_pcb_text_variables(root, Some(&metadata.text_vars))?;
 
     let (bounds, board_outline) = parse_board_bounds_and_outline(root, bds.max_error_nm)?;
     let mut net_table = NetTable::new(root)?;
@@ -4218,19 +4240,15 @@ pub(crate) fn export_with_original(
                 }
             }
 
-            let drill_parsed = parse_pad_drill(pad_node, pad_at, pad_mdeg)?;
-            if matches!(attrib, "smd" | "connect") && drill_parsed.is_some() {
+            let (drill_shape, drill_offset) = parse_pad_drill(pad_node, pad_at, pad_mdeg)?;
+            if matches!(attrib, "smd" | "connect") && drill_shape.is_some() {
                 return Err(FormatError::unsupported("drilled pads are not represented"));
             }
-            if matches!(attrib, "thru_hole" | "np_thru_hole") && drill_parsed.is_none() {
+            if matches!(attrib, "thru_hole" | "np_thru_hole") && drill_shape.is_none() {
                 return Err(FormatError::invalid(
                     "pad drill dimensions must be positive",
                 ));
             }
-            let (drill_shape, drill_offset) = match drill_parsed {
-                Some((ds, off)) => (Some(ds), off),
-                None => (None, [0, 0]),
-            };
 
             let pad_clr = pad_node
                 .find_child("clearance")
@@ -5029,7 +5047,14 @@ pub(crate) fn export_with_original(
     if !pad_to_die_length_nm.is_empty() {
         bds.pad_to_die_length_nm = pad_to_die_length_nm;
     }
-    populate_netclass_assignments(&mut bds, pro_bytes, &nets, &layers.cu_layers, bounds)?;
+    populate_netclass_assignments(
+        &mut bds,
+        pro_bytes,
+        &nets,
+        &layers.cu_layers,
+        bounds,
+        metadata.explicit_patterns,
+    )?;
 
     let project_rules = pro_bytes
         .map(|b| {
@@ -5173,11 +5198,7 @@ pub(super) fn copper_snapshot_from_root(
                 continue;
             };
             let size = parse_xy_pair(size_node)?;
-            let drill_parsed = parse_pad_drill(pad_node, pad_at, pad_mdeg)?;
-            let (drill, drill_offset) = match drill_parsed {
-                Some((ds, off)) => (Some(ds), off),
-                None => (None, [0, 0]),
-            };
+            let (drill, drill_offset) = parse_pad_drill(pad_node, pad_at, pad_mdeg)?;
             let shape = parse_pad_shape_node(
                 pad_node,
                 attrib,

@@ -246,6 +246,62 @@ fn export_convex_outline_starts_after_the_last_top_vertex() {
 }
 
 #[test]
+fn legacy_class_net_lists_do_not_label_unmatched_nets() {
+    let board = format!(r#"{} (net 1 "VDD") (net 2 "SIG"))"#, minimal_board_header());
+    let pro = br#"{"meta":{"version":3},"net_settings":{
+        "meta":{"version":2},
+        "classes":[{"name":"Default","clearance":0.2,"track_width":0.25,
+                    "via_diameter":0.6,"via_drill":0.3},
+                   {"name":"Supply","track_width":0.5,"nets":["VDD"]}]
+    }}"#;
+    let mut input =
+        export_snapshot_from_bytes(board.as_bytes(), Some(pro), None, ExportOptions::default())
+            .unwrap()
+            .input;
+    let classes = &input
+        .board_design_settings
+        .as_ref()
+        .unwrap()
+        .netclass_assignments;
+    assert!(!classes.contains_key("SIG"));
+    assert!(classes["VDD"].iter().any(|name| name == "Supply"));
+    let rules = resolve_effective_rules(&mut input).unwrap();
+    assert_eq!(rules.track_width_for(1, "F.Cu").unwrap(), 500_000);
+    assert_eq!(rules.track_width_for(2, "F.Cu").unwrap(), 250_000);
+}
+
+#[test]
+fn offset_only_drill_moves_copper_without_moving_the_anchor() {
+    let source = format!(
+        r#"{}
+        (footprint "TP" (layer "F.Cu") (at 8 7) (uuid "a0000000-0000-4000-8000-000000000001")
+            (property "Reference" "TP1" (at 0 0 0) (layer "F.SilkS"))
+            (pad "1" smd rect (at 1 2 -90) (size 1 1.5) (drill (offset 0.25 0.125))
+                (layers "F.Cu" "F.Mask") (net "SIG") (uuid "a0000000-0000-4000-8000-000000000002"))))"#,
+        minimal_board_header()
+    );
+    let input = export_snapshot_from_bytes(source.as_bytes(), None, None, ExportOptions::default())
+        .unwrap()
+        .input;
+    let pad = &input.pads[0];
+    assert!(pad.drill.is_none());
+    assert_eq!(pad.at, [9_000_000, 9_000_000]);
+    assert_eq!(
+        pad.shape,
+        Shape::BoxExact {
+            center_2x: [17_750_000, 18_500_000],
+            half_size_2x: [1_500_000, 1_000_000],
+            radius_2x: 0
+        }
+    );
+    let invalid = source.replace("(drill (offset", "(drill 0.3 (offset");
+    assert!(matches!(
+        export_snapshot_from_bytes(invalid.as_bytes(), None, None, ExportOptions::default()),
+        Err(FormatError::Unsupported(_))
+    ));
+}
+
+#[test]
 fn export_compound_netclass_keeps_inherited_default_in_lexical_order() {
     let board = format!(r#"{} (net 1 "VDD") (net 2 "SIG"))"#, minimal_board_header());
     let pro = br#"{"meta":{"version":3},"net_settings":{
@@ -304,6 +360,38 @@ fn explicit_unfilled_rectangle_keeps_kicad_outline_and_falls_back_for_mixed_cuts
                 _
             ))
         ));
+    }
+}
+
+#[test]
+fn separate_unfilled_rectangles_are_islands_in_kicad_scan_order() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    let export = |x| {
+        let source = format!(
+            r#"{header}
+            (gr_rect (start {x} 3) (end 33 9) (fill no) (layer "Edge.Cuts"))
+            (gr_rect (start -5 1) (end 10 9) (fill no) (layer "Edge.Cuts"))
+            (gr_rect (start 0 15) (end 4 21) (fill no) (layer "Edge.Cuts")))"#
+        );
+        export_snapshot_from_bytes(source.as_bytes(), None, None, ExportOptions::default())
+    };
+    let input = export("10.000017").unwrap().input;
+    assert_eq!(input.bounds.min, [-5_000_000, 1_000_000]);
+    assert_eq!(input.bounds.max, [33_000_000, 21_000_000]);
+    let outline = input.board_outline.unwrap();
+    assert!(outline.curves.is_empty());
+    assert!(outline.polygons.iter().all(|p| p.holes.is_empty()));
+    let starts: Vec<_> = outline.polygons.iter().map(|p| p.outer[0]).collect();
+    assert_eq!(
+        starts,
+        [
+            [4_000_000, 21_000_000],
+            [10_000_000, 9_000_000],
+            [33_000_000, 9_000_000]
+        ]
+    );
+    for x in ["9", "10", "10.000016", "10.0000165", "32.999990"] {
+        assert!(matches!(export(x), Err(FormatError::Fallback(..))), "{x}");
     }
 }
 
@@ -633,6 +721,53 @@ fn tangent_arcs_on_a_notched_outline_match_kicad() {
 }
 
 #[test]
+fn semicircular_slots_round_absolute_axis_ties_before_centering() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    let drawings = r#"
+        (gr_line (start 10 10) (end 18.5 10) (layer "Edge.Cuts"))
+        (gr_line (start 18.5 10) (end 18.5 11) (layer "Edge.Cuts"))
+        (gr_arc (start 21.5 11) (mid 20 12.5) (end 18.5 11) (layer "Edge.Cuts"))
+        (gr_line (start 21.5 11) (end 21.5 10) (layer "Edge.Cuts"))
+        (gr_line (start 21.5 10) (end 30 10) (layer "Edge.Cuts"))
+        (gr_line (start 30 10) (end 30 30) (layer "Edge.Cuts"))
+        (gr_line (start 21.5 30) (end 30 30) (layer "Edge.Cuts"))
+        (gr_line (start 21.5 30) (end 21.5 29) (layer "Edge.Cuts"))
+        (gr_arc (start 21.5 29) (mid 20 27.5) (end 18.5 29) (layer "Edge.Cuts"))
+        (gr_line (start 18.5 29) (end 18.5 30) (layer "Edge.Cuts"))
+        (gr_line (start 10 30) (end 18.5 30) (layer "Edge.Cuts"))
+        (gr_line (start 10 30) (end 10 10) (layer "Edge.Cuts"))"#;
+    let export = |shapes: &str| {
+        export_snapshot_from_bytes(
+            format!("{header}{shapes})").as_bytes(),
+            None,
+            None,
+            ExportOptions::default(),
+        )
+    };
+    let outline = export(drawings).unwrap().input.board_outline.unwrap();
+    assert_eq!(outline.curves.len(), 2);
+    let ring = &outline.polygons[0].outer;
+    // Both samples are exactly at .5 nm, on opposite sides of the center.
+    assert!(ring.contains(&[20_000_000, 12_502_571]));
+    assert!(ring.contains(&[20_000_000, 27_497_430]));
+    // Compact JSON of all KiCad 10.0.9 GetBoardPolygonOutlines vertices.
+    assert_eq!(
+        sha256_hex(&serde_json::to_vec(&outline.polygons).unwrap()),
+        "edd4415839d081a48de4060b055e8d354562758f6d81a58826d91002ce94973d"
+    );
+    for malformed in [
+        drawings.replace("20 12.5", "20 9.5"),
+        drawings.replace("20 12.5", "20 12.500001"),
+        drawings.replace("20 12.5", "20 12.5000001"),
+        drawings.replace("21.5 11", "21.5 11.001"),
+        drawings.replace("18.5 10", "18.4 10"),
+        drawings.replace("gr_line (start 10 30)", "gr_line (start 10 31)"),
+    ] {
+        assert!(matches!(export(&malformed), Err(FormatError::Fallback(..))));
+    }
+}
+
+#[test]
 fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
     let header = minimal_board_header().split("(gr_line").next().unwrap();
     // The bottom-right and top-left arcs and two sides run in reverse.
@@ -685,6 +820,45 @@ fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
         let ring = &outline.polygons[0].outer;
         assert_eq!(ring.len(), vertices);
         assert_eq!(sha256_hex(&serde_json::to_vec(ring).unwrap()), expected);
+    }
+    // Rounded 6 mm windows, with one tied scan line. File order and
+    // winding differ from the contours returned by GetBoardPolygonOutlines.
+    let window = |x: i32, y: i32| {
+        let (a, b, c, d, e, f) = (x + 1, x + 5, x + 6, y + 1, y + 5, y + 6);
+        format!(
+            r#"
+        (gr_line (start {a} {y}) (end {b} {y}) (layer "Edge.Cuts"))
+        (gr_arc (start {a} {y}) (mid {x}.292893 {y}.292893) (end {x} {d}) (layer "Edge.Cuts"))
+        (gr_line (start {x} {d}) (end {x} {e}) (layer "Edge.Cuts"))
+        (gr_arc (start {x} {e}) (mid {x}.292893 {e}.707107) (end {a} {f}) (layer "Edge.Cuts"))
+        (gr_line (start {b} {f}) (end {a} {f}) (layer "Edge.Cuts"))
+        (gr_arc (start {b} {f}) (mid {b}.707107 {e}.707107) (end {c} {e}) (layer "Edge.Cuts"))
+        (gr_line (start {c} {e}) (end {c} {d}) (layer "Edge.Cuts"))
+        (gr_arc (start {c} {d}) (mid {b}.707107 {y}.292893) (end {b} {y}) (layer "Edge.Cuts"))"#
+        )
+    };
+    let inside = |body: String| {
+        export(
+            &format!("{}{body})", board.strip_suffix(')').unwrap()),
+            "0.005",
+        )
+    };
+    let windows = window(32, 16) + &window(13, 16) + &window(20, 29);
+    let outline = inside(windows).unwrap().input.board_outline.unwrap();
+    assert_eq!(outline.curves.len(), 16);
+    assert_eq!(outline.polygons[0].holes.len(), 3);
+    assert_eq!(
+        sha256_hex(&serde_json::to_vec(&outline.polygons).unwrap()),
+        "b8f621987539bd411c86c5a0699cf655588d07ae5522c2e0cc6a479ea347391e"
+    );
+    for invalid in [
+        window(11, 16),
+        window(45, 16),
+        window(55, 16),
+        window(24, 16) + &window(25, 17),
+        window(20, 16) + &window(26, 16),
+    ] {
+        assert!(matches!(inside(invalid), Err(FormatError::Fallback(..))));
     }
     // A shape generator that truncates absolute coordinates shifts the two
     // negative diagonals. Check a native 3 mm radius ring in shuffled order.

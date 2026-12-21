@@ -72,6 +72,27 @@ the perimeter, may instead consist of four axis-aligned `gr_line` segments.
 Rust uses the board or project maximum error for circles and preserves
 KiCad's vertex order, winding, cutout order and polygon bounds.
 
+Separate islands can use 2 to 512 unfilled `gr_rect` drawings. Their
+widths, heights and pairwise gaps must exceed 16 nm. Rust orders these
+polygons by descending maximum y, then left to right. Mixed islands
+and cutouts use `pcbnew`.
+
+Rust can also join axis-aligned `gr_line` segments with tangent quarter
+circles and inward semicircular slots. The slot midpoint must be exact.
+For multiple loops, each loop must be a rectangle with four rounded
+corners. Window boxes must clear each other by more than 0.01 mm and
+lie inside the perimeter box by more than its largest corner radius
+plus 0.01 mm. Rust rounds axis samples in board coordinates before
+centering the request. Ambiguous loops or rounding use `pcbnew`.
+
+For filled copper and mask graphics, KiCad can store an outer contour and
+holes as a single path that traces each connecting cut twice. Rust separates
+a chain of horizontal cuts running from right to left at decreasing y.
+The contours must be simple and disjoint, with each hole strictly inside
+the outer contour. Other linked paths go to `pcbnew` in automatic mode.
+For surface pads an offset in a `drill` block without dimensions shifts
+the copper while preserving the pad anchor and the absence of a hole.
+
 Both bridges also export individual Edge.Cuts arcs and circles in
 `board_outline.curves`. The engine retains the polygons for containment
 and clearance. It checks tracks and vias against the original curves as
