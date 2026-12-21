@@ -1723,6 +1723,7 @@ fn m3_1_concave_outline_cutout_arc_graphic_and_mask_web_enforce_legality() {
     i.pads[0].at = [20, 20];
     i.pads[1].at = [20, 80];
     i.board_outline = Some(BoardOutline {
+        curves: vec![],
         polygons: vec![OutlinePolygon {
             outer: vec![[0, 0], [100, 0], [100, 40], [50, 40], [50, 100], [0, 100]],
             holes: vec![vec![[10, 45], [25, 45], [25, 55], [10, 55]]],

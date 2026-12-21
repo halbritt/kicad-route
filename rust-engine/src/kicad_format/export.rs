@@ -12,9 +12,9 @@ use crate::{
     geometry,
     model::{
         BoardOutline, Bounds, ComponentInfo, CopperGraphic, DrillShape, GraphicShape, Hole, Input,
-        Limits, MaskAperture, Net, OutlinePolygon, Pad, PadZoneConnection, Point, RuleArea, Rules,
-        Shape, StackupKind, StackupLayer, Track, Via, ViaKind, Zone, ZoneConnection, ZoneFillMode,
-        ZoneIslandRemoval, ZoneLayerFill, INPUT_VERSION,
+        Limits, MaskAperture, Net, OutlineCurve, OutlinePolygon, Pad, PadZoneConnection, Point,
+        RuleArea, Rules, Shape, StackupKind, StackupLayer, Track, Via, ViaKind, Zone,
+        ZoneConnection, ZoneFillMode, ZoneIslandRemoval, ZoneLayerFill, INPUT_VERSION,
     },
     rules::{parse_kicad_pro, BoardDesignSettings, DruItemKind, EffectiveRules, NetClassDef},
 };
@@ -1317,6 +1317,7 @@ fn polygon_primitive(
     Ok((
         Bounds { min, max },
         BoardOutline {
+            curves: Vec::new(),
             polygons: vec![OutlinePolygon {
                 outer,
                 holes: vec![],
@@ -1512,7 +1513,10 @@ fn parse_board_bounds_and_outline(
             min: [min_x, min_y],
             max: [max_x, max_y],
         },
-        Some(BoardOutline { polygons }),
+        Some(BoardOutline {
+            polygons,
+            curves: Vec::new(),
+        }),
     ))
 }
 struct NetTable {
@@ -2959,6 +2963,16 @@ fn center_exported_coordinates_if_needed(input: &mut Input) -> Result<[i64; 2], 
     b2.accum_1x(input.bounds.min);
     b2.accum_1x(input.bounds.max);
     if let Some(outline) = &input.board_outline {
+        for &curve in &outline.curves {
+            match curve {
+                OutlineCurve::Arc { start, mid, end } => {
+                    b2.accum_1x(start);
+                    b2.accum_1x(mid);
+                    b2.accum_1x(end);
+                }
+                OutlineCurve::Circle { center, .. } => b2.accum_1x(center),
+            }
+        }
         for poly in &outline.polygons {
             for &p in &poly.outer {
                 b2.accum_1x(p);
@@ -3102,6 +3116,16 @@ fn center_exported_coordinates_if_needed(input: &mut Input) -> Result<[i64; 2], 
     shift_1x(&mut input.bounds.min);
     shift_1x(&mut input.bounds.max);
     if let Some(outline) = &mut input.board_outline {
+        for curve in &mut outline.curves {
+            match curve {
+                OutlineCurve::Arc { start, mid, end } => {
+                    shift_1x(start);
+                    shift_1x(mid);
+                    shift_1x(end);
+                }
+                OutlineCurve::Circle { center, .. } => shift_1x(center),
+            }
+        }
         for poly in &mut outline.polygons {
             for p in &mut poly.outer {
                 shift_1x(p);

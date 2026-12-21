@@ -21,8 +21,8 @@ use kicad_route_engine::{
         FallbackReason, FormatError, MAX_DOCUMENT_BYTES,
     },
     model::{
-        Input, Net, Output, Point, RoutingOptions, Shape, Status, Track, Via, ViaKind,
-        RESULT_VERSION,
+        Input, Net, OutlineCurve, Output, Point, RoutingOptions, Shape, Status, Track, Via,
+        ViaKind, RESULT_VERSION,
     },
     rules::resolve_effective_rules,
 };
@@ -586,6 +586,26 @@ fn tangent_arcs_on_a_notched_outline_match_kicad() {
         ),
     ] {
         let outline = export(&board, error).unwrap().input.board_outline.unwrap();
+        assert_eq!(
+            outline.curves,
+            [
+                OutlineCurve::Arc {
+                    start: [10_000_000, 11_000_000],
+                    mid: [10_292_893, 10_292_893],
+                    end: [11_000_000, 10_000_000],
+                },
+                OutlineCurve::Arc {
+                    start: [20_000_000, 18_000_000],
+                    mid: [20_585_786, 19_414_214],
+                    end: [22_000_000, 20_000_000],
+                },
+                OutlineCurve::Arc {
+                    start: [28_000_000, 20_000_000],
+                    mid: [29_414_214, 19_414_214],
+                    end: [30_000_000, 18_000_000],
+                },
+            ]
+        );
         let outer = &outline.polygons[0].outer;
         assert_eq!(outer.len(), len);
         assert_eq!(sha256_hex(&serde_json::to_vec(outer).unwrap()), digest);
@@ -768,8 +788,16 @@ fn rectangular_cutouts_preserve_kicad_scan_order_and_winding() {
         let input = export(&format!("{extra}{perimeter}{first}")).unwrap().input;
         assert_eq!(input.bounds.min, [0, 0]);
         assert_eq!(input.bounds.max, [40_000_000, 30_000_000]);
-        let outline = input.board_outline.unwrap();
+        let mut outline = input.board_outline.unwrap();
         assert_eq!(outline.polygons[0].holes.len(), 3);
+        // Keep the original KiCad polygon digest as a separate invariant.
+        assert_eq!(
+            std::mem::take(&mut outline.curves),
+            [OutlineCurve::Circle {
+                center: [12_000_000, 7_000_000],
+                radius_nm: 2_000_000,
+            }]
+        );
         assert_eq!(
             sha256_hex(&serde_json::to_vec(&outline).unwrap()),
             "1fa73b81ae2a5ce5d82306b474affa78d61154cf95cc2173077f5d424e55d316"
@@ -843,8 +871,19 @@ fn circular_cutouts_keep_kicad_winding_order_and_rounding() {
         let input = export(&format!("{cutouts}{perimeter}")).unwrap().input;
         assert_eq!(input.bounds.min, [0, 0]);
         assert_eq!(input.bounds.max, [40_000_000, 30_000_000]);
-        let outline = input.board_outline.unwrap();
+        let mut outline = input.board_outline.unwrap();
         assert_eq!(outline.polygons[0].holes.len(), 5);
+        let circle = |center, radius_nm| OutlineCurve::Circle { center, radius_nm };
+        assert_eq!(
+            std::mem::take(&mut outline.curves),
+            [
+                circle([8_000_000, 22_000_000], 1_500_000),
+                circle([10_000_000, 5_000_000], 2_000_000),
+                circle([21_000_000, 6_000_000], 1_000_000),
+                circle([23_000_000, 21_500_000], 2_000_000),
+                circle([32_000_000, 22_000_000], 1_500_000),
+            ]
+        );
         assert_eq!(
             sha256_hex(&serde_json::to_vec(&outline).unwrap()),
             "f64cd7f9c2ba01a258e9f83eb40f3179b578f0e59d30d05c6c1d3f0ca5395534"
@@ -943,6 +982,17 @@ fn single_circle_matches_kicad_ring_order_and_polygon_bounds() {
         assert_eq!(input.bounds.min, min);
         assert_eq!(input.bounds.max, max);
         let outline = input.board_outline.unwrap();
+        assert_eq!(
+            outline.curves,
+            [OutlineCurve::Circle {
+                center: [27_000_000, 31_000_000],
+                radius_nm: match end {
+                    "30 35" => 5_000_000,
+                    "37 31" => 10_000_000,
+                    _ => 15_000_000,
+                },
+            }]
+        );
         assert_eq!(outline.polygons.len(), 1);
         let ring = &outline.polygons[0].outer;
         assert_eq!(sha256_hex(&serde_json::to_vec(ring).unwrap()), expected);

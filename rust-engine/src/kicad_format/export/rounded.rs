@@ -211,6 +211,15 @@ impl Primitives {
         self,
         max_error: Option<i64>,
     ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
+        let curve = |c: &Circle| OutlineCurve::Circle {
+            center: c.center,
+            radius_nm: c.r,
+        };
+        let mut curves: Vec<_> = match &self {
+            Self::Disk(c) => vec![curve(c)],
+            Self::Rectangle(_, _, circles) => circles.iter().map(curve).collect(),
+        };
+        curves.sort_unstable();
         let (bounds, outer, holes) = match self {
             Self::Disk(c) => {
                 let (bounds, mut ring) = c.ring(max_error)?;
@@ -232,6 +241,7 @@ impl Primitives {
         Ok((
             bounds,
             Some(BoardOutline {
+                curves,
                 polygons: vec![OutlinePolygon { outer, holes }],
             }),
         ))
@@ -294,6 +304,7 @@ const MAX_EDGES: usize = 512;
 pub(super) struct Rounded {
     bounds: Bounds,
     sections: Vec<(Point, Option<Quarter>)>,
+    curves: Vec<OutlineCurve>,
 }
 
 struct Quarter {
@@ -459,9 +470,15 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
     if sections.len() != neighbors.len() {
         return Err(fallback());
     }
+    let mut curves: Vec<_> = arcs
+        .into_iter()
+        .map(|((start, end), mid)| OutlineCurve::Arc { start, mid, end })
+        .collect();
+    curves.sort_unstable();
     Ok(Rounded {
         bounds: Bounds { min, max },
         sections,
+        curves,
     })
 }
 
@@ -501,6 +518,7 @@ impl Rounded {
         Ok((
             self.bounds,
             Some(BoardOutline {
+                curves: self.curves,
                 polygons: vec![OutlinePolygon {
                     outer,
                     holes: vec![],

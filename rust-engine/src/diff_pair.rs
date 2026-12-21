@@ -2830,28 +2830,8 @@ fn legal_edge_with_width(
             }
         }
     }
-    if engine.input.board_outline.is_some() {
-        let edge_swept = SweptAabb::swept(a, b, width_nm, edge_clr);
-        let edge_flow =
-            engine
-                .outline_spatial
-                .visit_matching(edge_swept, None, &engine.work, |_, edge| {
-                    engine.work.charge(1)?;
-                    if geometry::segments_near(
-                        a,
-                        b,
-                        [i64::from(edge.a[0]), i64::from(edge.a[1])],
-                        [i64::from(edge.b[0]), i64::from(edge.b[1])],
-                        margin,
-                        false,
-                    ) {
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    Ok(ControlFlow::Continue(()))
-                })?;
-        if edge_flow.is_break() {
-            return Ok(false);
-        }
+    if engine.input.board_outline.is_some() && engine.near_outline(a, b, width_nm, edge_clr)? {
+        return Ok(false);
     }
     let ko_swept = SweptAabb::swept(a, b, width_nm, 0);
     let ko_flow = engine.keepout_spatial[layer_idx].visit_matching(
@@ -9223,6 +9203,15 @@ pub fn apply_length_matching_in_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outline_clearance_uses_the_solved_pair_width() {
+        let engine = Engine::new(crate::outline_tests::notch()).unwrap();
+        let a = [3_210_000, 4_280_000];
+        let b = [3_210_000, 6_000_000];
+        assert!(legal_edge_with_width(&engine, 1, 0, a, b, 200_000).unwrap());
+        assert!(!legal_edge_with_width(&engine, 1, 0, a, b, 600_000).unwrap());
+    }
 
     #[test]
     fn meander_coordinates_round_in_bounds_and_refuse_unrepresentable_offsets() {

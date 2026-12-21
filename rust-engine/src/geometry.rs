@@ -970,6 +970,9 @@ fn isqrt_u128(n: u128) -> u128 {
     }
 }
 
+/// Two halves (start to mid, mid to end), each bisected five times.
+pub(crate) const MAX_ARC_CHORDS: usize = 2 * 32;
+
 /// Subdivide a circular arc `(start, mid, end)` into conservative chords plus
 /// a sagitta upper bound (in nm) strictly enclosing the true circular arc.
 pub fn arc_to_conservative_chords(start: Point, mid: Point, end: Point) -> (Vec<Point>, i64) {
@@ -1035,7 +1038,7 @@ pub fn arc_to_conservative_chords(start: Point, mid: Point, end: Point) -> (Vec<
     for (p, q) in [(start, mid), (mid, end)] {
         // The oriented chord normal is the exact radial direction of the
         // arc midpoint, including a major arc with almost coincident ends.
-        let mut rays = [[0; 2]; 33];
+        let mut rays = [[0; 2]; MAX_ARC_CHORDS / 2 + 1];
         rays[0] = radial(p);
         rays[16] = on_circle(normal(sub(q, p)));
         rays[32] = radial(q);

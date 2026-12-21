@@ -1848,6 +1848,34 @@ def rectangular_bounds(board):
     raise UnsupportedBoard('the board outline must be a single axis-aligned rectangle')
 
 
+def _edge_curves(board):
+    # KiCad simplifies the containment polygons. Preserve the original
+    # centerlines for clearance, ignoring the drawing's stroke width.
+    arcs, circles = [], []
+    footprint_graphics = (d for fp in board.GetFootprints() for d in fp.GraphicalItems())
+    for drawing in chain(board.GetDrawings(), footprint_graphics):
+        if drawing.GetLayer() != pcbnew.Edge_Cuts or not isinstance(drawing, pcbnew.PCB_SHAPE):
+            continue
+        if drawing.GetShape() == pcbnew.SHAPE_T_ARC:
+            start, end = sorted((point(drawing.GetStart()), point(drawing.GetEnd())))
+            mid = point(drawing.GetArcMid())
+            _check_arc_points(start, mid, end, context_label='Edge.Cuts arc')
+            arcs.append((start, mid, end))
+        elif drawing.GetShape() == pcbnew.SHAPE_T_CIRCLE:
+            radius = int(drawing.GetRadius())
+            if radius <= 0:
+                raise UnsupportedBoard('degenerate Edge.Cuts circle is not represented')
+            circles.append((point(drawing.GetCenter()), radius))
+    # Match OutlineCurve ordering regardless of drawing order and arc direction.
+    return [
+        {'kind': 'arc', 'start': start, 'mid': mid, 'end': end}
+        for start, mid, end in sorted(arcs)
+    ] + [
+        {'kind': 'circle', 'center': center, 'radius_nm': radius}
+        for center, radius in sorted(circles)
+    ]
+
+
 def _board_bounds_and_outline(board):
     rect = _try_rectangular_bounds(board)
     if rect is not None:
@@ -1875,7 +1903,10 @@ def _board_bounds_and_outline(board):
         if holes:
             poly_obj['holes'] = holes
         polygons.append(poly_obj)
-    return {'min': [min_x, min_y], 'max': [max_x, max_y]}, {'polygons': polygons}
+    outline = {'polygons': polygons}
+    if curves := _edge_curves(board):
+        outline['curves'] = curves
+    return {'min': [min_x, min_y], 'max': [max_x, max_y]}, outline
 
 
 def export_board(path: Path, rules: dict | None = None, max_expansions: int = 100000,
@@ -2022,8 +2053,7 @@ def _visit_exported_poly_coords(poly: dict, fn_1x) -> None:
             fn_1x(pt)
 
 
-def _visit_exported_graphic_coords(item: dict, fn_1x) -> None:
-    shape = item['shape']
+def _visit_exported_graphic_coords(shape: dict, fn_1x) -> None:
     kind = shape.get('kind')
     if kind == 'segment':
         fn_1x(shape['start'])
@@ -2045,6 +2075,8 @@ def _visit_exported_coords(result: dict, fn_1x, fn_2x) -> None:
     if 'board_outline' in result:
         for poly in result['board_outline']['polygons']:
             _visit_exported_poly_coords(poly, fn_1x)
+        for curve in result['board_outline'].get('curves', ()):
+            _visit_exported_graphic_coords(curve, fn_1x)
     for hole in result.get('holes', ()):
         fn_1x(hole['at'])
         _visit_exported_shape_coords(hole['shape'], fn_1x, fn_2x)
@@ -2070,9 +2102,9 @@ def _visit_exported_coords(result: dict, fn_1x, fn_2x) -> None:
             for fp in lf['polygons']:
                 _visit_exported_poly_coords(fp, fn_1x)
     for g in result.get('graphics', ()):
-        _visit_exported_graphic_coords(g, fn_1x)
+        _visit_exported_graphic_coords(g['shape'], fn_1x)
     for ma in result.get('mask_apertures', ()):
-        _visit_exported_graphic_coords(ma, fn_1x)
+        _visit_exported_graphic_coords(ma['shape'], fn_1x)
 
 
 def _center_exported_coordinates_if_needed(result: dict) -> None:

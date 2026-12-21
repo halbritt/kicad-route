@@ -226,9 +226,16 @@ pub(crate) enum DrillGeom {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EdgeGeom {
-    pub a: [i32; 2],
-    pub b: [i32; 2],
+pub(crate) enum EdgeGeom {
+    Segment {
+        a: [i32; 2],
+        b: [i32; 2],
+        sag_nm: i32,
+    },
+    Circle {
+        center: [i32; 2],
+        radius_nm: i32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -260,6 +260,23 @@ pub struct OutlinePolygon {
 #[serde(deny_unknown_fields)]
 pub struct BoardOutline {
     pub polygons: Vec<OutlinePolygon>,
+    /// Additional Edge.Cuts centerlines. The polygonization is still used
+    /// for containment, but its chords can overestimate copper clearance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub curves: Vec<OutlineCurve>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OutlineCurve {
+    Arc {
+        start: Point,
+        mid: Point,
+        end: Point,
+    },
+    Circle {
+        center: Point,
+        radius_nm: i64,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -1701,6 +1718,20 @@ impl Input {
             if outline.polygons.is_empty() {
                 return Err(invalid("board_outline must contain at least one polygon"));
             }
+            // Bound the additional spatial index before subdividing any arc.
+            let mut curve_budget = 65_536usize;
+            for curve in &outline.curves {
+                let count = match curve {
+                    OutlineCurve::Arc { .. } => crate::geometry::MAX_ARC_CHORDS,
+                    OutlineCurve::Circle { .. } => 1,
+                };
+                curve_budget = curve_budget.checked_sub(count).ok_or_else(|| {
+                    Failure::new(
+                        Status::AdmissionExceeded,
+                        "board_outline curve limit exceeded",
+                    )
+                })?;
+            }
             let mut total_verts: usize = 0;
             let mut all_rings: Vec<&[Point]> = Vec::new();
             for poly in &outline.polygons {
@@ -1856,6 +1887,26 @@ impl Input {
             }
             Ok(())
         };
+        if let Some(outline) = &self.board_outline {
+            for &curve in &outline.curves {
+                // Use the same coordinate and subdivision bounds as artwork.
+                // KiCad measures to Edge.Cuts independently of its pen width.
+                validate_graphic_shape(&match curve {
+                    OutlineCurve::Arc { start, mid, end } => GraphicShape::Arc {
+                        start,
+                        mid,
+                        end,
+                        width_nm: 0,
+                    },
+                    OutlineCurve::Circle { center, radius_nm } => GraphicShape::Circle {
+                        center,
+                        radius_nm,
+                        width_nm: 0,
+                        filled: false,
+                    },
+                })?;
+            }
+        }
         for g in &self.graphics {
             if !canonical_uuid(&g.id)
                 || !ids.insert(&g.id)

@@ -322,6 +322,7 @@ fn separated_panels() -> Input {
         holes: vec![],
     };
     input.board_outline = Some(crate::model::BoardOutline {
+        curves: vec![],
         polygons: vec![strip(0, 1_850_000), strip(2_500_000, 5_000_000)],
     });
     input

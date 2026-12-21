@@ -362,6 +362,55 @@ fn seg_aabb(a: Point, b: Point, radius: i64) -> CopperAabb {
     ))
 }
 
+fn outline_index(outline: Option<&BoardOutline>) -> StaticSpatialIndex<EdgeGeom> {
+    let mut items = Vec::new();
+    if let Some(outline) = outline {
+        let mut push = |(bounds, edge)| {
+            let ord = u32::try_from(items.len()).expect("bounded outline count");
+            items.push((ord, 0, bounds, edge));
+        };
+        let segment = |a, b, sag_nm| {
+            // Inflate the index envelope as well as the distance predicate.
+            // A query may touch the arc without touching the chord's box.
+            (
+                seg_aabb(a, b, sag_nm),
+                EdgeGeom::Segment {
+                    a: i32_pt(a),
+                    b: i32_pt(b),
+                    sag_nm: i32::try_from(sag_nm).expect("validated arc sag"),
+                },
+            )
+        };
+        for poly in &outline.polygons {
+            for ring in std::iter::once(&poly.outer).chain(&poly.holes) {
+                for i in 0..ring.len() {
+                    push(segment(ring[i], ring[(i + 1) % ring.len()], 0));
+                }
+            }
+        }
+        for &curve in &outline.curves {
+            match curve {
+                OutlineCurve::Arc { start, mid, end } => {
+                    let (chords, sag) = geometry::arc_to_conservative_chords(start, mid, end);
+                    for pair in chords.windows(2) {
+                        push(segment(pair[0], pair[1], sag));
+                    }
+                }
+                OutlineCurve::Circle { center, radius_nm } => {
+                    push((
+                        seg_aabb(center, center, radius_nm),
+                        EdgeGeom::Circle {
+                            center: i32_pt(center),
+                            radius_nm: i32::try_from(radius_nm).expect("validated outline radius"),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    StaticSpatialIndex::new(items)
+}
+
 fn compute_static_mask_occupancy(
     input: &Input,
     layer_names: &[String],
@@ -819,30 +868,7 @@ impl BoardModel {
             }));
         let hole_spatial = StaticSpatialIndex::new(hole_items);
 
-        let mut outline_items = Vec::new();
-        if let Some(outline) = &input.board_outline {
-            let mut ord = 0u32;
-            for poly in &outline.polygons {
-                for ring in std::iter::once(&poly.outer).chain(poly.holes.iter()) {
-                    let n = ring.len();
-                    for i in 0..n {
-                        let a = ring[i];
-                        let b = ring[(i + 1) % n];
-                        outline_items.push((
-                            ord,
-                            0u32,
-                            seg_aabb(a, b, 0),
-                            EdgeGeom {
-                                a: i32_pt(a),
-                                b: i32_pt(b),
-                            },
-                        ));
-                        ord += 1;
-                    }
-                }
-            }
-        }
-        let outline_spatial = StaticSpatialIndex::new(outline_items);
+        let outline_spatial = outline_index(input.board_outline.as_ref());
         let outline_rows = input
             .board_outline
             .iter()
@@ -1640,6 +1666,49 @@ impl Engine {
             .any(|(rows, poly)| rows.contains(p, poly))
     }
 
+    fn near_outline(
+        &self,
+        a: Point,
+        b: Point,
+        width_nm: i64,
+        clearance_nm: i64,
+    ) -> Result<bool, Failure> {
+        let sweep = Sweep(a, b, width_nm, clearance_nm);
+        let gap2 = i128::from(width_nm) + 2 * i128::from(clearance_nm);
+        let flow = self
+            .outline_spatial
+            .visit_matching(sweep, None, &self.work, |_, &edge| {
+                self.work.charge(1)?;
+                let near = match edge {
+                    EdgeGeom::Segment { a: p, b: q, sag_nm } => geometry::segments_near(
+                        a,
+                        b,
+                        p.map(i64::from),
+                        q.map(i64::from),
+                        gap2 + 2 * i128::from(sag_nm),
+                        false,
+                    ),
+                    EdgeGeom::Circle { center, radius_nm } => geometry::track_near_circle(
+                        a,
+                        b,
+                        width_nm,
+                        clearance_nm,
+                        center.map(i64::from),
+                        i64::from(radius_nm),
+                        0,
+                        false,
+                        false,
+                    ),
+                };
+                Ok(if near {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                })
+            })?;
+        Ok(flow.is_break())
+    }
+
     pub(crate) fn pad_layers<'a>(&'a self, pad: &'a Pad) -> &'a [String] {
         if pad.layers.is_empty() {
             std::slice::from_ref(&self.input.layer)
@@ -1691,7 +1760,6 @@ impl Engine {
         let width_nm = plan.width_nm;
         let layer_slice = std::slice::from_ref(layer_name);
         let edge_clr = plan.edge_clearance;
-        let margin = i128::from(width_nm) + 2 * i128::from(edge_clr);
         let region = seg_aabb(a, b, 0);
         for i in 0..2 {
             if region.min[i] < plan.bounds.min[i] || region.max[i] > plan.bounds.max[i] {
@@ -1705,24 +1773,7 @@ impl Engine {
             if !self.inside_outline(a, outline) || !self.inside_outline(b, outline) {
                 return Ok(false);
             }
-            let edge_swept = Sweep(a, b, width_nm, edge_clr);
-            let edge_flow =
-                self.outline_spatial
-                    .visit_matching(edge_swept, None, &self.work, |_, edge| {
-                        self.work.charge(1)?;
-                        if geometry::segments_near(
-                            a,
-                            b,
-                            [i64::from(edge.a[0]), i64::from(edge.a[1])],
-                            [i64::from(edge.b[0]), i64::from(edge.b[1])],
-                            margin,
-                            false,
-                        ) {
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        Ok(ControlFlow::Continue(()))
-                    })?;
-            if edge_flow.is_break() {
+            if self.near_outline(a, b, width_nm, edge_clr)? {
                 return Ok(false);
             }
         }
@@ -2569,7 +2620,6 @@ impl Engine {
             edge_clearance: edge_clr,
             ..
         } = plan;
-        let margin = i128::from(diam) + 2 * i128::from(edge_clr);
         for (i, &x) in at.iter().enumerate() {
             if x < plan.bounds.min[i] || x > plan.bounds.max[i] {
                 return Ok(None);
@@ -2580,24 +2630,7 @@ impl Engine {
             if !self.inside_outline(at, outline) {
                 return Ok(None);
             }
-            let edge_swept = Sweep(at, at, diam, edge_clr);
-            let edge_flow =
-                self.outline_spatial
-                    .visit_matching(edge_swept, None, &self.work, |_, edge| {
-                        self.work.charge(1)?;
-                        if geometry::segments_near(
-                            at,
-                            at,
-                            [i64::from(edge.a[0]), i64::from(edge.a[1])],
-                            [i64::from(edge.b[0]), i64::from(edge.b[1])],
-                            margin,
-                            false,
-                        ) {
-                            return Ok(ControlFlow::Break(()));
-                        }
-                        Ok(ControlFlow::Continue(()))
-                    })?;
-            if edge_flow.is_break() {
+            if self.near_outline(at, at, diam, edge_clr)? {
                 return Ok(None);
             }
         }
@@ -4354,6 +4387,9 @@ fn solve_observed(
     }
     outcome
 }
+
+#[cfg(test)]
+mod outline_tests;
 
 #[cfg(test)]
 mod portfolio_tests {

@@ -612,6 +612,7 @@ fn simple_polygon_drill_and_mask_exact_boundaries() {
     assert!(!point_in_simple_polygon([20, 20], &l_shape));
 
     let outline = BoardOutline {
+        curves: vec![],
         polygons: vec![OutlinePolygon {
             outer: l_shape,
             holes: vec![vec![[4, 4], [8, 4], [8, 8], [4, 8]]],

@@ -72,6 +72,16 @@ the perimeter, may instead consist of four axis-aligned `gr_line` segments.
 Rust uses the board or project maximum error for circles and preserves
 KiCad's vertex order, winding, cutout order and polygon bounds.
 
+Both bridges also export individual Edge.Cuts arcs and circles in
+`board_outline.curves`. The engine retains the polygons for containment
+and clearance. It checks tracks and vias against the original curves as
+well, ignoring the line width used to draw the edge. Circles use an exact
+distance test. Each arc uses up to 64 chords expanded by a bound on the
+arc's deviation from the chords. This can exclude some positions close to
+the clearance limit. The additional index allows 65,536 entries, reserving
+64 per arc and one per circle. Older requests without this field retain
+polygon-only behavior.
+
 Cutouts must lie strictly inside the perimeter. Each cutout box must be
 more than 16 nm from the perimeter and from every other cutout box.
 Circle boxes include both the nominal circle and its polygon. Rectangular

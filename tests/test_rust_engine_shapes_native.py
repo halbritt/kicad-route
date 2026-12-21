@@ -997,6 +997,76 @@ def test_native_pth_oblong_and_npth_holes_route_and_pass_drc(native_board, tmp_p
     assert all("drill" in p for p in data["pads"])
 
 
+def test_native_edge_arc_clearance_survives_polygonization(native_board, tmp_path):
+    board = pcbnew.LoadBoard(str(native_board))
+    for track in list(board.GetTracks()):
+        board.Remove(track)
+    for edge in list(board.GetDrawings()):
+        if edge.GetStart().y == edge.GetEnd().y == 0:
+            board.Remove(edge)
+    # The notch peaks at 4.6265 mm. A straight 0.25 mm trace at y=5.25 mm
+    # clears KiCad's polygon by 0.501 mm, but the arc by only 0.4985 mm.
+    radius = 4_626_500
+    left = pcbnew.VECTOR2I(10_000_000 - radius, 0)
+    right = pcbnew.VECTOR2I(10_000_000 + radius, 0)
+    for a, b in [(pcbnew.VECTOR2I(0, 0), left), (right, pcbnew.VECTOR2I(20_000_000, 0))]:
+        line = pcbnew.PCB_SHAPE(board)
+        line.SetLayer(pcbnew.Edge_Cuts)
+        line.SetShape(pcbnew.SHAPE_T_SEGMENT)
+        line.SetStart(a)
+        line.SetEnd(b)
+        line.SetWidth(50_000)
+        board.Add(line)
+    arc = pcbnew.PCB_SHAPE(board)
+    arc.SetLayer(pcbnew.Edge_Cuts)
+    arc.SetShape(pcbnew.SHAPE_T_ARC)
+    arc.SetArcGeometry(right, pcbnew.VECTOR2I(10_000_000, radius), left)
+    arc.SetWidth(50_000)
+    board.Add(arc)
+    pads = sorted(board.GetPads(), key=lambda p: p.GetPosition().x)
+    for pad in pads:
+        pad.GetParentFootprint().SetPosition(pcbnew.VECTOR2I(pad.GetPosition().x, 5_250_000))
+    save(native_board, board)
+
+    straight = pcbnew.PCB_TRACK(board)
+    straight.SetStart(pads[0].GetPosition())
+    straight.SetEnd(pads[1].GetPosition())
+    straight.SetLayer(pcbnew.F_Cu)
+    straight.SetWidth(RULES["width_nm"])
+    straight.SetNetCode(pads[0].GetNetCode())
+    board.Add(straight)
+    witness = tmp_path / "straight.kicad_pcb"
+    save(witness, board)
+    report = run_native_drc(witness, sidecar_source=native_board).raw
+    assert any(v["type"] == "copper_edge_clearance" for v in report["violations"])
+
+    data, plan, _ = _route_and_verify_drc(native_board, tmp_path)
+    assert data["board_outline"]["curves"] == [{
+        "kind": "arc", "start": [left.x, 0], "mid": [10_000_000, radius], "end": [right.x, 0],
+    }]
+    assert plan["added_tracks"]
+
+
+def test_native_footprint_circle_cutout_moves_with_export_origin(native_board):
+    board = pcbnew.LoadBoard(str(native_board))
+    fp = next(iter(board.GetFootprints()))
+    circle = pcbnew.PCB_SHAPE(fp)
+    circle.SetLayer(pcbnew.Edge_Cuts)
+    circle.SetShape(pcbnew.SHAPE_T_CIRCLE)
+    circle.SetCenter(pcbnew.VECTOR2I(6_000_000, 6_000_000))
+    circle.SetEnd(pcbnew.VECTOR2I(7_000_000, 6_000_000))
+    circle.SetWidth(50_000)
+    fp.Add(circle)
+    for item in [*board.GetFootprints(), *board.GetDrawings(), *board.GetTracks()]:
+        item.Move(pcbnew.VECTOR2I(150_000_000, 200_000_000))
+    save(native_board, board)
+    data = bridge.export_board(native_board, RULES)
+    x, y = data["bounds"]["min"]
+    assert data["board_outline"]["curves"] == [{
+        "kind": "circle", "center": [x + 6_000_000, y + 6_000_000], "radius_nm": 1_000_000,
+    }]
+
+
 def test_native_nonrect_outline_footprint_slot_and_pcb_arc_route_and_drc(native_board, tmp_path):
     board = pcbnew.LoadBoard(str(native_board))
     for drawing in list(board.GetDrawings()):
