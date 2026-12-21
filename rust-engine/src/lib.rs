@@ -44,6 +44,18 @@ use std::sync::Arc;
 
 pub const NUM_PORTFOLIO_ARMS: usize = 8;
 
+// Arm 2 seeds the two-layer grid. Only the bank-first arm can seed the
+// multilayer grid and reserve surface exits before channel recovery.
+// Keep the original IDs for ranking, traces and baseline observation.
+fn portfolio_arms(threads: usize, multilayer_grid: bool) -> &'static [usize] {
+    const ORDER: [usize; NUM_PORTFOLIO_ARMS] = [0, 1, 2, 3, 4, 5, 6, 7];
+    match (multilayer_grid, threads) {
+        (true, 4) => &[0, 1, 2, 5],
+        (true, 5) => &[0, 1, 2, 3, 5],
+        _ => &ORDER[..threads.clamp(1, NUM_PORTFOLIO_ARMS)],
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NetOrderMode {
     Baseline,
@@ -569,6 +581,10 @@ fn group_mask_components(
 }
 
 impl BoardModel {
+    fn supports_multilayer_grid(&self) -> bool {
+        self.layer_names.len() > 2 && self.has_multilayer_refill
+    }
+
     pub(crate) fn new_with_control(
         input: Input,
         control: Option<budget::RouteControl>,
@@ -4161,12 +4177,11 @@ fn run_with_thermal_contacts_outcome(
                 };
             }
         };
-        let arm_count = threads.min(NUM_PORTFOLIO_ARMS);
-        let remaining = std::sync::atomic::AtomicUsize::new(arm_count);
-        let outcomes: Vec<((bool, usize, usize, u128, u64, usize), &'static str, Output)> = (0
-            ..arm_count)
-            .into_par_iter()
-            .map(|arm_idx| {
+        let arms = portfolio_arms(threads, model.supports_multilayer_grid());
+        let remaining = std::sync::atomic::AtomicUsize::new(arms.len());
+        let outcomes: Vec<((bool, usize, usize, u128, u64, usize), &'static str, Output)> = arms
+            .par_iter()
+            .map(|&arm_idx| {
                 let strategy = SolveStrategy::for_arm(arm_idx);
                 let mut engine = Engine::from_model(Arc::clone(&model), control, strategy, true);
                 let out = solve_engine_with_thermal_contacts(&mut engine, &source, contacts);
@@ -4338,4 +4353,83 @@ fn solve_observed(
         alt.request_sha256 = req_sha.clone();
     }
     outcome
+}
+
+#[cfg(test)]
+mod portfolio_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn grid_selection_requires_inner_layers_and_refill_on_multiple_faces() {
+        let outer = ["F.Cu", "B.Cu"];
+        let stack = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"];
+        for (layers, fills, eligible) in [
+            (&outer[..], &outer[..], false),
+            (&stack[..], &stack[1..2], false),
+            (&stack[..], &stack[1..3], true),
+        ] {
+            let boundary = [[5, 5], [95, 5], [95, 95], [5, 95]];
+            let layer_fills: Vec<_> = fills
+                .iter()
+                .map(|layer| json!({"layer":layer,"polygons":[{"outer":boundary}]}))
+                .collect();
+            let input = serde_json::from_value(json!({
+                "version":1, "source_id":"1".repeat(64), "layer":"F.Cu", "layers":layers,
+                "bounds":{"min":[0,0],"max":[100,100]},
+                "rules":{"width_nm":2,"grid_nm":2,"clearance_nm":1,"edge_clearance_nm":0},
+                "nets":[{"id":1,"name":"plane"}], "pads":[], "tracks":[], "max_expansions":10000,
+                "zones":[{
+                    "id":"30000000-0000-4000-8000-000000000001", "net":1, "layers":fills,
+                    "connection":"solid", "refillable":true, "filled":true, "outer":boundary,
+                    "layer_fills":layer_fills
+                }]
+            }))
+            .unwrap();
+            let model = BoardModel::new_with_control(input, None, false).unwrap();
+            assert_eq!(model.supports_multilayer_grid(), eligible);
+            let arms = portfolio_arms(4, model.supports_multilayer_grid());
+            assert_eq!(SolveStrategy::for_arm(arms[3]).bank_skew_first, eligible);
+        }
+    }
+
+    #[test]
+    fn four_workers_cover_both_grid_and_channel_recovery_on_multilayer_fills() {
+        for workers in 4..=NUM_PORTFOLIO_ARMS {
+            let strategies = portfolio_arms(workers, true)
+                .iter()
+                .map(|&id| SolveStrategy::for_arm(id))
+                .collect::<Vec<_>>();
+            assert!(strategies.iter().any(|s| s.seed_drilled_pairs));
+            assert!(strategies.iter().any(|s| s.bank_skew_first));
+            assert!(strategies
+                .iter()
+                .any(|s| s.net_order == NetOrderMode::EscapeConstrained));
+            if workers >= 5 {
+                assert!(strategies.iter().any(|s| s.keep_bidir_small_targets));
+            }
+        }
+    }
+
+    #[test]
+    fn worker_counts_preserve_baseline_and_add_distinct_stable_strategy_ids() {
+        for grid in [false, true] {
+            let mut previous = &[][..];
+            for workers in 0..=NUM_PORTFOLIO_ARMS + 1 {
+                let ids = portfolio_arms(workers, grid);
+                let count = workers.clamp(1, NUM_PORTFOLIO_ARMS);
+                assert_eq!(ids.len(), count);
+                assert_eq!(ids[0], SolveStrategy::baseline().arm_index);
+                assert!(previous.iter().all(|id| ids.contains(id)));
+                for (i, &id) in ids.iter().enumerate() {
+                    assert_eq!(SolveStrategy::for_arm(id).arm_index, id);
+                    assert!(!ids[..i].contains(&id));
+                }
+                if !grid || !(4..=5).contains(&workers) {
+                    assert!(ids.iter().copied().eq(0..count));
+                }
+                previous = ids;
+            }
+        }
+    }
 }

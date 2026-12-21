@@ -3105,9 +3105,8 @@ fn solve_with_adapter_units_inner(
     // On drilled layouts, use one portfolio arm for free-space routing
     // between rows. The normal negotiator must still certify every unit.
     let shared = units.len() > 1 && supports_shared_search(tx.engine);
-    let multilayer_grid = tx.engine.strategy().bank_skew_first
-        && tx.engine.layer_count() > 2
-        && tx.engine.has_multilayer_refill;
+    let multilayer_grid =
+        tx.engine.strategy().bank_skew_first && tx.engine.supports_multilayer_grid();
     let drilled_grid = shared && two_layer_seed(tx.engine);
     let use_grid = units.len() > 1
         && adapter.as_single_ended().is_some()

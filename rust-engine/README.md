@@ -56,6 +56,15 @@ board that was published. Read both the process exit code and the result. Run
 `route-native --help` on the executable for options covering rules, limits, pair
 routing and length matching.
 
+On boards with inner copper layers and a refillable net occupying multiple
+layers, four workers include the bank-first strategy. It can seed a multilayer
+grid on drilled boards or reserve escape channels before the initial routes
+occupy them. A fifth worker adds bidirectional search with global negotiation.
+With six or more workers both strategies already participate.
+The number of strategies, per-strategy limits and tie-breaking order stay
+the same. Solve traces use the original strategy IDs, so a four-worker run
+on these boards produces IDs 0, 1, 2 and 5.
+
 On Edge.Cuts the Rust bridge accepts an unfilled `gr_circle` perimeter
 or a rectangle with up to 512 isolated rectangular or circular cutouts.
 Use unfilled `gr_rect` and `gr_circle` shapes. One rectangle, including
