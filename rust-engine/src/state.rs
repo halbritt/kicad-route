@@ -971,6 +971,22 @@ impl CopperStore {
         Ok(())
     }
 
+    /// The optional two-terminal shortcut may stage at most four new
+    /// tracks after journaling the previous net, with one nested frame.
+    /// Its search retains references to the originals and up to two
+    /// distinct projected endpoints per track. Normal checks still
+    /// guard each mutation and collection.
+    pub(crate) fn can_replace_branch(&self, net: u32, work: &WorkBudget) -> bool {
+        let tracks = self.by_net.get(&net).map_or(0, BTreeSet::len);
+        let vias = self.via_by_net.get(&net).map_or(0, BTreeSet::len);
+        let limits = work.limits();
+        tracks > 0
+            && vias > 0
+            && self.frames.len() < limits.max_depth
+            && self.journal.len() + tracks + vias + 4 <= limits.max_journal_entries
+            && 3 * tracks + vias + 12 <= limits.max_search_entries
+    }
+
     pub(crate) fn journal_len(&self) -> usize {
         self.journal.len()
     }

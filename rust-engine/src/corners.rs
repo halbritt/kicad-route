@@ -7,6 +7,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 mod junctions;
+mod plated;
 
 pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(), Failure> {
     // Keep the declared geometry of grouped, impedance-controlled and matched nets.
@@ -106,7 +107,8 @@ pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(
         engine.copper.remove_net(net, &engine.work)?;
         engine.insert_edges(net, edges)?;
     }
-    junctions::shorten(engine, &pads, &fixed, &via_nets)
+    junctions::shorten(engine, &pads, &fixed, &via_nets)?;
+    plated::shorten(engine, &pads, &fixed, &via_nets)
 }
 
 fn clipped_path(

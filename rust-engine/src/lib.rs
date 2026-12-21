@@ -3891,6 +3891,10 @@ impl Engine {
                 fixed_for_cleanup.insert(track.net);
             }
 
+            for via in tx.engine.copper.generated_vias() {
+                tx.engine.work.charge(1)?;
+                fixed_for_cleanup.insert(via.net);
+            }
             tx.engine.delay_profile_layers =
                 diff_pair::delay_profile_layers(tx.engine, &diff_state);
             let mut expanded = 0u64;
