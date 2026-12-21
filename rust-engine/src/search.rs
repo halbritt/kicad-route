@@ -26,7 +26,9 @@ pub(crate) mod thermal_stitch;
 pub(crate) use pad_forest::route_shared_footprint_branches;
 mod via_cache;
 use via_cache::ViaCache;
+mod forward;
 mod priority;
+use forward::ForwardRecords;
 mod records;
 use records::Records;
 mod reverse_sources;
@@ -3522,31 +3524,20 @@ fn walk_multilayer(
     let mut via_arena = ViaHistoryArena::new();
     let mut tv_arena = TrackViaBlockedArena::new();
     let mut queue = priority::Queue::<State>::new(prefer_higher_g);
-    let mut best = ForwardRecords::new();
     let track_run_origin = net != 0 && engine.input.rules.same_net_hole_clearance_nm > 0;
-    // Compare the subset histories and via counts within each group. All
-    // other fields must match, including the origin of a run whose copper
-    // contact can exempt its continuation from same-net hole clearance.
-    let settled_key = |s: State| State {
-        via_history: 0,
-        track_via_blocked: 0,
-        via_count: 0,
-        ..s
-    };
-    type Settled = FxHashMap<State, records::History<(u32, u32, u16, u64)>>;
-    let mut settled_by_pos = Settled::default();
+    let mut best = ForwardRecords::new(
+        !track_run_origin
+            && !track_via_count
+            && conflict_filter.zones.is_empty()
+            && track_via_conflicts.is_empty(),
+    );
     let can_cache_vias = frontier.is_some() && l_count >= 2;
     let only_through_vias =
         !engine.effective_rules.allow_blind_buried_vias && !engine.effective_rules.allow_microvias;
     let mut via_cache = ViaCache::new(only_through_vias);
     for &(at, layer, via_only) in starts {
         engine.work.search_storage(
-            queue.len()
-                + best.len()
-                + best.parents()
-                + via_arena.total_len
-                + tv_arena.total_len
-                + 2,
+            queue.len() + best.entries() + via_arena.total_len + tv_arena.total_len + 2,
         )?;
         engine.work.charge(1)?;
         let initial = State {
@@ -3574,28 +3565,6 @@ fn walk_multilayer(
         best.add_root(initial);
     }
 
-    let is_dominated_by_settled = |settled: &Settled,
-                                   arena: &ViaHistoryArena,
-                                   tv_arena: &TrackViaBlockedArena,
-                                   cand: State,
-                                   cand_g: u64,
-                                   work: &WorkBudget|
-     -> Result<bool, Failure> {
-        if let Some(list) = settled.get(&settled_key(cand)) {
-            for &(v1, tvb1, vc1, g1) in list.as_slice() {
-                work.charge(1)?;
-                if g1 <= cand_g
-                    && vc1 <= cand.via_count
-                    && arena.is_subset(v1, cand.via_history)
-                    && tv_arena.is_subset(tvb1, cand.track_via_blocked)
-                {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    };
-
     fn reconstruct_path(
         best: &ForwardRecords,
         work: &WorkBudget,
@@ -3608,8 +3577,8 @@ fn walk_multilayer(
         let mut s = goal_state;
         while let Some((previous, edge)) = best.parent(&s) {
             work.charge(1)?;
-            edges.push(*edge);
-            s = *previous;
+            edges.push(edge);
+            s = previous;
             points.push(s.at);
         }
         work.charge((points.len() + edges.len()) as u64)?;
@@ -3642,17 +3611,7 @@ fn walk_multilayer(
         }) {
             return Ok(path);
         }
-        if best.get(&state) != Some(&cost) {
-            continue;
-        }
-        if is_dominated_by_settled(
-            &settled_by_pos,
-            &via_arena,
-            &tv_arena,
-            state,
-            cost,
-            &engine.work,
-        )? {
+        if !best.popped(state, cost, &via_arena, &tv_arena, &engine.work)? {
             continue;
         }
         budget.check_before_expand(engine, *expanded, frontier.as_deref())?;
@@ -3665,10 +3624,9 @@ fn walk_multilayer(
                 // The coarser mesh can still join any one of them. Keep the
                 // full ordinary frontier for cheaper routes and other islands.
                 let tracks = allowed_track_layers(engine, net)?;
-                let occupied = best.len()
-                    + best.parents()
+                let occupied = best.entries()
                     + queue.len()
-                    + settled_by_pos.len()
+                    + best.settled()
                     + via_cache.len()
                     + via_arena.total_len
                     + tv_arena.total_len;
@@ -3773,23 +3731,14 @@ fn walk_multilayer(
                 }
             }
         }
-        let visit = (
-            state.via_history,
-            state.track_via_blocked,
-            state.via_count,
-            cost,
-        );
-        settled_by_pos
-            .entry(settled_key(state))
-            .and_modify(|entries| entries.push(visit))
-            .or_insert(records::History::One(visit));
+        best.visit(state, cost);
 
         if state.is_via_goal
             || (!state.via_only
                 && finished(
                     state.at,
                     state.layer as usize,
-                    best.parent(&state).map(|(_, e)| *e),
+                    best.parent(&state).map(|(_, e)| e),
                 )?)
         {
             if let Some(path) = mesh_path.take_if(|p| p.steps <= cost) {
@@ -3939,26 +3888,11 @@ fn walk_multilayer(
                 };
                 let step_cost = engine.layer_policy.step(state.layer as usize, step_penalty);
                 let g = add_search_cost(cost, step_cost)?;
-                let Some(extra) = best.extra(&next, g, false) else {
+                let Some(extra) = best.extra(next, g, &via_arena, &tv_arena, &engine.work)? else {
                     continue;
                 };
-                if is_dominated_by_settled(
-                    &settled_by_pos,
-                    &via_arena,
-                    &tv_arena,
-                    next,
-                    g,
-                    &engine.work,
-                )? {
-                    continue;
-                }
                 engine.work.search_storage(
-                    queue.len()
-                        + best.len()
-                        + best.parents()
-                        + via_arena.total_len
-                        + tv_arena.total_len
-                        + extra,
+                    queue.len() + best.entries() + via_arena.total_len + tv_arena.total_len + extra,
                 )?;
                 engine.work.charge(1)?;
                 best.update(
@@ -4079,26 +4013,11 @@ fn walk_multilayer(
                 };
                 let total_v_cost = engine.layer_policy.via_step(v_cost, v_penalty)?;
                 let g = add_search_cost(cost, total_v_cost)?;
-                let Some(extra) = best.extra(&next, g, false) else {
+                let Some(extra) = best.extra(next, g, &via_arena, &tv_arena, &engine.work)? else {
                     continue;
                 };
-                if is_dominated_by_settled(
-                    &settled_by_pos,
-                    &via_arena,
-                    &tv_arena,
-                    next,
-                    g,
-                    &engine.work,
-                )? {
-                    continue;
-                }
                 engine.work.search_storage(
-                    queue.len()
-                        + best.len()
-                        + best.parents()
-                        + via_arena.total_len
-                        + tv_arena.total_len
-                        + extra,
+                    queue.len() + best.entries() + via_arena.total_len + tv_arena.total_len + extra,
                 )?;
                 engine.work.charge(1)?;
                 best.update(next, g, (state, PathEdge::Via(pv)));
@@ -4129,8 +4048,6 @@ struct BiKey {
     arrived_by_via: bool,
 }
 
-type ForwardRecords = Records<State, (State, PathEdge)>;
-
 // Bidirectional walks have no direction, path history or pending hole
 // restrictions in the key. Retain the ordering of the other State fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -4151,20 +4068,20 @@ impl Position {
     // Two offset 28-bit coordinates and eight layer/arrival bits.
     #[inline]
     fn encode(key: ForwardKey) -> Option<Self> {
+        let code =
+            (key.arrived_by_via as u8) << 2 | (key.is_via_goal as u8) << 1 | key.via_only as u8;
+        Self::with_code(key.at, key.layer, code)
+    }
+
+    #[inline]
+    fn with_code(at: Point, layer: u8, code: u8) -> Option<Self> {
         const _: () = assert!(crate::model::MAX_NM < (1 << 27));
-        let x = key.at[0].wrapping_add(1 << 27) as u64;
-        let y = key.at[1].wrapping_add(1 << 27) as u64;
-        if (x | y) >= 1 << 28 || key.layer >= 32 {
+        let x = at[0].wrapping_add(1 << 27) as u64;
+        let y = at[1].wrapping_add(1 << 27) as u64;
+        if (x | y) >= 1 << 28 || layer >= 32 || code > 7 {
             return None;
         }
-        Some(Self(
-            x << 36
-                | y << 8
-                | (key.layer as u64) << 3
-                | (key.arrived_by_via as u64) << 2
-                | (key.is_via_goal as u64) << 1
-                | key.via_only as u64,
-        ))
+        Some(Self(x << 36 | y << 8 | (layer as u64) << 3 | code as u64))
     }
 
     #[inline]

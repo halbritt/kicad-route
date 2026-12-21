@@ -1187,6 +1187,15 @@ resource defaults, not board-specific routing settings.
 | `max_journal_entries` | 1,000,000 | 1,000,000 | All retained undo entries, including inner commits |
 | `max_depth` | 64 | 256 | Active transaction frames, including routing method scopes |
 
+One-way searches can store cost, predecessor and settlement information
+together when future moves depend only on position, layer and arrival
+flags. The compact key retains the incoming track direction and distinguishes
+via-only sources from via arrivals. Searches that need a via count, via
+conflict histories or a track run origin keep the full state. Both forms
+charge the same logical queue, state and parent entries. A cheaper path
+can reopen a settled state, and each previous visit still counts toward
+the work limit when checking dominance.
+
 `Engine::new` admits input cardinality before indexing/validation. Net names
 are at most 1,024 UTF-8 bytes (the refusal reason states this limit); IDs have
 their existing fixed sizes. Validation uses
