@@ -103,6 +103,14 @@ the clearance limit. The additional index allows 65,536 entries, reserving
 64 per arc and one per circle. Older requests without this field retain
 polygon-only behavior.
 
+On boards with curves the spatial index also records a 64 × 64 grid
+of occupied cells. It marks every cell touched by a polygon edge box,
+expanded arc chord box or circle box, including boundary contacts.
+A prefix sum checks the full swept box for an empty region in one
+charged lookup. A hit still requires the ordinary tree traversal and
+exact clearance tests. This filter never decides board containment.
+The grid adds 8,450 bytes of shared prefix data per curved board.
+
 Cutouts must lie strictly inside the perimeter. Each cutout box must be
 more than 16 nm from the perimeter and from every other cutout box.
 Circle boxes include both the nominal circle and its polygon. Rectangular

@@ -13,6 +13,8 @@ const NONE_U32: u32 = u32::MAX;
 
 #[cfg(target_arch = "x86_64")]
 mod ordered;
+mod outline;
+pub(crate) use outline::OutlineIndex;
 #[cfg(target_arch = "x86_64")]
 mod packed;
 

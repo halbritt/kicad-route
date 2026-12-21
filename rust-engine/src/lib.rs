@@ -206,7 +206,7 @@ pub struct BoardModel {
     pad_spatial: Vec<StaticSpatialIndex<PadCore>>,
     min_pad_span: Vec<i64>,
     hole_spatial: StaticSpatialIndex<DrillGeom>,
-    outline_spatial: StaticSpatialIndex<EdgeGeom>,
+    outline_spatial: spatial::OutlineIndex,
     outline_rows: Vec<geometry::PolygonRows>,
     artwork_spatial: Vec<StaticSpatialIndex<ArtworkGeom>>,
     artwork_graphic_idx: Vec<Vec<usize>>,
@@ -362,7 +362,7 @@ fn seg_aabb(a: Point, b: Point, radius: i64) -> CopperAabb {
     ))
 }
 
-fn outline_index(outline: Option<&BoardOutline>) -> StaticSpatialIndex<EdgeGeom> {
+fn outline_index(outline: Option<&BoardOutline>) -> spatial::OutlineIndex {
     let mut items = Vec::new();
     if let Some(outline) = outline {
         let mut push = |(bounds, edge)| {
@@ -408,7 +408,7 @@ fn outline_index(outline: Option<&BoardOutline>) -> StaticSpatialIndex<EdgeGeom>
             }
         }
     }
-    StaticSpatialIndex::new(items)
+    spatial::OutlineIndex::new(items, outline.is_some_and(|o| !o.curves.is_empty()))
 }
 
 fn compute_static_mask_occupancy(
@@ -1677,7 +1677,7 @@ impl Engine {
         let gap2 = i128::from(width_nm) + 2 * i128::from(clearance_nm);
         let flow = self
             .outline_spatial
-            .visit_matching(sweep, None, &self.work, |_, &edge| {
+            .visit_matching(sweep, &self.work, |_, &edge| {
                 self.work.charge(1)?;
                 let near = match edge {
                     EdgeGeom::Segment { a: p, b: q, sag_nm } => geometry::segments_near(
