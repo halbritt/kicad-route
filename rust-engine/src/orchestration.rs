@@ -3121,18 +3121,15 @@ fn seed_kicad_config_dir(dst_root: &Path) {
     copy_dir_bounded(&src_root, dst_root, 0);
 }
 
-fn run_kicad_cli_drc(
+fn run_isolated_kicad_cli(
     board_path: &Path,
-    report_path: &Path,
-    refill_and_save: bool,
+    mut args: Vec<OsString>,
+    label: &str,
     abandoned: Option<&AtomicBool>,
     deadline: Instant,
     max_child_output_bytes: usize,
     stage_lease: Option<&std::process::ChildStdin>,
-) -> Result<
-    (apply::DrcReport, ChildProcessRecord),
-    (OperationStatus, String, Option<ChildProcessRecord>),
-> {
+) -> Result<ChildProcessRecord, (OperationStatus, String, Option<ChildProcessRecord>)> {
     let seq = OP_SEQ.fetch_add(1, Ordering::Relaxed);
     let env_root = board_path
         .parent()
@@ -3165,22 +3162,6 @@ fn run_kicad_cli_drc(
     }
     seed_kicad_config_dir(&cli_kicad_config);
 
-    let mut args: Vec<OsString> = vec![
-        "pcb".into(),
-        "drc".into(),
-        "--format".into(),
-        "json".into(),
-        "--severity-all".into(),
-        "--all-track-errors".into(),
-        "--units".into(),
-        "mm".into(),
-    ];
-    if refill_and_save {
-        args.push("--refill-zones".into());
-        args.push("--save-board".into());
-    }
-    args.push("--output".into());
-    args.push(report_path.as_os_str().to_os_string());
     args.push(board_path.as_os_str().to_os_string());
 
     let extra_env: [(&str, &Path); 9] = [
@@ -3205,7 +3186,7 @@ fn run_kicad_cli_drc(
         abandoned,
     );
     if !outcome.succeeded() {
-        let (st, msg) = parse_child_failure(&outcome, "native DRC");
+        let (st, msg) = parse_child_failure(&outcome, label);
         let mapped = match st {
             OperationStatus::Cancelled
             | OperationStatus::OperationTimeout
@@ -3218,16 +3199,56 @@ fn run_kicad_cli_drc(
         let tail = outcome.console_tail.as_deref().unwrap_or("console error");
         return Err((
             OperationStatus::NativeValidationFailed,
-            format!("native DRC emitted console error: {tail}"),
+            format!("{label} emitted console error: {tail}"),
             Some(outcome.record),
         ));
     }
+    Ok(outcome.record)
+}
+
+fn run_kicad_cli_drc(
+    board_path: &Path,
+    report_path: &Path,
+    refill_and_save: bool,
+    abandoned: Option<&AtomicBool>,
+    deadline: Instant,
+    max_child_output_bytes: usize,
+    stage_lease: Option<&std::process::ChildStdin>,
+) -> Result<
+    (apply::DrcReport, ChildProcessRecord),
+    (OperationStatus, String, Option<ChildProcessRecord>),
+> {
+    let mut args: Vec<OsString> = vec![
+        "pcb".into(),
+        "drc".into(),
+        "--format".into(),
+        "json".into(),
+        "--severity-all".into(),
+        "--all-track-errors".into(),
+        "--units".into(),
+        "mm".into(),
+    ];
+    if refill_and_save {
+        args.push("--refill-zones".into());
+        args.push("--save-board".into());
+    }
+    args.push("--output".into());
+    args.push(report_path.as_os_str().to_os_string());
+    let child = run_isolated_kicad_cli(
+        board_path,
+        args,
+        "native DRC",
+        abandoned,
+        deadline,
+        max_child_output_bytes,
+        stage_lease,
+    )?;
     let bytes =
         read_bounded_regular(report_path, MAX_REQUEST_BYTES, "native DRC report").map_err(|e| {
             (
                 OperationStatus::NativeValidationFailed,
                 format!("native DRC report unavailable: {}", e.into_status().1),
-                Some(outcome.record.clone()),
+                Some(child.clone()),
             )
         })?;
     let parsed = apply::parse_drc_report(&bytes).map_err(|e| {
@@ -3238,10 +3259,86 @@ fn run_kicad_cli_drc(
         (
             OperationStatus::NativeValidationFailed,
             msg,
-            Some(outcome.record.clone()),
+            Some(child.clone()),
         )
     })?;
-    Ok((parsed, outcome.record))
+    Ok((parsed, child))
+}
+
+// A full native check of the first draft has already shown that the
+// source needs a repair. On legacy boards we can stabilize KiCad's new
+// fields before checking the repair instead of repeating its refill.
+#[allow(clippy::too_many_arguments)]
+fn upgrade_legacy_repair(
+    source: &[u8],
+    before: &SavedBeforeDrc,
+    plan: &Output,
+    draft: &[u8],
+    net_names: &BTreeMap<u32, String>,
+    stage: impl FnOnce() -> Result<PathBuf, (OperationStatus, String)>,
+    deadline: Instant,
+    max_child_output_bytes: usize,
+    stage_lease: Option<&std::process::ChildStdin>,
+    result: &mut OperationResult,
+) -> Result<Option<Vec<u8>>, (OperationStatus, String, Option<ChildProcessRecord>)> {
+    let started = Instant::now();
+    let Some(reference) = legacy_fields::stable_fields(source, &before.board_bytes) else {
+        return Ok(None);
+    };
+    let path = stage().map_err(|(st, msg)| (st, msg, None))?;
+    let upgrade = run_isolated_kicad_cli(
+        &path,
+        vec!["pcb".into(), "upgrade".into()],
+        "native board upgrade",
+        None,
+        deadline,
+        max_child_output_bytes,
+        stage_lease,
+    );
+    let child = match upgrade {
+        Ok(child) => child,
+        // Older installations need not support pcb upgrade. Leave the
+        // original draft and its ordinary migration check intact.
+        Err((OperationStatus::NativeValidationFailed, msg, child)) => {
+            push_failed_phase(
+                result,
+                "native_repair_upgrade",
+                started.elapsed(),
+                msg,
+                child,
+            );
+            return Ok(None);
+        }
+        Err(failure) => return Err(failure),
+    };
+    let proposal = read_bounded_regular(&path, MAX_CANDIDATE_BYTES, "upgraded repair")
+        .ok()
+        .and_then(|raw| legacy_fields::stable_fields(source, &raw))
+        .filter(|bytes| {
+            let name = |net| net_names.get(&net).map(String::as_str);
+            let tracks = plan
+                .added_tracks
+                .iter()
+                .map(|t| ("segment", t.id.as_str(), name(t.net)));
+            let vias = plan
+                .added_vias
+                .iter()
+                .map(|v| ("via", v.id.as_str(), name(v.net)));
+            legacy_fields::same_design(&reference, bytes, draft, tracks.chain(vias))
+        });
+    let detail = if proposal.is_some() {
+        "staged converted footprint IDs for native repair"
+    } else {
+        "retained original repair after checking the native conversion"
+    };
+    result.phases.push(PhaseRecord {
+        phase: "native_repair_upgrade".into(),
+        status: "ok".into(),
+        detail: Some(detail.into()),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        child: Some(child),
+    });
+    Ok(proposal)
 }
 
 struct SavedBeforeDrc {
@@ -4820,6 +4917,38 @@ fn run_rust_apply_validate<'scope>(
                 if let Some(alt_bytes) = alternate {
                     return finish(alt_bytes, before_ref, result);
                 }
+                // A parallel check is bound to its exact input. Only
+                // prepare a repair that still needs a fresh native check.
+                if checked.is_none()
+                    && check_migration
+                    && !has_teardrops
+                    && admitted.dru_bytes.is_none()
+                {
+                    let t_upgrade = Instant::now();
+                    let stage = || {
+                        // Never use sidecars written by the upgrade for DRC.
+                        let dir = staging_dir.join("repair-upgrade");
+                        stage_candidate(&dir, &applied.bytes)?;
+                        Ok(dir.join(dest_name))
+                    };
+                    match upgrade_legacy_repair(
+                        &admitted.source_bytes,
+                        before_ref,
+                        route_output,
+                        &applied.bytes,
+                        &net_names,
+                        stage,
+                        deadline,
+                        config.max_child_output_bytes,
+                        stage_lease,
+                        result,
+                    ) {
+                        Ok(Some(bytes)) => applied.bytes = bytes,
+                        Ok(None) => {}
+                        Err((st, msg, child)) => return fail(result, t_upgrade, st, msg, child),
+                    }
+                }
+
                 early_drc = checked;
                 request_refill = false;
                 attempt += 1;

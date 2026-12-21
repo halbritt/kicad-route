@@ -87,6 +87,148 @@ pub(super) fn stable_fields(source: &[u8], saved: &[u8]) -> Option<Vec<u8>> {
     result
 }
 
+// The writer has already resolved centering, layers, sizes and locks in
+// the original draft. Compare those exact fields, even if a converted
+// segment or via still has its planned identifier. The new format uses
+// net names and explicitly disables legacy via treatments.
+fn same_addition(
+    draft: &str,
+    planned: &SexprNode<'_>,
+    converted: &str,
+    actual: &SexprNode<'_>,
+    net: &str,
+) -> bool {
+    if field(actual, "net") != Some(net) {
+        return false;
+    }
+    let mut fields = planned
+        .children()
+        .iter()
+        .filter(|f| f.head() != Some("net"));
+    let mut treatments = if actual.head() == Some("via") {
+        &["capping", "covering", "plugging", "filling"][..]
+    } else {
+        &[][..]
+    };
+    for f in actual.children() {
+        if f.head() == Some("net") {
+            // A number in quotes is a name. An unquoted number can
+            // select a different net by its legacy code.
+            if !matches!(
+                f.children()[0].kind,
+                crate::kicad_format::sexpr::SexprKind::Str(_)
+            ) {
+                return false;
+            }
+            continue;
+        }
+        if !treatments.is_empty() && f.head() == treatments.first().copied() {
+            let disabled = match treatments[0] {
+                "covering" | "plugging" => {
+                    f.children().len() == 2
+                        && field(f, "front") == Some("no")
+                        && field(f, "back") == Some("no")
+                }
+                _ => field(actual, treatments[0]) == Some("no"),
+            };
+            if !disabled {
+                return false;
+            }
+            treatments = &treatments[1..];
+            continue;
+        }
+        let Some(old) = fields.next() else {
+            return false;
+        };
+        if draft[old.span.start..old.span.end] != converted[f.span.start..f.span.end] {
+            return false;
+        }
+    }
+    fields.next().is_none() && treatments.is_empty()
+}
+
+/// KiCad chooses the representation of a legacy via, including explicit
+/// manufacturing settings. Keep its conversion only when every source
+/// form matches the independently saved reference. Check generated
+/// copper against the original draft. Recompute cached fill polygons.
+pub(super) fn same_design<'a>(
+    reference: &[u8],
+    candidate: &[u8],
+    draft: &[u8],
+    additions: impl DoubleEndedIterator<Item = (&'static str, &'a str, Option<&'a str>)>,
+) -> bool {
+    let Ok(a) = std::str::from_utf8(reference) else {
+        return false;
+    };
+    let Ok(b) = std::str::from_utf8(candidate) else {
+        return false;
+    };
+    let Ok(source) = parse_single_root(a, false) else {
+        return false;
+    };
+    let Ok(updated) = parse_single_root(b, false) else {
+        return false;
+    };
+    if source.head() != Some("kicad_pcb") || updated.head() != source.head() {
+        return false;
+    }
+    let Ok(draft) = std::str::from_utf8(draft) else {
+        return false;
+    };
+    let Ok(written) = parse_single_root(draft, false) else {
+        return false;
+    };
+    // CopperWriter appends the plan in order after all original forms.
+    let mut tail = written.children().iter().rev();
+    let mut inserted = BTreeMap::new();
+    for (kind, id, net) in additions.rev() {
+        let (Some(node), Some(name)) = (tail.next(), net) else {
+            return false;
+        };
+        if node.head() != Some(kind)
+            || field(node, "uuid") != Some(id)
+            || inserted.insert((kind, id), (node, name)).is_some()
+        {
+            return false;
+        }
+    }
+    let mut remaining = source.children().iter();
+    for node in updated.children() {
+        if let Some(kind @ ("via" | "segment")) = node.head() {
+            if let Some((old, net)) =
+                field(node, "uuid").and_then(|id| inserted.remove(&(kind, id)))
+            {
+                if !same_addition(draft, old, b, node, net) {
+                    return false;
+                }
+                continue;
+            }
+        }
+        let Some(old) = remaining.next() else {
+            return false;
+        };
+        if old.head() == Some("zone") && node.head() == Some("zone") {
+            let unfilled = |c: &&SexprNode<'_>| c.head() != Some("filled_polygon");
+            if !old
+                .children()
+                .iter()
+                .filter(unfilled)
+                .map(|c| &a[c.span.start..c.span.end])
+                .eq(node
+                    .children()
+                    .iter()
+                    .filter(unfilled)
+                    .map(|c| &b[c.span.start..c.span.end]))
+            {
+                return false;
+            }
+        } else if a[old.span.start..old.span.end] != b[node.span.start..node.span.end] {
+            return false;
+        }
+    }
+    inserted.is_empty() && remaining.next().is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +251,79 @@ mod tests {
 
     fn rewrite(original: &str, saved: &str) -> Option<String> {
         stable_fields(original.as_bytes(), saved.as_bytes()).map(|v| String::from_utf8(v).unwrap())
+    }
+
+    #[test]
+    fn conversion_may_add_only_planned_copper_and_change_fill_cache() {
+        let source = format!(
+            r#"(kicad_pcb (version 7) (net "GND") (via (uuid "{FP}"))
+            (zone (net "GND") (polygon (pts (xy 1 2))) (filled_polygon (layer "F.Cu"))))"#
+        );
+        let segment = format!(
+            r#"(segment (start 0 1) (end 2 3) (width 0.25) (layer "F.Cu") (net 1) (uuid "{A}"))"#
+        );
+        let via = format!(
+            r#"(via (at 2 3) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1) (uuid "{B}"))"#
+        );
+        let draft = format!("(kicad_pcb {segment} {via})");
+        let defaults = "(capping no) (covering (front no) (back no)) (plugging (front no) (back no)) (filling no)";
+        // KiCad can reorder copper and spell net codes as names.
+        let tracks = format!("{via} {segment}")
+            .replace("(net 1)", r#"(net "GND")"#)
+            .replacen("(net ", &format!("{defaults} (net "), 1);
+        let proposal = source
+            .replace(
+                "(net \"GND\") (via",
+                &format!("(net \"GND\") {tracks} (via"),
+            )
+            .replace(" (filled_polygon (layer \"F.Cu\"))", "");
+        let matches = |text: &str| {
+            same_design(
+                source.as_bytes(),
+                text.as_bytes(),
+                draft.as_bytes(),
+                [("segment", A, Some("GND")), ("via", B, Some("GND"))].into_iter(),
+            )
+        };
+        assert!(matches(&proposal));
+        assert!(matches(&proposal.replace(
+            "(xy 1 2)))",
+            "(xy 1 2))) (filled_polygon (layer \"B.Cu\"))"
+        )));
+        for changed in [
+            source.clone(),
+            proposal.replace(&tracks, ""),
+            proposal.replace("(segment ", "(via "),
+            proposal.replace(&tracks, &format!("{tracks} {tracks}")),
+            proposal.replace("(width 0.25)", "(width 0.2)"),
+            proposal.replace("(at 2 3)", "(at 3 2)"),
+            proposal.replace("(drill 0.4)", "(drill 0.3)"),
+            proposal.replace("(end 2 3)", "(end 4 3)"),
+            proposal.replace("(layer \"F.Cu\")", "(layer \"B.Cu\")"),
+            proposal.replace("(layers \"F.Cu\"", "(layers \"In1.Cu\""),
+            proposal.replace("(front no)", "(front yes)"),
+            proposal.replace(defaults, ""),
+            proposal.replace("(capping no)", "(capping yes)"),
+            proposal.replacen("(net \"GND\") (uuid", "(net GND) (uuid", 1),
+            proposal.replacen("(net \"GND\") (uuid", "(net \"VCC\") (uuid", 1),
+            proposal.replacen(
+                "(net \"GND\") (uuid",
+                "(net \"GND\") (net \"VCC\") (uuid",
+                1,
+            ),
+            proposal.replace("(size 0.8)", "(size 0.8) (locked yes)"),
+            proposal.replace(FP, A),
+            proposal.replace("1 2", "2 1"),
+            proposal.replace("GND", "VCC"),
+            proposal.replace("(version 7)", "(version 6)"),
+            proposal.replace("(polygon", "(filled_polygon"),
+            proposal.replace("kicad_pcb", "footprint"),
+            proposal.replace("(zone", "(keepout"),
+            proposal.replace(&format!(r#"(via (uuid "{FP}"))"#), ""),
+            "(truncated".into(),
+        ] {
+            assert!(!matches(&changed), "{changed}");
+        }
     }
 
     #[test]

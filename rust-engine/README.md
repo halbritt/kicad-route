@@ -160,6 +160,17 @@ stages the revised candidate for another native refill, DRC and connectivity
 check before verifying the pours. This extra pass takes time from the same
 operation deadline. Modern footprints and filtered routes skip this step.
 
+For a full-board refill repair of legacy footprints, the original native
+reference reveals whether KiCad generated new hidden fields. If the repair
+still needs a fresh check, the bridge can run `kicad-cli pcb upgrade` on
+a private copy first. This keeps KiCad's via manufacturing settings. The
+converted design must match the reference apart from the planned copper
+and cached fill polygons. Added copper must match the admitted draft,
+including nets, geometry, layers and drills. The bridge supplies the original
+project files again for full refill, DRC, connectivity and pour checks.
+An unavailable upgrade command or a mismatched conversion leaves the
+ordinary migration path in place. Both paths share the same deadline.
+
 When a refill repair competes with cheaper portfolio routes, each board
 gets its own KiCad check in a private directory. An idle worker can check
 the repair alongside up to three alternatives. The router considers the
