@@ -6208,6 +6208,69 @@ def test_saved_pour_reader_preserves_project_geometry_and_annuli(tmp_path, remov
     assert actual == expected
 
 
+@pytest.mark.parametrize(('layer', 'threads'), [
+    (pcbnew.B_Cu, 1), (pcbnew.B_Cu, 2), (pcbnew.F_Cu, 1),
+])
+def test_native_saved_pour_comparison(native_board, guarded_cli, tmp_path, layer, threads):
+    # The signal crosses the plane on the front only. Its clearance cutout
+    # must fail the zero-loss check even though the thermal stays intact.
+    run, audit_log = guarded_cli
+    engine = _built_rust_engine(run)
+    board = pcbnew.LoadBoard(str(native_board))
+    net = pcbnew.NETINFO_ITEM(board, 'SHIELD')
+    board.Add(net)
+    fp = pcbnew.FOOTPRINT(board)
+    fp.SetReference('G1')
+    fp.SetPosition(pcbnew.VECTOR2I(3_000_000, 16_000_000))
+    board.Add(fp)
+    pad = pcbnew.PAD(fp)
+    pad.SetNumber('1')
+    pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+    pad.SetShape(pcbnew.PAD_SHAPE_CIRCLE)
+    pad.SetSize(pcbnew.VECTOR2I(1_500_000, 1_500_000))
+    pad.SetPosition(fp.GetPosition())
+    layers = pcbnew.LSET()
+    layers.AddLayer(layer)
+    pad.SetLayerSet(layers)
+    pad.SetNet(net)
+    fp.Add(pad)
+    zone = pcbnew.ZONE(board)
+    zone.SetLayer(layer)
+    zone.SetNet(net)
+    zone.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_NEVER)
+    zone.SetPadConnection(pcbnew.ZONE_CONNECTION_THERMAL)
+    _add_rect_outline(zone.Outline(), 1_000_000, 1_000_000, 19_000_000, 19_000_000)
+    board.Add(zone)
+    assert pcbnew.SaveBoard(str(native_board), board)
+    original = native_board.read_bytes()
+    rules = tmp_path / 'rules.json'
+    rules.write_text(json.dumps(RULES))
+    output = tmp_path / 'checked.kicad_pcb'
+    proc = run([str(engine), 'route-native', str(native_board), str(output),
+                '--rules', str(rules), '--threads', str(threads),
+                '--pour-area-loss', '0', '--pour-min-spokes', '4'], check=False)
+    assert native_board.read_bytes() == original
+    op = json.loads(proc.stdout)
+    assert op['export_backend'] == op['apply_backend'] == 'rust'
+    detail = next(p['detail'] or '' for p in op['phases'] if p['phase'] == 'native_apply_validate')
+    if layer == pcbnew.F_Cu:
+        assert proc.returncode and op['status'] == 'native_validation_failed'
+        assert 'area_loss:SHIELD@F.Cu' in detail
+        assert not output.exists() and not op['publication']['published']
+        assert any(json.loads(row).get('allowed') for row in audit_log.read_text().splitlines())
+        return
+    assert proc.returncode == 0 and op['status'] == 'complete', proc.stderr
+    assert op['publication']['published']
+    facts = bridge._extract_pour_facts(output, comparison_only=True)
+    thermal = facts['pads']['G1.1@B.Cu']
+    assert thermal['touches_fill'] and thermal['in_main'] and thermal['spokes'] == 4
+    if run(['kicad-cli', 'version']).stdout.strip() == '10.0.9':
+        assert 'verified unchanged pour contacts' in detail
+        assert not audit_log.exists()
+    else:
+        assert any(json.loads(row).get('allowed') for row in audit_log.read_text().splitlines())
+
+
 def test_pour_facts_cli_and_zoned_route_native(native_board, guarded_cli, tmp_path):
     run, audit_log = guarded_cli
     engine = _built_rust_engine(run)

@@ -3342,6 +3342,7 @@ fn upgrade_legacy_repair(
 }
 
 struct SavedBeforeDrc {
+    simple_pours: Option<stable_pour::Reference>,
     board_path: PathBuf,
     board_bytes: Vec<u8>,
     report: apply::DrcReport,
@@ -3449,7 +3450,16 @@ fn prepare_before_drc_in_dir(
     } else {
         admitted.source_bytes.clone()
     };
+    let simple_pours = if refill_and_save && admitted.bridge_is_stock {
+        stable_pour::Reference::from_save(
+            &board_bytes,
+            report.raw.get("kicad_version").and_then(|v| v.as_str()),
+        )
+    } else {
+        None
+    };
     Ok(SavedBeforeDrc {
+        simple_pours,
         board_path: before_board,
         board_bytes,
         report,
@@ -3638,6 +3648,7 @@ struct PourFactsReport {
 }
 
 mod pour;
+mod stable_pour;
 
 fn run_pour_facts_check(
     config: &OperationConfig,
@@ -4423,7 +4434,7 @@ fn run_rust_apply_validate<'scope>(
                     needs_refill,
                 )
         });
-        let detail = prior.as_ref().map(|c| c.detail.to_owned());
+        let mut detail = prior.as_ref().map(|c| c.detail.to_owned());
         let checked = match prior.map(|c| c.result).transpose() {
             Ok(Some(mut check)) => {
                 if let Some(saved) = check.reference.take() {
@@ -4511,7 +4522,15 @@ fn run_rust_apply_validate<'scope>(
         let after_report_path = after_dir.join("after-drc.json");
         let need_before = saved_before_drc.is_none();
         let before_dir = attempt_dir.join("before");
-        if attempt == 0 && has_copper_zones && config.threads >= 2 && prepared.is_none() {
+        if attempt == 0
+            && has_copper_zones
+            && config.threads >= 2
+            && prepared.is_none()
+            && !saved_before_drc
+                .as_ref()
+                .and_then(|s| s.simple_pours.as_ref())
+                .is_some_and(|reference| reference.likely_unchanged(route_output))
+        {
             let before_path = saved_before_drc.as_ref().map_or_else(
                 || {
                     before_dir.join(
@@ -5001,6 +5020,26 @@ fn run_rust_apply_validate<'scope>(
                     check_migration = false;
                     attempt += 1;
                     continue;
+                } else if has_copper_zones
+                    && prepared.is_none()
+                    && before_ref.simple_pours.as_ref().is_some_and(|reference| {
+                        reference.preserved(
+                            &before_ref.board_bytes,
+                            &saved_candidate_bytes,
+                            after_report
+                                .raw
+                                .get("kicad_version")
+                                .and_then(|v| v.as_str()),
+                        )
+                    })
+                {
+                    check_cancel_or_deadline(deadline)?;
+                    let proof = "verified unchanged pour contacts from both native refills";
+                    detail = Some(match detail {
+                        Some(prior) => format!("{prior}, {proof}"),
+                        None => proof.to_owned(),
+                    });
+                    None
                 } else if has_copper_zones {
                     let pour_report_path = attempt_dir.join("pour-facts.json");
                     run_pour_facts_check(
@@ -5429,6 +5468,11 @@ fn execute_staged_phases(
         // exits without a publishable plan, drop cancels the worker.
         let prepared = if use_rust_bridge && input_has_zones && config.threads >= 2 {
             saved_before_drc.as_ref().and_then(|saved| {
+                // Wait for the plan if the saved board may admit an exact
+                // comparison of the fills without importing pcbnew.
+                if saved.simple_pours.is_some() {
+                    return None;
+                }
                 let mut worker = pour::Prepared::start(
                     scope,
                     config,

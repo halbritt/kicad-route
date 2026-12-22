@@ -209,6 +209,7 @@ mod tests {
     #[test]
     fn a_different_refill_is_never_publication_evidence() {
         let before = SavedBeforeDrc {
+            simple_pours: None,
             board_path: Default::default(),
             board_bytes: vec![],
             child: None,

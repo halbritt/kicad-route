@@ -166,6 +166,16 @@ source refill during routing. It compares the source and candidate only after
 KiCad refills the candidate. Boards without copper zones need no Python
 pour check. Overlapping phase times can sum to more than elapsed wall time.
 
+For small KiCad 10.0.9 saves (up to 2 MiB each), Rust can verify unchanged
+pour contacts directly. It requires one filled polygon per poured net on
+an outer layer, fixed pad and via layers, and no teardrops or footprint
+zones. Both native refills and DRC checks still run. Every original saved
+item must match byte for byte in order, including the fill vertices and
+pad settings. Only ordinary new segments and vias may appear. They can add
+connections without isolating a pad from its net's sole fill or removing
+thermal spokes. The `native_apply_validate` phase reports this check.
+Changed fills, competing islands and uncertain cases use `pour-facts`.
+
 Applying a plan independently validates the saved native board before
 publishing it. New tracks and vias must belong to the nets selected by the
 retained request, and any reported pair or bus must stay inside that selection.
