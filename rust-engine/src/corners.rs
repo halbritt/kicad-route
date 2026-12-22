@@ -6,6 +6,7 @@ use crate::{
     Engine,
 };
 use std::collections::{BTreeMap, BTreeSet};
+mod detours;
 mod junctions;
 mod plated;
 
@@ -108,7 +109,8 @@ pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(
         engine.insert_edges(net, edges)?;
     }
     junctions::shorten(engine, &pads, &fixed, &via_nets)?;
-    plated::shorten(engine, &pads, &fixed, &via_nets)
+    plated::shorten(engine, &pads, &fixed, &via_nets)?;
+    detours::shorten(engine, &pads, &fixed, &via_nets)
 }
 
 fn clipped_path(

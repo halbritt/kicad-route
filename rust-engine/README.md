@@ -967,6 +967,21 @@ also overlaps that track, the router divides the host at the tap. Both pieces
 retain the host’s geometry and width. The same rule applies when the branch
 was inserted first.
 
+After routing, the engine can remove a redundant through-via from a
+single-ended signal. It builds a contact graph on the generated tracks,
+vias and terminal pads. A net must fit in one 128-bit mask. Removing the
+via must leave every other item connected. The engine can then discard
+incident traces whose remaining neighbors already touch one another.
+Every affected trace end must still have support at a junction or a pad.
+Every affected via must still reach tracks on two different layers.
+The engine rechecks connectivity after applying the deletions.
+
+This pass skips nets with original conductors, zones, routed pairs,
+protected paths or whole-net length constraints. It leaves grouped and
+impedance-controlled jobs unchanged. Graph checks cost work units and use
+only part of the unspent work allowance. Existing transaction and storage
+limits continue to apply.
+
 The native importer preserves a footprint's duplicate-number jumper flag and
 its custom jumper pad groups. Overlapping groups connect through pad instances
 present on the same net. These connections can span layers and keep all

@@ -367,6 +367,13 @@ impl CopperStore {
         self.by_net.contains_key(&net) || self.via_by_net.contains_key(&net)
     }
 
+    pub(crate) fn generated_counts(&self, net: u32) -> (usize, usize) {
+        (
+            self.by_net.get(&net).map_or(0, BTreeSet::len),
+            self.via_by_net.get(&net).map_or(0, BTreeSet::len),
+        )
+    }
+
     pub(crate) fn net_generated_tracks(&self, net: u32) -> Vec<&Track> {
         self.by_net
             .get(&net)
@@ -977,8 +984,7 @@ impl CopperStore {
     /// distinct projected endpoints per track. Normal checks still
     /// guard each mutation and collection.
     pub(crate) fn can_replace_branch(&self, net: u32, work: &WorkBudget) -> bool {
-        let tracks = self.by_net.get(&net).map_or(0, BTreeSet::len);
-        let vias = self.via_by_net.get(&net).map_or(0, BTreeSet::len);
+        let (tracks, vias) = self.generated_counts(net);
         let limits = work.limits();
         tracks > 0
             && vias > 0
