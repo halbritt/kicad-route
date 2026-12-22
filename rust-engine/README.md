@@ -197,6 +197,14 @@ or already loaded project, and any pad or via that may lose an unused
 annulus select the general board loader. Both modes use the original
 KiCad CLI DRC reports.
 
+On a measured two-layer route, removing a whole dangling segment can
+disconnect a branch along it. When KiCad finds no opens or new errors,
+Rust can trim the loose end back to an interior junction. It requires two
+surviving generated tracks on the same net and layer, one at the fixed end
+and one landing on the segment. The scan counts against the original work limit.
+The trim preserves the track ID and width. The router refills the changed
+board and checks it again before publication.
+
 When measured routing finishes with a verified refill, Rust can reuse
 that KiCad report and saved board for the first publication attempt.
 It serializes the complete plan again and requires identical draft bytes,

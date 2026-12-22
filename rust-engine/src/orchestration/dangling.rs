@@ -1,29 +1,17 @@
-//! Retry a rejected plan when KiCad identifies a single dangling branch.
+//! Clean generated branches identified as dangling by KiCad.
 //! The caller must reapply the edits and repeat native validation. A track
 //! may contact copper along its length, even with one unconnected endpoint.
-use crate::model::{Input, Output};
-use std::collections::BTreeMap;
+use crate::geometry::{point_near_segment, segments_near, tracks_land_together};
+use crate::model::{Input, Output, Track};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn prune_branch(
     input: &Input,
     plan: &mut Output,
     introduced: &BTreeMap<String, usize>,
 ) -> Option<String> {
-    // Avoid changing tuned or coupled geometry. Multiple reports can
-    // describe interacting branches, so leave those plans untouched.
-    if introduced.len() != 1
-        || !plan.diff_pairs.is_empty()
-        || !plan.bus_groups.is_empty()
-        || input.routing_options.as_ref().is_some_and(|o| {
-            o.bus.is_some()
-                || o.diff_pairs_mode.is_some()
-                || !o.explicit_pairs.is_empty()
-                || o.length_match_tolerance_nm.is_some()
-                || !o.length_match_groups.is_empty()
-                || !o.ac_couple_chains.is_empty()
-                || !o.net_filters.is_empty()
-        })
-    {
+    // Multiple reports can describe interacting branches.
+    if introduced.len() != 1 || !unconstrained_route(input, plan) {
         return None;
     }
     let (key, &1) = introduced.first_key_value()? else {
@@ -63,6 +51,102 @@ pub(super) fn prune_branch(
     }
     plan.work_used = work;
     Some(tracks.remove(index).id)
+}
+
+fn unconstrained_route(input: &Input, plan: &Output) -> bool {
+    plan.diff_pairs.is_empty()
+        && plan.bus_groups.is_empty()
+        && !input.routing_options.as_ref().is_some_and(|o| {
+            o.bus.is_some()
+                || o.diff_pairs_mode.is_some()
+                || !o.explicit_pairs.is_empty()
+                || o.length_match_tolerance_nm.is_some()
+                || !o.length_match_groups.is_empty()
+                || !o.ac_couple_chains.is_empty()
+                || !o.net_filters.is_empty()
+        })
+}
+
+// Use only generated, surviving copper as evidence. A dangling end can
+// extend past an interior junction. Dropping the whole segment would split
+// the two remaining runs. The next native refill still checks the result.
+fn shorten_to_junction(branch: &mut Track, peers: &[Track], marked: &BTreeSet<&str>) -> bool {
+    let touches = |a: &Track, b: &Track| {
+        segments_near(
+            a.start,
+            a.end,
+            b.start,
+            b.end,
+            i128::from(a.width_nm) + i128::from(b.width_nm),
+            true,
+        )
+    };
+    let mut contacts = peers.iter().filter(|t| {
+        t.net == branch.net
+            && t.layer == branch.layer
+            && !marked.contains(t.id.as_str())
+            && touches(t, branch)
+    });
+    let (Some(a), Some(b), None) = (contacts.next(), contacts.next(), contacts.next()) else {
+        return false;
+    };
+    if touches(a, b) {
+        return false;
+    }
+    // A contact computed in integer nanometres can be rounded by half a
+    // nanometre. Snap to the actual neighboring endpoint. Do not infer a
+    // junction from an arbitrary crossing or adjacent copper.
+    let endpoint = |t: &Track| {
+        let mut on_line = [t.start, t.end]
+            .into_iter()
+            .filter(|&p| point_near_segment(p, branch.start, branch.end, 1, true));
+        let p = on_line.next()?;
+        on_line.next().is_none().then_some(p)
+    };
+    let (Some(p), Some(q)) = (endpoint(a), endpoint(b)) else {
+        return false;
+    };
+    let mut trimmed = branch.clone();
+    match ([p, q].contains(&branch.start), [p, q].contains(&branch.end)) {
+        (true, false) => trimmed.end = if p == branch.start { q } else { p },
+        (false, true) => trimmed.start = if p == branch.end { q } else { p },
+        _ => return false,
+    }
+    if trimmed.start == trimmed.end
+        || !tracks_land_together(&trimmed, a)
+        || !tracks_land_together(&trimmed, b)
+    {
+        return false;
+    }
+    *branch = trimmed;
+    true
+}
+
+/// Keep the original plan as the contact snapshot throughout the pass.
+/// Never rely on a track that the same report marked for removal.
+pub(super) fn clean_measured(
+    input: &Input,
+    plan: &Output,
+    marked: &BTreeSet<&str>,
+    tracks: &mut Vec<Track>,
+    work: &mut u64,
+) -> bool {
+    // Reserve a complete pass over the peer list for each flagged track.
+    let scan = plan.added_tracks.len() as u64;
+    let allow_trim = unconstrained_route(input, plan);
+    let mut changed = false;
+    tracks.retain_mut(|t| {
+        if t.locked || !marked.contains(t.id.as_str()) {
+            return true;
+        }
+        changed = true;
+        if !allow_trim || scan > input.limits.max_work.saturating_sub(*work) {
+            return false;
+        }
+        *work += scan;
+        shorten_to_junction(t, &plan.added_tracks, marked)
+    });
+    changed
 }
 
 #[cfg(test)]
@@ -193,5 +277,164 @@ mod tests {
         input.routing_options = None;
         input.limits.max_work = 29;
         unchanged(&input, plan, warning(ID));
+    }
+
+    fn loose_tail() -> (Input, Output) {
+        let (input, mut plan) = junction();
+        for t in &mut plan.added_tracks {
+            t.width_nm = 100_000;
+        }
+        let [a, branch, b] = plan.added_tracks.as_mut_slice() else {
+            unreachable!()
+        };
+        a.start = [0, -1_000_000];
+        a.end = [0, 0];
+        branch.start = [0, 0];
+        branch.end = [4_000_000, 0];
+        b.start = [2_000_000, 0];
+        b.end = [2_000_000, 1_000_000];
+        (input, plan)
+    }
+
+    #[test]
+    fn trims_only_the_excess_past_a_live_junction_in_either_direction() {
+        for reverse in [false, true] {
+            let (mut input, mut plan) = loose_tail();
+            input.limits.max_work = 23;
+            if reverse {
+                let t = &mut plan.added_tracks[1];
+                std::mem::swap(&mut t.start, &mut t.end);
+            }
+            let mut work = 20;
+            let mut tracks = plan.added_tracks.clone();
+            assert!(clean_measured(
+                &input,
+                &plan,
+                &BTreeSet::from([ID]),
+                &mut tracks,
+                &mut work
+            ));
+            let mut expected = plan.added_tracks.clone();
+            let contact = expected[2].start;
+            if reverse {
+                expected[1].start = contact;
+            } else {
+                expected[1].end = contact;
+            }
+            assert_eq!(tracks, expected);
+            assert_eq!(work, 23);
+            assert_ne!(tracks, plan.added_tracks);
+        }
+    }
+
+    #[test]
+    fn respects_integer_rounding_at_an_oblique_junction() {
+        let (_, mut plan) = loose_tail();
+        let tracks = &mut plan.added_tracks;
+        tracks[1].end = [4_000_000, 1_000_001];
+        tracks[2].start = [2_000_000, 500_001];
+        let mut branch = tracks[1].clone();
+        assert!(shorten_to_junction(
+            &mut branch,
+            tracks,
+            &BTreeSet::from([ID])
+        ));
+        assert_eq!(branch.end, tracks[2].start);
+        tracks[2].start[1] += 1;
+        let mut untouched = tracks[1].clone();
+        assert!(!shorten_to_junction(
+            &mut untouched,
+            tracks,
+            &BTreeSet::from([ID])
+        ));
+        assert_eq!(untouched, tracks[1]);
+    }
+
+    #[test]
+    fn rejects_crossings_ambiguity_and_already_connected_neighbors() {
+        let (_, plan) = loose_tail();
+        let refuse = |v: Vec<Track>| {
+            let mut t = v[1].clone();
+            assert!(!shorten_to_junction(&mut t, &v, &BTreeSet::from([ID])));
+            assert_eq!(t, v[1]);
+        };
+        let mut peers = plan.added_tracks.clone();
+        peers[2].start[1] = -500_000;
+        refuse(peers);
+        let mut peers = plan.added_tracks.clone();
+        peers[2].start[0] = 20_000;
+        refuse(peers);
+        let mut peers = plan.added_tracks.clone();
+        peers[2].net = 2;
+        refuse(peers);
+        let mut peers = plan.added_tracks.clone();
+        peers[2].layer = "B.Cu".into();
+        refuse(peers);
+        let mut peers = plan.added_tracks.clone();
+        peers[2].end = [3_000_000, 0];
+        refuse(peers);
+        let mut peers = plan.added_tracks.clone();
+        let mut extra = peers[2].clone();
+        extra.id = "00000000-0000-0000-0000-000000000004".into();
+        extra.start[0] += 1_000_000;
+        peers.push(extra);
+        refuse(peers);
+    }
+
+    #[test]
+    fn skips_locked_stubs_and_excludes_other_pending_removals() {
+        let (input, mut plan) = loose_tail();
+        let mut done = 20;
+        plan.added_tracks[1].locked = true;
+        let mut tracks = plan.added_tracks.clone();
+        assert!(!clean_measured(
+            &input,
+            &plan,
+            &BTreeSet::from([ID]),
+            &mut tracks,
+            &mut done
+        ));
+        assert_eq!(tracks, plan.added_tracks);
+        assert_eq!(done, 20);
+        plan.added_tracks[1].locked = false;
+        let mut tracks = plan.added_tracks.clone();
+        let marked = BTreeSet::from([ID, plan.added_tracks[2].id.as_str()]);
+        assert!(clean_measured(
+            &input,
+            &plan,
+            &marked,
+            &mut tracks,
+            &mut done
+        ));
+        assert_eq!(tracks, plan.added_tracks[..1]);
+    }
+
+    #[test]
+    fn falls_back_to_whole_tail_removal_without_scan_budget_or_on_tuned_nets() {
+        for tuned in [false, true] {
+            let (mut input, plan) = loose_tail();
+            if tuned {
+                input.routing_options = Some(RoutingOptions {
+                    net_filters: vec!["CLK".into()],
+                    ..Default::default()
+                });
+            } else {
+                input.limits.max_work = 22;
+            }
+            let mut work = 20;
+            let mut tracks = plan.added_tracks.clone();
+            assert!(clean_measured(
+                &input,
+                &plan,
+                &BTreeSet::from([ID]),
+                &mut tracks,
+                &mut work
+            ));
+            assert_eq!(work, 20);
+            assert_eq!(
+                tracks,
+                [plan.added_tracks[0].clone(), plan.added_tracks[2].clone()]
+            );
+        }
     }
 }

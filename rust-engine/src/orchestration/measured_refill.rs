@@ -292,10 +292,11 @@ pub(super) fn initial(
                     break;
                 }
                 work += inspected;
-                let count = tracks.len() + vias.len();
-                tracks.retain(|t| t.locked || !stubs.contains(t.id.as_str()));
+                let changed =
+                    dangling::clean_measured(&original, &output, &stubs, &mut tracks, &mut work);
+                let before = vias.len();
                 vias.retain(|v| v.locked || !stubs.contains(v.id.as_str()));
-                if tracks.len() + vias.len() < count {
+                if changed || vias.len() < before {
                     pending = Some(output);
                     continue;
                 }
