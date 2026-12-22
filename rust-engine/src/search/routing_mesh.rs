@@ -381,7 +381,7 @@ impl Mesh<'_> {
         // leaving a share to search between the registered entries.
         let optional_expansions =
             stop.saturating_sub(*expanded) / (starts.len() + targets.len() + 1) as u64;
-        let mut expand = || {
+        let mut expand = |expanded: &mut u64| {
             if *expanded >= stop {
                 return Ok(false);
             }
@@ -403,6 +403,11 @@ impl Mesh<'_> {
         };
         let mut plated_layers = 0;
         for target in targets {
+            // A terminal's local drill search can use the last expansion.
+            // Connecting two entries still needs at least one mesh step.
+            if *expanded >= stop {
+                return Ok(None);
+            }
             let mut attach = |center, layer, plated| -> Result<(), Failure> {
                 let layer = layer as u8;
                 ends.push((center, layer));
@@ -417,7 +422,7 @@ impl Mesh<'_> {
                         track_ok,
                         goals.len(),
                         optional_expansions,
-                        &mut expand,
+                        &mut || expand(expanded),
                     )?
                 };
                 for (node, cost, edges) in portals {
@@ -445,7 +450,7 @@ impl Mesh<'_> {
                 attach(center, layer, false)?;
             }
         }
-        if goals.is_empty() {
+        if goals.is_empty() || *expanded >= stop {
             return Ok(None);
         }
         if let MeshPricing::Observe(rejected) = self.pricing {
@@ -474,6 +479,9 @@ impl Mesh<'_> {
         let mut parents = FxHashMap::default();
         let mut source_layers = 0u32;
         for &(p, layer, via_only) in starts {
+            if *expanded >= stop {
+                return Ok(None);
+            }
             engine.work.charge(1)?;
             if via_only || !track_ok[layer as usize] {
                 continue;
@@ -485,7 +493,7 @@ impl Mesh<'_> {
                 track_ok,
                 costs.len() + open.len() + roots.len() + goals.len(),
                 optional_expansions,
-                &mut expand,
+                &mut || expand(expanded),
             )? {
                 if costs.get(&node).is_none_or(|&c| cost < c) {
                     self.storage(costs.len() + open.len() + roots.len() + goals.len() + 3)?;
@@ -500,7 +508,7 @@ impl Mesh<'_> {
             }
         }
 
-        if roots.is_empty() {
+        if roots.is_empty() || *expanded >= stop {
             return Ok(None);
         }
         if let MeshPricing::Observe(rejected) = self.pricing {
@@ -665,6 +673,70 @@ impl Mesh<'_> {
 mod tests {
     use super::*;
     use crate::model::Input;
+
+    #[test]
+    fn exhausted_attachments_leave_the_remaining_mesh_terminals_unvisited() {
+        use crate::components::Copper;
+
+        let mut input: Input = serde_json::from_str(include_str!(
+            "../../tests/fixtures/multiterminal-native-two-nets.json"
+        ))
+        .unwrap();
+        input.layers = vec!["F.Cu".into(), "B.Cu".into()];
+        input.tracks.clear();
+        input.pads.truncate(1);
+        input.pads[0].layers = vec!["F.Cu".into()];
+        // A small opening between mesh points forces a local drill search
+        // before the source can reach the lattice.
+        input.rule_areas.push(serde_json::from_value(serde_json::json!({
+            "id": "915a6bbe-d612-4849-9842-6bf86aa35801", "layers": ["F.Cu"],
+            "outer": [[7000000,7000000],[14000000,7000000],[14000000,14000000],[7000000,14000000]],
+            "holes": [[[10250000,10250000],[10250000,10750000],[10750000,10750000],[10750000,10250000]]],
+            "no_tracks": true, "no_vias": true
+        })).unwrap());
+        let engine = Engine::new(input).unwrap();
+        let _work = engine.work.scope();
+        let target = TargetBounds::new(
+            Copper::Pad(&engine.input.pads[0]),
+            engine.all_layers_slice(),
+            &engine.work,
+        )
+        .unwrap();
+        let mesh = Mesh {
+            engine: &engine,
+            net: 1,
+            grid: 250_000,
+            pitch: 1_000_000,
+            via_step: 5,
+            history: None,
+            occupied_entries: 0,
+            pricing: MeshPricing::Unpenalized,
+        };
+        let isolated = ([10_500_000, 10_500_000], 0, false);
+        let reachable = ([5_000_000, 10_000_000], 0, false);
+        assert!(mesh.portals(isolated.0, 0).unwrap().is_empty());
+        let attempt = |starts: &[(Point, u8, bool)], stop| {
+            let mut expanded = 0;
+            let before = engine.work.used();
+            let path = mesh
+                .search(
+                    starts,
+                    std::slice::from_ref(&target),
+                    &[true; 2],
+                    &mut TrialBudget::fixed(100),
+                    &mut expanded,
+                    None,
+                    stop,
+                )
+                .unwrap();
+            (expanded, engine.work.used() - before, path.is_some())
+        };
+        assert!(attempt(&[reachable], 100).2);
+        let first = attempt(&[isolated], 1);
+        assert_eq!((first.0, first.2), (1, false));
+        assert_eq!(attempt(&[isolated, reachable], 1), first);
+        assert_eq!(attempt(&[reachable], 0), (0, 0, false));
+    }
 
     #[test]
     fn portal_elbows_include_the_first_clear_order_at_the_same_grid_price() {
