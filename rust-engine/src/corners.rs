@@ -101,7 +101,7 @@ pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(
         let mut vertices = Vec::with_capacity(tracks.len() + 1);
         vertices.push(start);
         vertices.extend(tracks.iter().map(|t| t.end));
-        let Some(edges) = clipped_path(engine, net, layer, &vertices)? else {
+        let Some(edges) = clipped_path(engine, net, layer, tracks[0].width_nm, &vertices)? else {
             continue;
         };
         engine.copper.remove_net(net, &engine.work)?;
@@ -115,17 +115,22 @@ fn clipped_path(
     engine: &Engine,
     net: u32,
     layer: usize,
+    width: i64,
     vertices: &[Point],
 ) -> Result<Option<Vec<PathEdge>>, Failure> {
     let mut result = vec![vertices[0]];
+    let mut axial_links = Vec::new();
     let mut changed = false;
     for pair in vertices[1..].windows(2) {
         engine.work.charge(1)?;
         let a = *result.last().unwrap();
         let [b, c] = [pair[0], pair[1]];
-        if let Some((entry, exit)) = clear_bevel(engine, net, layer, a, b, c)? {
+        if let Some((entry, exit)) = clear_bevel(engine, net, layer, width, a, b, c)? {
             if a != entry {
                 result.push(entry);
+            }
+            if entry[0] == exit[0] || entry[1] == exit[1] {
+                axial_links.push(result.len() - 1);
             }
             result.push(exit);
             changed = true;
@@ -142,6 +147,25 @@ fn clipped_path(
     if *result.last().unwrap() != end {
         result.push(end);
     }
+    // The edge clearance query intentionally ignores copper on this
+    // net. Check new axial links against the finished path so a return
+    // leg cannot form a shortcut, including after neighboring cuts.
+    for i in axial_links {
+        engine.work.charge_each((result.len() - 1) as u64)?;
+        if result.windows(2).enumerate().any(|(j, pair)| {
+            i.abs_diff(j) > 1
+                && geometry::segments_near(
+                    result[i],
+                    result[i + 1],
+                    pair[0],
+                    pair[1],
+                    2 * i128::from(width),
+                    true,
+                )
+        }) {
+            return Ok(None);
+        }
+    }
     Ok(Some(
         result
             .windows(2)
@@ -154,23 +178,40 @@ fn clipped_path(
     ))
 }
 
-/// Try the full bevel first, then search shorter grid-spaced cuts around nearby copper.
+/// Try the largest bevel first, then search shorter grid-spaced cuts around nearby copper.
 fn clear_bevel(
     engine: &Engine,
     net: u32,
     layer: usize,
+    width: i64,
     a: Point,
     b: Point,
     c: Point,
 ) -> Result<Option<(Point, Point)>, Failure> {
     let u = [b[0] - a[0], b[1] - a[1]];
     let v = [c[0] - b[0], c[1] - b[1]];
-    if !((u[0] == 0 && u[1] != 0 && v[0] != 0 && v[1] == 0)
-        || (u[1] == 0 && u[0] != 0 && v[1] != 0 && v[0] == 0))
-    {
-        return Ok(None);
-    }
-    let trim = (u[0].abs() + u[1].abs()).min(v[0].abs() + v[1].abs());
+    let axial = (u[0] == 0 && u[1] != 0 && v[0] != 0 && v[1] == 0)
+        || (u[1] == 0 && u[0] != 0 && v[1] != 0 && v[0] == 0);
+    let (trim, minimum) = if axial {
+        ((u[0].abs() + u[1].abs()).min(v[0].abs() + v[1].abs()), 1)
+    } else {
+        // Perpendicular diagonals turn one coordinate around while the
+        // other continues. Cutting equal projections gives an axial link.
+        let diagonal = |w: Point| w[0] != 0 && w[0].abs() == w[1].abs();
+        if !diagonal(u)
+            || !diagonal(v)
+            || u[0].signum() * v[0].signum() == u[1].signum() * v[1].signum()
+        {
+            return Ok(None);
+        }
+        // Leave the original approach at both ends, including at a
+        // neighboring bevel. Avoid creating sub-width fragments.
+        let available = u[0].abs().min(v[0].abs()) - width;
+        if available < width {
+            return Ok(None);
+        }
+        (available, width)
+    };
     let cut = |d| {
         (
             [b[0] - d * u[0].signum(), b[1] - d * u[1].signum()],
@@ -186,7 +227,7 @@ fn clear_bevel(
     }
     let grid = engine.input.rules.grid_nm;
     let steps = crate::search::clear_span((trim - 1) / grid, |n| legal(n * grid))?;
-    Ok((steps > 0).then(|| cut(steps * grid)))
+    Ok((steps * grid >= minimum).then(|| cut(steps * grid)))
 }
 
 #[cfg(test)]
@@ -194,6 +235,176 @@ mod tests {
     use super::*;
     use crate::model::Input;
     use serde_json::json;
+
+    fn diagonal_board(start: Point, end: Point, obstacle: Option<Point>, grid: i64) -> Engine {
+        diagonal_board_with_width(start, end, obstacle, grid, 2)
+    }
+
+    fn diagonal_board_with_width(
+        start: Point,
+        end: Point,
+        obstacle: Option<Point>,
+        grid: i64,
+        width: i64,
+    ) -> Engine {
+        let mut board: Input=serde_json::from_value(json!({
+            "version":1,"source_id":"0".repeat(64),"layer":"F.Cu","bounds":{"min":[0,0],"max":[80,80]},
+            "rules":{"width_nm":width,"grid_nm":grid,"clearance_nm":1,"edge_clearance_nm":0},
+            "nets":[{"id":1,"name":"signal"},{"id":2,"name":"neighbor"}],
+            "pads":[{"id":"10000000-0000-4000-8000-000000000001","net":1,"at":start,"shape":{"kind":"circle","radius_nm":2}},
+                    {"id":"10000000-0000-4000-8000-000000000002","net":1,"at":end,"shape":{"kind":"circle","radius_nm":2}}],
+            "tracks":[],"max_expansions":10000
+        })).unwrap();
+        if let Some(at) = obstacle {
+            let mut pad = board.pads[0].clone();
+            pad.id = "10000000-0000-4000-8000-000000000003".into();
+            pad.net = 2;
+            pad.at = at;
+            board.pads.push(pad);
+        }
+        Engine::new(board).unwrap()
+    }
+
+    #[test]
+    fn diagonal_bevel_preserves_pad_approaches_and_checks_clearance() {
+        for turn in 0..4 {
+            let transform = |mut p: Point| {
+                for _ in 0..turn {
+                    p = [80 - p[1], p[0]];
+                }
+                p
+            };
+            for (obstacle, grid) in [(false, 2), (true, 2), (true, 30)] {
+                let [start, b, end] = [[10, 10], [30, 30], [50, 10]].map(transform);
+                let mut engine =
+                    diagonal_board(start, end, obstacle.then(|| transform([30, 12])), grid);
+                engine
+                    .operation(|tx| {
+                        let e = &mut *tx.engine;
+                        e.insert_edges(
+                            1,
+                            vec![
+                                PathEdge::Track {
+                                    start,
+                                    end: b,
+                                    layer: 0,
+                                },
+                                PathEdge::Track {
+                                    start: b,
+                                    end,
+                                    layer: 0,
+                                },
+                            ],
+                        )?;
+                        let original: Vec<_> = e.copper.generated().cloned().collect();
+                        tighten(e, [1].into())?;
+                        assert_eq!(e.copper.generated().cloned().collect::<Vec<_>>(), original);
+                        tighten(e, BTreeSet::new())?;
+                        let edges: Vec<_> =
+                            e.copper.generated().map(|t| (t.start, t.end)).collect();
+                        if obstacle && grid == 30 {
+                            assert_eq!(edges, vec![(start, b), (b, end)]);
+                        } else {
+                            assert_eq!(edges.len(), 3);
+                            let (entry, exit) = edges[1];
+                            assert_eq!(edges[0], (start, entry));
+                            assert_eq!(edges[2], (exit, end));
+                            let cut = entry[0].abs_diff(b[0]) as i64;
+                            if obstacle {
+                                assert!((2..18).contains(&cut));
+                            } else {
+                                assert_eq!(cut, 18);
+                            }
+                            assert_eq!(entry, transform([30 - cut, 30 - cut]));
+                            assert_eq!(exit, transform([30 + cut, 30 - cut]));
+                            assert!(e.legal_edge_on(1, 0, entry, exit)?);
+                        }
+                        assert_eq!(e.components(1)?.len(), 1);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_bevel_respects_short_spans_and_preceding_cuts() {
+        let e = diagonal_board([10, 10], [70, 30], None, 2);
+        let bevel = |a, b, c| clear_bevel(&e, 1, 0, 2, a, b, c).unwrap();
+        let b = [30, 30];
+        let a = [10, 10];
+        assert_eq!(bevel(a, b, [42, 18]), Some(([20, 20], [40, 20])));
+        assert_eq!(bevel([42, 18], b, a), Some(([40, 20], [20, 20])));
+        for c in [[33, 27], [50, 50], [10, 10], [30, 30], [44, 12], [30, 50]] {
+            assert_eq!(bevel(a, b, c), None);
+        }
+        let path = clipped_path(&e, 1, 0, 2, &[a, b, [50, 10], [70, 30]])
+            .unwrap()
+            .unwrap();
+        let points: Vec<_> = path
+            .iter()
+            .map(|edge| match edge {
+                PathEdge::Track { start, end, .. } => (*start, *end),
+                _ => panic!("expected planar track"),
+            })
+            .collect();
+        assert_eq!(
+            points,
+            vec![
+                (a, [12, 12]),
+                ([12, 12], [48, 12]),
+                ([48, 12], [50, 10]),
+                ([50, 10], [70, 30])
+            ]
+        );
+    }
+
+    #[test]
+    fn diagonal_bevel_does_not_shortcut_a_returning_path() {
+        // The largest bevel from (12, 32) to (48, 32) would cross
+        // the final vertical approach. It is on this same net.
+        let mut points = [
+            [10, 30],
+            [30, 50],
+            [50, 30],
+            [50, 20],
+            [40, 10],
+            [34, 10],
+            [30, 14],
+            [30, 40],
+        ];
+        for _ in 0..2 {
+            let e = diagonal_board(points[0], points[7], None, 2);
+            assert!(clipped_path(&e, 1, 0, 2, &points).unwrap().is_none());
+            points.reverse();
+        }
+    }
+
+    #[test]
+    fn diagonal_link_keeps_a_gap_beyond_the_trace_width() {
+        for width in [1, 2, 3, 4, 5] {
+            // The axial link runs along y = 30 + width. End the
+            // returning leg just clear, tangent, or overlapping.
+            for end_y in [29, 30, 31] {
+                let mut points = [
+                    [10, 30],
+                    [30, 50],
+                    [50, 30],
+                    [50, 20],
+                    [40, 10],
+                    [34, 10],
+                    [30, 14],
+                    [30, end_y],
+                ];
+                for _ in 0..2 {
+                    let e = diagonal_board_with_width(points[0], points[7], None, 2, width);
+                    let path = clipped_path(&e, 1, 0, width, &points).unwrap();
+                    assert_eq!(path.is_some(), end_y == 29, "width {width}, end {end_y}");
+                    points.reverse();
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_finished_signal_bevel_keeps_its_landings_and_avoids_other_copper() {

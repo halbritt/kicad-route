@@ -20,8 +20,12 @@ mise run host:exec -- --timeout 5m -- cargo test --locked --offline --manifest-p
 ```
 
 After routing, the engine can shorten a right-angle bend on a single-layer
-path between two pad lands. When a full cut is blocked, it tests smaller
-diagonals at the board grid spacing.
+path between two pad lands. It joins perpendicular horizontal and vertical
+legs with a diagonal. For two perpendicular diagonals, it inserts a horizontal
+or vertical segment and leaves at least one trace width of projection on
+each leg. It rejects the change if the new segment touches a nonadjacent
+part of the path. If neighboring copper blocks the largest cut, the engine
+tries shorter cuts at the board grid spacing.
 
 On nets with branches or vias, the router also checks for acute and right
 angles where exactly two generated segments meet. It tries a shorter path
