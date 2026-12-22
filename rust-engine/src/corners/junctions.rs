@@ -3,7 +3,7 @@
 use crate::{
     components::Copper,
     geometry,
-    model::{Failure, Point, Status, Track},
+    model::{Failure, Point, Status, Track, Via},
     search::PathEdge,
     Engine,
 };
@@ -65,7 +65,9 @@ fn apply(engine: &mut Engine, net: u32, edit: Edit) -> Result<(), Failure> {
             ));
         }
     }
-    engine.insert_edges(net, edit.new)?;
+    // Adjacent entries can come from different paths across a terminal.
+    // Only the geometric join check may remove those endpoints.
+    engine.insert_edge_batch(net, edit.new, false)?;
     if engine.components(net)?.len() > 1 {
         return Err(Failure::new(
             Status::Unroutable,
@@ -257,6 +259,95 @@ impl Corner {
     }
 }
 
+// Two independent shortcuts can leave a straight run split at the old
+// endpoint. Coalesce only replacement pieces, never retained copper.
+fn join_straight(
+    engine: &Engine,
+    pins: &[usize],
+    vias: &[&Via],
+    proposed: &mut [Option<Track>],
+    replacements: &[(usize, usize)],
+    stop: u64,
+) -> Result<(), Failure> {
+    let count = replacements.len();
+    if count < 2 || engine.work.used() >= stop {
+        return Ok(());
+    }
+    // The endpoint map in plan has been dropped. Reuse its storage allowance.
+    engine
+        .work
+        .charge_each(count as u64 * (4 + 2 * u64::from(count.ilog2())))?;
+    let mut touches = BTreeMap::<(usize, Point), Vec<usize>>::new();
+    for &(i, layer) in replacements {
+        let t = proposed[i].as_ref().unwrap();
+        for at in [t.start, t.end] {
+            touches.entry((layer, at)).or_default().push(i);
+        }
+    }
+    'joins: for ((layer, b), incident) in touches {
+        if engine.work.used() >= stop {
+            break;
+        }
+        let &[i, j] = incident.as_slice() else {
+            continue;
+        };
+        let (Some(u), Some(v)) = (&proposed[i], &proposed[j]) else {
+            continue;
+        };
+        let (Some(a), Some(c)) = (far(u, b), far(v, b)) else {
+            continue;
+        };
+        if u.width_nm != v.width_nm || geometry::orientation(a, b, c) != 0 || dot(a, b, c) >= 0 {
+            continue;
+        }
+        // Keep a vertex wherever a terminal or third trace meets the join.
+        for &index in pins {
+            let pad = &engine.input.pads[index];
+            engine.work.charge(Copper::Pad(pad).primitive_count())?;
+            if engine.pad_layers(pad).contains(&u.layer)
+                && geometry::track_near_pad(b, b, u.width_nm, 0, pad, true)
+            {
+                continue 'joins;
+            }
+        }
+        engine
+            .work
+            .charge_each((vias.len() + proposed.len()) as u64)?;
+        let width = i128::from(u.width_nm);
+        // Keep endpoints on a via land. The other anchor allowed by
+        // via_anchored_on_track, a via center on the trace, cannot move.
+        if vias
+            .iter()
+            .any(|v| geometry::point_near_segment(b, v.at, v.at, i128::from(v.diameter_nm), true))
+            || proposed.iter().enumerate().any(|(k, t)| {
+                k != i
+                    && k != j
+                    && t.as_ref().is_some_and(|t| {
+                        t.layer == u.layer
+                            && geometry::point_near_segment(
+                                b,
+                                t.start,
+                                t.end,
+                                width + i128::from(t.width_nm),
+                                true,
+                            )
+                    })
+            })
+            || !engine.legal_edge_on(u.net, layer, a, c)?
+        {
+            continue;
+        }
+        // Endpoints are visited in coordinate order. Keep the slot already
+        // referenced at the farther, still unvisited end of this line.
+        let (keep, drop) = if a < c { (j, i) } else { (i, j) };
+        let span = proposed[keep].as_mut().unwrap();
+        span.start = a.min(c);
+        span.end = a.max(c);
+        proposed[drop] = None;
+    }
+    Ok(())
+}
+
 fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<Edit>, Failure> {
     let source = engine.copper.net_generated_tracks(net);
     let n = source.len();
@@ -286,10 +377,8 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
     }
     let mut candidate = None;
     let mut used = vec![false; n];
-    let mut edit = Edit {
-        old: Vec::new(),
-        new: Vec::new(),
-    };
+    let mut old = Vec::new();
+    let mut replacements = Vec::new();
     for ((layer, b), incident) in touches {
         let &[i, j] = incident.as_slice() else {
             continue;
@@ -360,14 +449,11 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
             if !ok {
                 continue;
             }
-            for t in path.into_iter().flatten() {
-                edit.new.push(PathEdge::Track {
-                    start: t.start,
-                    end: t.end,
-                    layer: layer as u8,
-                });
+            replacements.push((i, layer));
+            if second.is_some() {
+                replacements.push((j, layer));
             }
-            edit.old.extend([u.clone(), v.clone()]);
+            old.extend([u.clone(), v.clone()]);
             proposed[i] = Some(first);
             proposed[j] = second;
             used[i] = true;
@@ -375,7 +461,7 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
             break;
         }
         if !used[i]
-            && edit.old.is_empty()
+            && old.is_empty()
             && !vias.is_empty()
             && engine.work.used() < stop
             && dot(a, b, c) == 0
@@ -393,13 +479,27 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
             }
         }
     }
-    if edit.old.is_empty() {
+    if old.is_empty() {
         if let Some(corner) = candidate {
             return corner.bevel(engine, &source, &vias, pins, stop);
         }
         return Ok(None);
     }
-    Ok(Some(edit))
+    // The two legs of a single shortcut are never collinear.
+    if old.len() > 2 {
+        join_straight(engine, pins, &vias, &mut proposed, &replacements, stop)?;
+    }
+    let new = replacements
+        .into_iter()
+        .filter_map(|(i, layer)| {
+            proposed[i].as_ref().map(|t| PathEdge::Track {
+                start: t.start,
+                end: t.end,
+                layer: layer as u8,
+            })
+        })
+        .collect();
+    Ok(Some(Edit { old, new }))
 }
 
 #[cfg(test)]

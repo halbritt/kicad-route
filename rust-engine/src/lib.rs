@@ -3567,6 +3567,15 @@ impl Engine {
     }
 
     fn insert_edges(&mut self, net: u32, edges: Vec<search::PathEdge>) -> Result<(), Failure> {
+        self.insert_edge_batch(net, edges, true)
+    }
+
+    fn insert_edge_batch(
+        &mut self,
+        net: u32,
+        edges: Vec<search::PathEdge>,
+        coalesce_path: bool,
+    ) -> Result<(), Failure> {
         let mut raw_tracks: Vec<Track> = Vec::new();
         let mut pending_vias: Vec<(search::PlacedViaKey, Via)> = Vec::new();
         let mut prior_vias: Vec<search::PlacedViaKey> = Vec::new();
@@ -3600,7 +3609,7 @@ impl Engine {
                         locked: false,
                         layer: l_name.clone(),
                     });
-                    can_coalesce_last = true;
+                    can_coalesce_last = coalesce_path;
                 }
                 search::PathEdge::Via(pv) => {
                     can_coalesce_last = false;

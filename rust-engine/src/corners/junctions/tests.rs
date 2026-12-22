@@ -42,6 +42,169 @@ fn tracks(e: &Engine) -> Vec<Track> {
     e.copper.generated().cloned().collect()
 }
 
+fn segment(start: Point, end: Point) -> Option<Track> {
+    Some(Track {
+        id: String::new(),
+        net: 1,
+        layer: "F.Cu".into(),
+        start,
+        end,
+        width_nm: 2,
+        locked: false,
+    })
+}
+
+#[test]
+fn straight_shortcuts_chain_in_either_order() {
+    let engine = Engine::new(input()).unwrap();
+    for end in [[70, 10], [70, 70], [10, 70]] {
+        let step = |n| [0, 1].map(|i| A[i] + n * ((end[i] - A[i]) / 3));
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+            let mut pieces = order.map(|i| segment(step(i), step(i + 1)));
+            join_straight(
+                &engine,
+                &[],
+                &[],
+                &mut pieces,
+                &[(0, 0), (1, 0), (2, 0)],
+                u64::MAX,
+            )
+            .unwrap();
+            let mut kept = pieces.iter().flatten();
+            assert_eq!(far(kept.next().unwrap(), A), Some(end));
+            assert!(kept.next().is_none());
+        }
+    }
+}
+
+#[test]
+fn straight_shortcuts_preserve_vias_branches_and_width_changes() {
+    let engine = Engine::new(input()).unwrap();
+    let p = [30, 10];
+    let via = Via {
+        id: String::new(),
+        net: 1,
+        locked: false,
+        at: p,
+        diameter_nm: 6,
+        drill_nm: 2,
+        start_layer: "F.Cu".into(),
+        end_layer: "B.Cu".into(),
+        kind: ViaKind::Through,
+    };
+    let mut wide = segment(p, B);
+    wide.as_mut().unwrap().width_nm = 4;
+    let edge = Via {
+        at: [33, 10],
+        ..via.clone()
+    };
+    for (right, branch, vias) in [
+        (segment(p, B), None, vec![&via]),
+        (segment(p, B), None, vec![&edge]),
+        (segment(p, B), segment(p, [30, 50]), vec![]),
+        (segment(p, B), segment([30, 4], [30, 50]), vec![]),
+        (wide, None, vec![]),
+        (segment(p, [20, 10]), None, vec![]),
+        (segment(p, [50, 11]), None, vec![]),
+    ] {
+        let mut segments = [segment(A, p), right, branch];
+        let original = segments.clone();
+        join_straight(
+            &engine,
+            &[],
+            &vias,
+            &mut segments,
+            &[(0, 0), (1, 0)],
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(segments, original);
+    }
+
+    // The cap touches the rim here, but the endpoint at p lies outside
+    // the land. The via center stays anchored on the straight run.
+    let inset = Via {
+        at: [34, 10],
+        ..via
+    };
+    let mut pieces = [segment(A, p), segment(p, B)];
+    join_straight(
+        &engine,
+        &[],
+        &[&inset],
+        &mut pieces,
+        &[(0, 0), (1, 0)],
+        u64::MAX,
+    )
+    .unwrap();
+    let mut kept = pieces.iter().flatten();
+    let joined = kept.next().unwrap();
+    assert_eq!(far(joined, A), Some(B));
+    assert!(geometry::via_anchored_on_track(&inset, joined));
+    assert!(kept.next().is_none());
+}
+
+#[test]
+fn joining_respects_the_optional_stop_and_propagates_the_hard_work_limit() {
+    let mut e = Engine::new(input()).unwrap();
+    let p = [30, 10];
+    let mut pieces = [segment(A, p), segment(p, B)];
+    let original = pieces.clone();
+    let start = e.work.used();
+    let indexes = [(0, 0), (1, 0)];
+    join_straight(&e, &[], &[], &mut pieces, &indexes, start).unwrap();
+    assert_eq!(pieces, original);
+    assert_eq!(e.work.used(), start);
+    e.work.set_max_work(start + 1);
+    let failure = join_straight(&e, &[], &[], &mut pieces, &indexes, u64::MAX).unwrap_err();
+    assert_eq!(failure.status, Status::WorkExhausted);
+    assert_eq!(pieces, original);
+}
+
+#[test]
+fn independent_bends_do_not_split_a_straight_run_or_erase_a_pad_landing() {
+    let mid = [30, 30];
+    for (landing, forward) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut board = input();
+        if landing {
+            let mut pad = board.pads[0].clone();
+            pad.at = mid;
+            pad.id = "10000000-0000-4000-8000-000000000004".into();
+            board.pads.push(pad);
+        }
+        let mut e = Engine::new(board).unwrap();
+        e.operation(|tx| {
+            let e = &mut *tx.engine;
+            // Exercise both insertion directions for the second shortcut.
+            let (near, far_end) = if forward { (mid, C) } else { (C, mid) };
+            e.insert_edges(
+                1,
+                vec![
+                    track(near, [50, 30]),
+                    track([50, 30], far_end),
+                    track(A, [30, 10]),
+                    track([30, 10], mid),
+                    track(C, D),
+                ],
+            )?;
+            super::super::tighten(e, BTreeSet::new())?;
+            let after = tracks(e);
+            assert_eq!(e.components(1)?.len(), 1);
+            assert_eq!(after.len(), if landing { 3 } else { 2 });
+            assert_eq!(
+                after.iter().filter(|t| far(t, mid).is_some()).count(),
+                if landing { 2 } else { 0 }
+            );
+            assert!(after.iter().any(|t| far(t, C) == Some(D)));
+            if !landing {
+                assert!(after.iter().any(|t| far(t, A) == Some(C)));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
 #[test]
 fn reversed_segments_shorten_and_leave_the_third_pad_connected() {
     let mut e = Engine::new(input()).unwrap();
