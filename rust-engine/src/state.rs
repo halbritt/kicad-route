@@ -311,6 +311,10 @@ impl CopperStore {
         self.static_copper.input.iter().chain(self.generated())
     }
 
+    pub(crate) fn has_item_capacity(&self, work: &WorkBudget) -> bool {
+        self.static_copper.base_items + self.generated_item_count() < work.limits().max_items
+    }
+
     pub(crate) fn generated_item_count(&self) -> usize {
         self.by_seq.len() + self.via_by_seq.len()
     }
@@ -860,9 +864,7 @@ impl CopperStore {
 
     pub(crate) fn insert(&mut self, mut t: Track, work: &WorkBudget) -> Result<(), Failure> {
         self.admit_journal(1, work)?;
-        if self.static_copper.base_items + self.by_seq.len() + self.via_by_seq.len()
-            >= work.limits().max_items
-        {
+        if !self.has_item_capacity(work) {
             return Err(work.failure(Status::AdmissionExceeded, "copper item limit exceeded"));
         }
         let l_idx = self.layer_idx(&t.layer);
@@ -964,9 +966,7 @@ impl CopperStore {
 
     pub(crate) fn insert_via(&mut self, mut v: Via, work: &WorkBudget) -> Result<(), Failure> {
         self.admit_journal(1, work)?;
-        if self.static_copper.base_items + self.by_seq.len() + self.via_by_seq.len()
-            >= work.limits().max_items
-        {
+        if !self.has_item_capacity(work) {
             return Err(work.failure(Status::AdmissionExceeded, "copper item limit exceeded"));
         }
         work.charge(1)?;

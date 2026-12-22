@@ -35,8 +35,16 @@ connections. The router checks the whole net before committing the change.
 This pass skips nets with existing copper, planes, protected groups and
 coupled routes. It also skips stacks with internal layers where a pour spans
 several layers and later stitching can need the original free channels.
-Via locations stay fixed. The native bridge then refills and validates the
-board under its original rules.
+
+If a full shortcut fails everywhere on a net with generated vias, the router
+can trim one right angle while keeping both approaches. It starts at the
+corner with the most room and halves the cut if needed. The new link and
+each retained leg span at least one track width along a grid axis. A tap,
+pad or via on either trimmed portion or on the new link blocks that cut.
+The router skips this extra segment when it lacks space or reaches its
+probe limit. This step keeps the vias in place. Later cleanup can use a
+plated pad to eliminate a redundant via. The native bridge then refills
+and validates the board under its original rules.
 
 ## Route a KiCad board
 

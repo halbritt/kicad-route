@@ -3373,7 +3373,48 @@ fn probe_d_350_open_vs_ctrl_re02() {
     assert_eq!(ctrl_out.status, Status::Complete, "{:?}", ctrl_out.reason);
     assert_eq!(open_out.added_vias.len(), 1);
     assert_eq!(open_out.added_vias[0].at, [400_000, 100_000]);
-    assert_eq!(open_out.added_tracks.len(), 3);
+    // Check the search witness before optional corner cleanup. Both inputs
+    // must take the three-leg western detour, even with the east exit open.
+    let geometry = |tracks: &[Track]| {
+        let mut links = tracks
+            .iter()
+            .map(|t| {
+                assert_eq!(t.net, 1);
+                assert_eq!(t.layer, "F.Cu");
+                assert_eq!(t.width_nm, 20_000);
+                (t.start, t.end)
+            })
+            .collect::<Vec<_>>();
+        links.sort_unstable();
+        links
+    };
+    let west = [-100_000, 0];
+    let bend = [-100_000, 100_000];
+    let site = [400_000, 100_000];
+    for blocked in [false, true] {
+        let mut engine = crate::Engine::new(make_probe_d(blocked)).unwrap();
+        crate::negotiate::route_all_negotiated(&mut engine, &BTreeSet::new(), None).unwrap();
+        let tracks = engine.copper.generated().cloned().collect::<Vec<_>>();
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(
+            geometry(&tracks),
+            [(west, bend), (bend, site), ([0, 0], west)]
+        );
+        assert_eq!(
+            engine.copper.generated_vias().cloned().collect::<Vec<_>>(),
+            open_out.added_vias
+        );
+    }
+
+    // The bevel trims the far corner only. The entire approach to the bore
+    // stays fixed and every other segment remains west of the east exit.
+    let entry = [-60_000, 0];
+    let exit = [-100_000, 40_000];
+    assert_eq!(
+        geometry(&open_out.added_tracks),
+        [(exit, bend), (bend, site), (entry, exit), ([0, 0], entry)]
+    );
+    assert_eq!(open_out.added_vias, ctrl_out.added_vias);
     assert_eq!(open_out.added_tracks, ctrl_out.added_tracks);
 }
 

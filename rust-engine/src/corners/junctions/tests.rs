@@ -205,3 +205,191 @@ fn both_shortest_routes_are_available_for_unequal_legs() {
     assert_eq!(alternatives(A, B, [60, 20]), None);
     assert_eq!(alternatives(A, B, [40, 22]), None);
 }
+
+const RETURN_PAD: Point = [80, 85];
+
+fn blocked_front() -> Input {
+    let mut board = input();
+    board.layers = vec!["F.Cu".into(), "B.Cu".into()];
+    board.pads[2].at = RETURN_PAD;
+    board.pads[2].layers = vec!["B.Cu".into()];
+    let mut p = board.pads[0].clone();
+    p.net = 2;
+    p.id = "10000000-0000-4000-8000-000000000004".into();
+    p.at = [30, 30];
+    board.pads.push(p);
+    board
+}
+
+fn connect_return_pad(e: &mut Engine) -> Result<(), Failure> {
+    e.copper.insert_via(
+        Via {
+            id: String::new(),
+            locked: false,
+            net: 1,
+            at: D,
+            diameter_nm: 6,
+            drill_nm: 2,
+            start_layer: "F.Cu".into(),
+            end_layer: "B.Cu".into(),
+            kind: ViaKind::Through,
+        },
+        &e.work,
+    )?;
+    e.insert_edges(
+        1,
+        vec![PathEdge::Track {
+            start: D,
+            end: RETURN_PAD,
+            layer: 1,
+        }],
+    )?;
+    assert_eq!(e.components(1)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn partial_cut_keeps_both_approaches_when_the_long_diagonal_is_blocked() {
+    let mut engine = Engine::new(blocked_front()).unwrap();
+    engine
+        .operation(|tx| {
+            let e = &mut *tx.engine;
+            route(e)?;
+            connect_return_pad(e)?;
+            let before = tracks(e);
+            let via = e.copper.vias().next().unwrap().clone();
+            assert!(!e.legal_edge_on(1, 0, A, C)?);
+            super::super::tighten(e, [1].into())?;
+            assert_eq!(before, tracks(e));
+            super::super::tighten(e, BTreeSet::new())?;
+            let after = tracks(e);
+            let length = |ts: &[Track]| {
+                ts.iter()
+                    .map(|t| ((t.end[0] - t.start[0]) as f64).hypot((t.end[1] - t.start[1]) as f64))
+                    .sum::<f64>()
+            };
+            assert!(length(&after) < length(&before));
+            assert_eq!(after.len(), before.len() + 1);
+            assert!(!after.iter().any(|t| far(t, B).is_some()));
+            let x = after.iter().find_map(|t| far(t, A)).unwrap();
+            let y = after
+                .iter()
+                .find_map(|t| far(t, C).filter(|&p| p != D))
+                .unwrap();
+            assert_eq!(x[1], A[1]);
+            assert_eq!(y[0], C[0]);
+            assert!(x[0] >= A[0] + 2 && y[1] <= C[1] - 2);
+            assert_eq!(y[1] - x[1], y[0] - x[0]);
+            assert!(after.iter().any(|t| far(t, x) == Some(y)));
+            assert!(e.legal_edge_on(1, 0, x, y)?);
+            assert_eq!(e.components(1)?.len(), 1);
+            assert_eq!(e.copper.vias().collect::<Vec<_>>(), vec![&via]);
+            for t in &before {
+                if far(t, D).is_some() {
+                    assert!(after.contains(t));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn partial_cut_never_takes_an_interior_contact_or_exceeds_item_capacity() {
+    enum Block {
+        FullBoard,
+        Pad,
+        Tap,
+    }
+    for block in [Block::FullBoard, Block::Pad, Block::Tap] {
+        let mut board = blocked_front();
+        match block {
+            Block::FullBoard => board.limits.max_items = board.item_count() + 5,
+            Block::Pad => {
+                let mut p = board.pads[0].clone();
+                p.id = "10000000-0000-4000-8000-000000000005".into();
+                p.at = B;
+                board.pads.push(p);
+            }
+            Block::Tap => {}
+        }
+        let mut engine = Engine::new(board).unwrap();
+        engine
+            .operation(|tx| {
+                let e = &mut *tx.engine;
+                route(e)?;
+                connect_return_pad(e)?;
+                if matches!(block, Block::Tap) {
+                    e.insert_edges(1, vec![track([49, 10], [49, 4])])?;
+                }
+                let before = tracks(e);
+                super::super::tighten(e, BTreeSet::new())?;
+                assert_eq!(before, tracks(e));
+                assert_eq!(e.components(1)?.len(), 1);
+                assert!(e.copper.index_consistent());
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn perpendicular_diagonals_keep_their_landings_and_obey_the_probe_limit() {
+    let (a, b) = ([10, 50], [30, 30]);
+    let mut board = blocked_front();
+    board.pads[0].at = a;
+    board.pads[3].at = [30, 50];
+    let mut engine = Engine::new(board).unwrap();
+    engine
+        .operation(|tx| {
+            let e = &mut *tx.engine;
+            e.insert_edges(1, vec![track(b, a), track(C, b), track(C, D)])?;
+            connect_return_pad(e)?;
+            assert!(!e.legal_edge_on(1, 0, a, C)?);
+            let pins = [0, 1, 2];
+            assert!(plan(e, 1, &pins, e.work.used())?.is_none());
+            let edit = plan(e, 1, &pins, e.limits().max_work)?.unwrap();
+            assert_eq!((edit.old.len(), edit.new.len()), (2, 3));
+            apply(e, 1, edit)?;
+            let after = tracks(e);
+            let x = after.iter().find_map(|t| far(t, a)).unwrap();
+            let y = after
+                .iter()
+                .find_map(|t| far(t, C).filter(|&p| p != D))
+                .unwrap();
+            assert!(x[0] > a[0] && y[0] < C[0] && x[0] < y[0]);
+            assert_eq!(x[1], y[1]);
+            assert_eq!(x[0] - a[0], a[1] - x[1]);
+            assert_eq!(C[0] - y[0], C[1] - y[1]);
+            assert!(after.iter().any(|t| far(t, x) == Some(y)));
+            assert!(e.copper.index_consistent());
+            assert_eq!(e.components(1)?.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn rolling_back_a_partial_cut_restores_original_geometry_and_index() {
+    let mut engine = Engine::new(blocked_front()).unwrap();
+    engine
+        .operation(|tx| {
+            let e = &mut *tx.engine;
+            route(e)?;
+            connect_return_pad(e)?;
+            let before = tracks(e);
+            let via = e.copper.vias().next().unwrap().clone();
+            let edit = plan(e, 1, &[0, 1, 2], e.limits().max_work)?.unwrap();
+            let r = e.transaction(|tx| {
+                apply(tx.engine, 1, edit)?;
+                assert_eq!(tracks(tx.engine).len(), before.len() + 1);
+                Err::<(), _>(Failure::new(Status::Unroutable, "reject this trial"))
+            });
+            assert_eq!(Failure::from(r.unwrap_err()).status, Status::Unroutable);
+            assert_eq!(tracks(e), before);
+            assert_eq!(e.copper.vias().collect::<Vec<_>>(), vec![&via]);
+            assert!(e.copper.index_consistent());
+            Ok(())
+        })
+        .unwrap();
+}

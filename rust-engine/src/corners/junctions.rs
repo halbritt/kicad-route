@@ -23,6 +23,9 @@ pub(super) fn shorten(
     }
     // A geometric rejection leaves the original net in place. Budget and
     // control failures must propagate through the enclosing route transaction.
+    // Partial cuts are optional. Stop probing while most work is
+    // still available for subsequent cleanup and verification.
+    let stop = engine.work.used() + engine.work.remaining() / 8;
     for (&net, pins) in pads {
         if net == 0
             || fixed.contains(&net)
@@ -32,7 +35,7 @@ pub(super) fn shorten(
             continue;
         }
         engine.work.charge(1)?;
-        let Some(edit) = plan(engine, net, pins)? else {
+        let Some(edit) = plan(engine, net, pins, stop)? else {
             continue;
         };
         let attempt = engine.transaction(|tx| apply(tx.engine, net, edit));
@@ -148,7 +151,113 @@ fn alternatives(a: Point, b: Point, c: Point) -> Option<[Point; 2]> {
     ])
 }
 
-fn plan(engine: &Engine, net: u32, pins: &[usize]) -> Result<Option<Edit>, Failure> {
+// A full two-piece shortcut can be blocked even when both approaches
+// would fit unchanged. Keep just one candidate so the existing checks
+// for full shortcuts get priority and need no extra index entries.
+struct Corner {
+    indices: [usize; 2],
+    layer: usize,
+    at: Point,
+    room: i64,
+}
+
+impl Corner {
+    fn bevel(
+        self,
+        e: &Engine,
+        tracks: &[&Track],
+        vias: &[&crate::model::Via],
+        pins: &[usize],
+        stop: u64,
+    ) -> Result<Option<Edit>, Failure> {
+        let [i, j] = self.indices;
+        let (u, v) = (tracks[i], tracks[j]);
+        let net = u.net;
+        if e.effective_rules.whole_net_length_limit(net).is_some()
+            || e.input
+                .routing_options
+                .as_ref()
+                .is_some_and(|o| o.pair_impedance_ohm.is_some())
+            || !e.copper.has_item_capacity(&e.work)
+            || !e.copper.can_replace_branch(net, &e.work)
+        {
+            return Ok(None);
+        }
+        let (a, b, c) = (far(u, self.at).unwrap(), self.at, far(v, self.at).unwrap());
+        let mut d = self.room;
+        while e.work.used() < stop {
+            let tests = 8 + 3 * tracks.len() as u64;
+            if tests > stop - e.work.used() {
+                break;
+            }
+            e.work.charge_each(tests)?;
+            let cut = |p: Point| [0, 1].map(|k| b[k] + (p[k] - b[k]).signum() * d);
+            let (x, y) = (cut(a), cut(c));
+            // For either two axial or two diagonal legs, equal coordinate
+            // projections give two 135 degree bends and shorten the path.
+            if e.legal_edge_on(net, self.layer, x, y)? {
+                let changed = [(x, b), (b, y), (x, y)].map(|(start, end)| Track {
+                    start,
+                    end,
+                    ..u.clone()
+                });
+                // Refuse even a tangency with any other same-layer trace.
+                // A tap outside these three capsules stays on the old leg.
+                let mut clear = !tracks.iter().enumerate().any(|(k, t)| {
+                    k != i
+                        && k != j
+                        && t.layer == u.layer
+                        && changed.iter().any(|s| {
+                            geometry::segments_near(
+                                t.start,
+                                t.end,
+                                s.start,
+                                s.end,
+                                i128::from(t.width_nm) + i128::from(s.width_nm),
+                                true,
+                            )
+                        })
+                });
+                if clear {
+                    'contacts: for terminal in pins
+                        .iter()
+                        .map(|&idx| Copper::Pad(&e.input.pads[idx]))
+                        .chain(vias.iter().map(|&v| Copper::Via(v)))
+                    {
+                        for s in &changed {
+                            if terminal.native_contact(Copper::Track(s), &e.layer_names, &e.work)? {
+                                clear = false;
+                                break 'contacts;
+                            }
+                        }
+                    }
+                }
+                if clear
+                    && e.legal_edge_on(net, self.layer, a, x)?
+                    && e.legal_edge_on(net, self.layer, y, c)?
+                {
+                    return Ok(Some(Edit {
+                        old: vec![u.clone(), v.clone()],
+                        new: Vec::from([(a, x), (x, y), (y, c)].map(|(start, end)| {
+                            PathEdge::Track {
+                                start,
+                                end,
+                                layer: self.layer as u8,
+                            }
+                        })),
+                    }));
+                }
+            }
+            if d == u.width_nm {
+                break;
+            }
+            d = (d / 2).max(u.width_nm);
+        }
+        Ok(None)
+    }
+}
+
+fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<Edit>, Failure> {
     let source = engine.copper.net_generated_tracks(net);
     let n = source.len();
     engine.work.charge_each(n as u64)?;
@@ -175,6 +284,7 @@ fn plan(engine: &Engine, net: u32, pins: &[usize]) -> Result<Option<Edit>, Failu
         }
         proposed.push(Some((*t).clone()));
     }
+    let mut candidate = None;
     let mut used = vec![false; n];
     let mut edit = Edit {
         old: Vec::new(),
@@ -264,8 +374,32 @@ fn plan(engine: &Engine, net: u32, pins: &[usize]) -> Result<Option<Edit>, Failu
             used[j] = true;
             break;
         }
+        if !used[i]
+            && edit.old.is_empty()
+            && !vias.is_empty()
+            && engine.work.used() < stop
+            && dot(a, b, c) == 0
+        {
+            engine.work.charge_each(4)?;
+            let span = |p: Point| (p[0] - b[0]).abs().max((p[1] - b[1]).abs());
+            let room = span(a).min(span(c)) - u.width_nm;
+            if room >= u.width_nm && candidate.as_ref().is_none_or(|v: &Corner| room > v.room) {
+                candidate = Some(Corner {
+                    indices: [i, j],
+                    layer,
+                    at: b,
+                    room,
+                });
+            }
+        }
     }
-    Ok((!edit.old.is_empty()).then_some(edit))
+    if edit.old.is_empty() {
+        if let Some(corner) = candidate {
+            return corner.bevel(engine, &source, &vias, pins, stop);
+        }
+        return Ok(None);
+    }
+    Ok(Some(edit))
 }
 
 #[cfg(test)]
