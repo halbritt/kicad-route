@@ -98,8 +98,21 @@ def replay(tree, binary, case_dir, metrics, timeout, bench):
     if hashlib.sha256(source.read_bytes()).hexdigest() != record.get("source_id"):
         raise ValueError("frontier source board differs from replay result")
     request = json.loads(original)
-    board, *_ = bridge._load_copper_edits(source, request, {}, snapshot["tracks"], snapshot["vias"])
     saved = out / source.name
-    if not pcbnew.SaveBoard(str(saved), board):
-        raise OSError("KiCad failed to save diagnostic copper")
+    # Only expose a checkpoint whose serialized copper still matches the
+    # replay. An invalid diagnostic must never become a repair input.
+    try:
+        board, *_, expected_nets = bridge._load_copper_edits(
+            source, request, {}, snapshot["tracks"], snapshot["vias"])
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            staged = Path(tmp) / source.name
+            if not pcbnew.SaveBoard(str(staged), board):
+                raise OSError("KiCad failed to save diagnostic copper")
+            reloaded = pcbnew.LoadBoard(str(staged))
+            if reloaded is None:
+                return None, "KiCad failed to reload diagnostic copper"
+            bridge._verify_saved_copper_nets(reloaded, expected_nets)
+            staged.replace(saved)
+    except bridge.NativeValidationError as exc:
+        return None, str(exc)
     return saved, None

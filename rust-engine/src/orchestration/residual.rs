@@ -411,6 +411,16 @@ pub(super) fn change(
             let mut v = plan.added_vias.clone();
             v.retain(|x| !drop_ids.contains(x.id.as_str()));
             v.extend(vs);
+            if !drop_ids.is_empty() {
+                dangling::prune_detached_vias(
+                    original,
+                    &plan.added_tracks,
+                    |id| drop_ids.contains(id),
+                    &t,
+                    &mut v,
+                    &mut m,
+                )?;
+            }
             return Ok(Some((t, v, n)));
         }
         Ok(None)

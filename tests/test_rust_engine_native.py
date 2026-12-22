@@ -754,11 +754,113 @@ def test_native_apply_rejects_false_complete_plans_before_publication(native_boa
             'source_id': hashlib.sha256(original).hexdigest(),
             'added_tracks': added, 'removed_track_ids': [], 'expanded_states': 0, 'work_used': 0}
     output = native_board.with_name('rejected.kicad_pcb')
-    with pytest.raises(bridge.NativeValidationError, match=reason):
+    with pytest.raises(bridge.NativeValidationError, match=reason) as error:
         bridge.apply_plan(native_board, plan, output, expected_request=expected_request.read_bytes())
+    if tamper == 'crossing':
+        locked = json.loads(expected_request.read_bytes())['tracks'][0]
+        assert locked['locked'] and locked['id'] in str(error.value)
+        assert "changed net from 'OBSTACLE' to 'SIGNAL'" in str(error.value)
     assert not output.exists()
     assert not list(native_board.parent.glob('.rejected-*'))
     assert native_board.read_bytes() == original
+
+
+@pytest.mark.parametrize('kind', ['track', 'via'])
+def test_native_apply_rejects_saved_net_reassignment(native_board, expected_request, kind):
+    # The two nets use the same class. KiCad assigns a connected track or
+    # via to the pads' net at save time, even if the plan says otherwise.
+    original = native_board.read_bytes()
+    request = expected_request.read_bytes()
+    tracks = connection_tracks()
+    vias = []
+    if kind == 'track':
+        tracks[1]['net'] = 2
+        changed = tracks[1]['id']
+    else:
+        changed = str(uuid.uuid4())
+        vias.append(dict(id=changed, net=2, at=tracks[0]['end'], diameter_nm=800000,
+                         drill_nm=400000, start_layer='F.Cu', end_layer='B.Cu',
+                         kind='through', locked=False))
+    plan = dict(version=3, status='complete', source_id=hashlib.sha256(original).hexdigest(),
+                request_sha256=hashlib.sha256(request).hexdigest(), added_tracks=tracks,
+                added_vias=vias, removed_track_ids=[], expanded_states=0, work_used=0)
+    output = native_board.with_name('reassigned.kicad_pcb')
+    report = native_board.with_name('reassigned.json')
+    with pytest.raises(bridge.NativeValidationError, match=f'{changed}.*OBSTACLE.*SIGNAL'):
+        bridge.apply_plan(native_board, plan, output, expected_request=request, validation_report=report)
+    assert not output.exists() and not report.exists()
+    assert native_board.read_bytes() == original
+
+
+def test_native_apply_refuses_conflicting_request_net_names(native_board, expected_request):
+    request = json.loads(expected_request.read_bytes())
+    next(n for n in request['nets'] if n['name'] == 'SIGNAL')['name'] = 'OTHER'
+    with pytest.raises(bridge.NativeValidationError, match='net name differs'):
+        bridge._load_copper_edits(native_board, request, {}, connection_tracks(), [])
+
+
+def test_native_apply_maps_request_net_ids_through_names(native_board, expected_request):
+    # A Rust export can number nets in a different order than pcbnew.
+    request = json.loads(expected_request.read_bytes())
+    for item in request['nets']:
+        if item['id']:
+            item['id'] = 3 - item['id']
+    for item in request['pads'] + request['tracks']:
+        if item['net']:
+            item['net'] = 3 - item['net']
+    request['routing_options'] = {'net_filters': ['SIGNAL']}
+    tracks = [dict(t, net=2) for t in connection_tracks()]
+    via = dict(id=str(uuid.uuid4()), net=2, at=tracks[0]['end'], diameter_nm=800000,
+               drill_nm=400000, start_layer='F.Cu', end_layer='B.Cu', kind='through', locked=False)
+    board, _, selected, *_, expected = bridge._load_copper_edits(
+        native_board, request, {}, tracks, [via])
+    assert selected == {'SIGNAL'}
+    actual = {bridge.item_id(item): item.GetNetname() for item in board.GetTracks()}
+    assert actual == expected
+    assert {actual[t['id']] for t in tracks + [via]} == {'SIGNAL'}
+    with pytest.raises(bridge.NativeValidationError, match='outside --nets selection'):
+        bridge._load_copper_edits(native_board, request, {}, connection_tracks(), [])
+
+
+@pytest.mark.parametrize('change', [None, 'plan', 'request'])
+def test_frontier_checks_saved_net_names(native_board, expected_request, monkeypatch, change):
+    from lab import rsi_frontier
+
+    case = native_board.parent / 'case'
+    inputs = case / 'native/input'
+    inputs.mkdir(parents=True)
+    shutil.copyfile(native_board, inputs / native_board.name)
+    request = inputs.parent / 'request.json'
+    shutil.copyfile(expected_request, request)
+    tracks = connection_tracks()
+    if change == 'plan':
+        tracks[1]['net'] = 2
+    elif change == 'request':
+        data = json.loads(request.read_bytes())
+        next(n for n in data['nets'] if n['name'] == 'SIGNAL')['name'] = 'OTHER'
+        request.write_text(json.dumps(data))
+    digest = hashlib.sha256(request.read_bytes()).hexdigest()
+    metrics = dict(status='work_exhausted', request_sha256=digest, work=10, expansions=2)
+
+    class Replay:
+        @staticmethod
+        def run(argv, log, *, cwd, timeout):
+            record = dict(source_id=hashlib.sha256(native_board.read_bytes()).hexdigest(),
+                          status='work_exhausted', request_sha256=digest, work_used=10, expanded_states=2)
+            (cwd / 'result.json').write_text(json.dumps(record))
+            (cwd / 'frontier.json').write_text(json.dumps(dict(tracks=tracks, vias=[])))
+            return dict(timed_out=False, exit_code=5)
+
+    monkeypatch.setattr(rsi_frontier, 'candidate_env', lambda argv, **kwargs: argv)
+    saved, error = rsi_frontier.replay(ROOT, 'observer', case, metrics, 30, Replay)
+    path = case / 'frontier' / native_board.name
+    if change:
+        expected = tracks[1]['id'] if change == 'plan' else 'net name differs'
+        assert saved is None and expected in error
+        assert not path.exists()
+    else:
+        assert error is None and saved == path
+        assert len(pcbnew.LoadBoard(str(saved)).GetTracks()) == 4
 
 
 def test_native_apply_cli_reports_typed_validation_failure(native_board, expected_request, guarded_cli):
@@ -4047,6 +4149,12 @@ def test_scoped_native_refill_respects_teardrop_net_selection(tmp_path, native_b
     whole, whole_board = route('whole')
     assert whole.returncode == 0, whole.stderr
     assert teardrop_nets(whole_board) == {'SIGNAL', 'OBSTACLE'}
+    saved = pcbnew.LoadBoard(str(whole_board))
+    codes = {'SIGNAL': 31, 'OBSTACLE': 52}
+    measured = bridge._refilled_copper(saved, [0, 0], codes)
+    assert {g['net'] for g in measured['teardrops']} == {31, 52}
+    with pytest.raises(bridge.NativeValidationError, match='unexpected refill teardrop net'):
+        bridge._refilled_copper(saved, [0, 0], {'SIGNAL': 31})
 
     scoped, refused = route('scoped', '--nets', 'SIGNAL')
     assert scoped.returncode == 2, scoped.stdout

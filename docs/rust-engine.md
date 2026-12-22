@@ -329,6 +329,22 @@ or native validation fails) passes native refill, DRC, connectivity and pour
 checks cleanly, adopting that validated arm if it does.
 The operation result records the native checks, any Rust repair, and the winning arm.
 
+KiCad can reassign a track or via to the net of the copper it touches during
+save or refill. Width and DRC checks alone can miss this when both nets use
+the same class. Rust and the Python adapter compare the saved net name of
+each straight track, arc and via by UUID with the original board and the proposed
+edits. They reject changed assignments, missing items and duplicate or
+unexpected UUIDs before publication. The development observer also withholds
+such checkpoints from grading and repair. Net numbers can vary between
+loads. The adapter applies edits by name and both paths map regenerated
+teardrops back to the original request's net numbers before repair.
+
+When a measured repair displaces traces, an unlocked generated via can lose
+its last connection. Before refilling, the router checks affected vias
+against the remaining copper. It keeps potential stitches between pours on
+different layers. It removes detached vias only from the proposed additions,
+charges the check to the repair budget, then repeats native verification.
+
 The version1 input uses integer nanometres, explicit net and item IDs, bounds,
 rules, fixed copper, an expansion budget and optional resource `limits`. Rust
 owns the limits and their defaults; native export passes `--limits FILE` through

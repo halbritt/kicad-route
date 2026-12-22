@@ -7,9 +7,10 @@ use kicad_route_engine::{
         },
         export::{
             detect_board_has_copper_zones, detect_unselected_refill_teardrops, export_snapshot,
-            export_snapshot_from_bytes, extract_refilled_copper, parse_board_copper_snapshot,
-            resolve_dp_coupled_nets, validate_native_pad_scalars, verify_added_copper_sizes,
-            verify_saved_connectivity, ExportOptions,
+            export_snapshot_from_bytes, extract_refilled_copper, extract_route_refill,
+            parse_board_copper_snapshot, resolve_dp_coupled_nets, validate_native_pad_scalars,
+            verify_added_copper_sizes, verify_saved_connectivity, verify_saved_route,
+            ExportOptions,
         },
         format_nm_as_mm, parse_mm_to_nm, parse_mm_to_nm_i128,
         sexpr::{parse_single_root, read_bounded_regular},
@@ -1778,6 +1779,97 @@ fn apply_edits_dru_probe_drc_parser_and_kicad_cli_roundtrip() {
     assert!(applied_str.starts_with(&pcb[..orig_prefix_end]));
     assert!(applied_str.contains("50000000-0000-4000-8000-000000000101"));
     assert!(applied_str.contains("50000000-0000-4000-8000-000000000103"));
+
+    let verify = |saved: &str| {
+        verify_saved_route(
+            pcb.as_bytes(),
+            saved.as_bytes(),
+            &[],
+            &[],
+            None,
+            &exp.input,
+            &plan,
+        )
+    };
+    verify(&applied_str).unwrap();
+    // A refill can renumber nets without changing their names.
+    let renumbered = applied_str.replacen("(kicad_pcb", "(kicad_pcb (net 42 \"SIG\")", 1);
+    verify(&renumbered).unwrap();
+    let measured = |saved: &str| extract_route_refill(saved.as_bytes(), [0, 0], &exp.input, &plan);
+    let refill = format!(
+        r#"{}(zone (net "SIG") (layer "F.Cu") (attr (teardrop (type padvia)))
+        (polygon (pts (xy 9 9) (xy 11 9) (xy 11 11)))
+        (filled_polygon (layer "F.Cu") (pts (xy 9 9) (xy 11 9) (xy 11 11)))))"#,
+        &renumbered[..renumbered.rfind(')').unwrap()]
+    );
+    let teardrops = measured(&refill).unwrap().teardrops;
+    assert_eq!(teardrops.len(), 1);
+    assert_ne!(sig_id, 42);
+    assert_eq!(teardrops[0].net, sig_id);
+    let unknown = refill.replace("(zone (net \"SIG\")", "(zone (net \"OTHER\")");
+    assert!(
+        matches!(measured(&unknown), Err(FormatError::NativeValidation(message))
+        if message.contains("teardrop") && message.contains("OTHER"))
+    );
+    for id in [&plan.added_tracks[0].id, &plan.added_vias[0].id] {
+        let original = format!("(net \"SIG\") (uuid \"{id}\")");
+        let changed = applied_str.replace(&original, &format!("(net \"OTHER\") (uuid \"{id}\")"));
+        assert_ne!(changed, applied_str);
+        assert!(matches!(
+            measured(&changed),
+            Err(FormatError::NativeValidation(_))
+        ));
+        assert!(
+            matches!(verify(&changed), Err(FormatError::NativeValidation(message))
+            if message.contains(id) && message.contains("SIG") && message.contains("OTHER"))
+        );
+    }
+    let duplicate = applied_str.replace(&plan.added_vias[0].id, &plan.added_tracks[0].id);
+    assert!(
+        matches!(verify(&duplicate), Err(FormatError::NativeValidation(message))
+        if message.contains("duplicate"))
+    );
+    let missing = applied_str
+        .lines()
+        .filter(|line| !line.contains(&plan.added_vias[0].id))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        matches!(verify(&missing), Err(FormatError::NativeValidation(message))
+        if message.contains("missing"))
+    );
+
+    // Curved traces are represented as copper graphics. A protected arc's
+    // assignment must survive even when all the generated segments agree.
+    let arc_id = "50000000-0000-4000-8000-000000000104";
+    let with_arc = |board: &str, net: &str| {
+        let start = board.rfind(')').unwrap();
+        format!(
+            r#"{}(arc (start 25 10) (mid 26 11) (end 27 10) (width 0.25)
+                (layer "F.Cu") (locked yes) (net "{net}") (uuid "{arc_id}")))"#,
+            &board[..start]
+        )
+    };
+    let original = with_arc(&pcb, "SIG");
+    let protected =
+        export_snapshot_from_bytes(original.as_bytes(), None, None, ExportOptions::default())
+            .unwrap();
+    let verify_arc = |net: &str| {
+        verify_saved_route(
+            original.as_bytes(),
+            with_arc(&applied_str, net).as_bytes(),
+            &[],
+            &[],
+            None,
+            &protected.input,
+            &plan,
+        )
+    };
+    verify_arc("SIG").unwrap();
+    assert!(
+        matches!(verify_arc("OTHER"), Err(FormatError::NativeValidation(message))
+        if message.contains(arc_id) && message.contains("SIG") && message.contains("OTHER"))
+    );
 
     // DRU probe unused positive net code check
     let dru = b"(version 1)\n(rule \"min_clr\" (constraint clearance (min 0.2mm)))\n";

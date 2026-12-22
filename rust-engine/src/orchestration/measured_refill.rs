@@ -253,8 +253,9 @@ pub(super) fn initial(
         }
         let filled = read_bounded_regular(&path, MAX_CANDIDATE_BYTES, "measured board")
             .map_err(|e| e.into_status())?;
-        let mut copper = export::extract_refilled_copper(&filled, board.centering_shift)
-            .map_err(format_error_to_op_status)?;
+        let mut copper =
+            export::extract_route_refill(&filled, board.centering_shift, &original, &output)
+                .map_err(format_error_to_op_status)?;
         request = original.clone();
         for zone in &mut request.zones {
             zone.layer_fills = copper.zones.remove(&zone.id).ok_or_else(|| {
@@ -487,7 +488,7 @@ pub(super) fn initial(
                 let filled =
                     read_bounded_regular(&path, MAX_CANDIDATE_BYTES, "refilled pair window")
                         .map_err(|e| e.into_status())?;
-                export::extract_refilled_copper(&filled, board.centering_shift)
+                export::extract_route_refill(&filled, board.centering_shift, &original, p)
                     .map_err(format_error_to_op_status)
             };
             if let Some(new_tracks) = super::neck::change(

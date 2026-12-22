@@ -12,8 +12,8 @@ use crate::{
     geometry,
     model::{
         BoardOutline, Bounds, ComponentInfo, CopperGraphic, DrillShape, GraphicShape, Hole, Input,
-        Limits, MaskAperture, Net, OutlineCurve, OutlinePolygon, Pad, PadZoneConnection, Point,
-        RuleArea, Rules, Shape, StackupKind, StackupLayer, Track, Via, ViaKind, Zone,
+        Limits, MaskAperture, Net, OutlineCurve, OutlinePolygon, Output, Pad, PadZoneConnection,
+        Point, RuleArea, Rules, Shape, StackupKind, StackupLayer, Track, Via, ViaKind, Zone,
         ZoneConnection, ZoneFillMode, ZoneIslandRemoval, ZoneLayerFill, INPUT_VERSION,
     },
     rules::{parse_kicad_pro, BoardDesignSettings, DruItemKind, EffectiveRules, NetClassDef},
@@ -5510,7 +5510,34 @@ pub fn extract_refilled_copper(
     saved_board_bytes: &[u8],
     shift: [i64; 2],
 ) -> Result<RefilledCopperData, FormatError> {
-    let snap = parse_board_copper_snapshot(saved_board_bytes)?;
+    Ok(refilled_copper(
+        parse_board_copper_snapshot(saved_board_bytes)?,
+        shift,
+    ))
+}
+
+/// A refill used as routing input must describe this exact draft. Regenerated
+/// teardrops have no stable UUID, so restore their net IDs by name before
+/// ordering and assigning synthetic IDs in the request's coordinate frame.
+pub fn extract_route_refill(
+    saved_board_bytes: &[u8],
+    shift: [i64; 2],
+    input: &Input,
+    plan: &Output,
+) -> Result<RefilledCopperData, FormatError> {
+    let mut saved = checked_route_snapshot(saved_board_bytes, input, plan)?;
+    if !saved.teardrop_zones.is_empty() {
+        let codes: HashMap<_, _> = input.nets.iter().map(|n| (&n.name, n.id)).collect();
+        for (net, name, _) in &mut saved.teardrop_zones {
+            *net = *codes.get(name).ok_or_else(|| {
+                FormatError::native_validation(format!("unexpected refill teardrop net {name:?}"))
+            })?;
+        }
+    }
+    Ok(refilled_copper(saved, shift))
+}
+
+fn refilled_copper(snap: CopperSnapshot, shift: [i64; 2]) -> RefilledCopperData {
     let shift_ring = |ring: &mut [Point]| {
         for p in ring {
             p[0] += shift[0];
@@ -5568,7 +5595,7 @@ pub fn extract_refilled_copper(
             format!("kicad-route/refill-teardrop/{index}").as_bytes(),
         );
     }
-    Ok(RefilledCopperData { zones, teardrops })
+    RefilledCopperData { zones, teardrops }
 }
 
 struct UnionFind {
@@ -5735,6 +5762,91 @@ fn copper_components_by_uuid(
     (item_nets, components)
 }
 
+/// Check the exact plan against the bytes we will publish. KiCad can assign an
+/// entire connected component to another net during refill without a DRC error.
+/// Net codes are local to a load, so compare the names on each UUID.
+fn checked_route_snapshot(
+    saved_board_bytes: &[u8],
+    input: &Input,
+    plan: &Output,
+) -> Result<CopperSnapshot, FormatError> {
+    let saved = parse_board_copper_snapshot(saved_board_bytes)?;
+    let requested_names: HashMap<_, _> = input.nets.iter().map(|n| (n.id, &n.name)).collect();
+    let saved_names: HashMap<_, _> = saved.nets.iter().map(|n| (n.id, &n.name)).collect();
+    // Curved traces are exported as arcs. Other graphics may be synthetic
+    // obstacles, e.g. individual strokes of one copper text object.
+    let arc = |g: &&CopperGraphic| matches!(g.shape, GraphicShape::Arc { .. });
+    let mut expected = HashMap::new();
+    for (id, net) in input
+        .tracks
+        .iter()
+        .chain(&plan.added_tracks)
+        .map(|t| (&t.id, t.net))
+        .chain(
+            input
+                .vias
+                .iter()
+                .chain(&plan.added_vias)
+                .map(|v| (&v.id, v.net)),
+        )
+        .chain(input.graphics.iter().filter(arc).map(|g| (&g.id, g.net)))
+    {
+        let name = requested_names.get(&net).ok_or_else(|| {
+            FormatError::native_validation(format!("unknown requested net for copper {id}"))
+        })?;
+        if expected.insert(id, *name).is_some() {
+            return Err(FormatError::native_validation(format!(
+                "duplicate copper {id}"
+            )));
+        }
+    }
+    for (id, net) in saved
+        .tracks
+        .iter()
+        .map(|t| (&t.id, t.net))
+        .chain(saved.vias.iter().map(|v| (&v.id, v.net)))
+        .chain(saved.graphics.iter().filter(arc).map(|g| (&g.id, g.net)))
+    {
+        let intended = expected.remove(id).ok_or_else(|| {
+            FormatError::native_validation(format!("unexpected or duplicate saved copper {id}"))
+        })?;
+        let actual = saved_names.get(&net).ok_or_else(|| {
+            FormatError::native_validation(format!("unknown saved net for copper {id}"))
+        })?;
+        if *actual != intended {
+            return Err(FormatError::native_validation(format!(
+                "saved copper {id} changed net from {intended:?} to {actual:?}"
+            )));
+        }
+    }
+    if let Some(id) = expected.keys().min() {
+        return Err(FormatError::native_validation(format!(
+            "saved board is missing copper {id}"
+        )));
+    }
+    Ok(saved)
+}
+
+/// Validate the copper assignments and connectivity of a publication candidate.
+pub fn verify_saved_route(
+    before_board_bytes: &[u8],
+    saved_board_bytes: &[u8],
+    before_opens_by_uuid: &[(String, String)],
+    after_opens_by_uuid: &[(String, String)],
+    selected_names: Option<&BTreeSet<String>>,
+    input: &Input,
+    plan: &Output,
+) -> Result<(), FormatError> {
+    let saved = checked_route_snapshot(saved_board_bytes, input, plan)?;
+    verify_snapshot_connectivity(
+        before_board_bytes,
+        &saved,
+        before_opens_by_uuid,
+        after_opens_by_uuid,
+        selected_names,
+    )
+}
+
 /// Pure-Rust parity with `tools/rust_engine_kicad.py::_verify_saved_connectivity`.
 /// Checks that full-board runs have zero open connections, and `--nets` partial runs
 /// preserve every previously connected unselected component while connecting all selected nets.
@@ -5746,7 +5858,23 @@ pub fn verify_saved_connectivity(
     selected_names: Option<&BTreeSet<String>>,
 ) -> Result<(), FormatError> {
     let after_snap = parse_board_copper_snapshot(saved_board_bytes)?;
-    let (new_nets, new_groups) = copper_components_by_uuid(&after_snap);
+    verify_snapshot_connectivity(
+        before_board_bytes,
+        &after_snap,
+        before_opens_by_uuid,
+        after_opens_by_uuid,
+        selected_names,
+    )
+}
+
+fn verify_snapshot_connectivity(
+    before_board_bytes: &[u8],
+    after_snap: &CopperSnapshot,
+    before_opens_by_uuid: &[(String, String)],
+    after_opens_by_uuid: &[(String, String)],
+    selected_names: Option<&BTreeSet<String>>,
+) -> Result<(), FormatError> {
+    let (new_nets, new_groups) = copper_components_by_uuid(after_snap);
 
     let count_opens = |pairs: &[(String, String)],
                        nets_map: &HashMap<String, String>|

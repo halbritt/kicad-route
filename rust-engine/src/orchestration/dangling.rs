@@ -1,9 +1,86 @@
-//! Clean generated branches identified as dangling by KiCad.
+//! Clean generated branches after rip-up or a native dangling warning.
 //! The caller must reapply the edits and repeat native validation. A track
 //! may contact copper along its length, even with one unconnected endpoint.
+use super::neck_search::{Limit, Meter};
 use crate::geometry::{point_near_segment, segments_near, tracks_land_together};
-use crate::model::{Input, Output, Track};
+use crate::model::{Input, Output, Track, Via};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// A displaced track can leave its generated via with no attached copper.
+/// KiCad may silently assign that via to a different pour on the next save.
+/// Only drop newly detached vias. A via serving pours on more than one
+/// layer may be a stitch, even in the absence of tracks.
+pub(super) fn prune_detached_vias(
+    input: &Input,
+    prior: &[Track],
+    removed: impl Fn(&str) -> bool,
+    tracks: &[Track],
+    vias: &mut Vec<Via>,
+    meter: &mut Meter,
+) -> Result<(), Limit> {
+    use crate::geometry::{track_connects_via, via_connects_pad, vias_connect};
+    meter.w(prior.len() as u64)?;
+    let lost: Vec<_> = prior.iter().filter(|t| removed(&t.id)).collect();
+    if lost.is_empty() {
+        return Ok(());
+    }
+    let mut drop = BTreeSet::new();
+    'next: for (i, via) in vias.iter().enumerate() {
+        meter.w(lost.len() as u64)?;
+        if via.locked
+            || !lost
+                .iter()
+                .any(|t| t.net == via.net && track_connects_via(t, via))
+        {
+            continue;
+        }
+        let mut plane = None;
+        for z in &input.zones {
+            meter.w(1)?;
+            if z.net == via.net {
+                for face in &z.layers {
+                    meter.w(1)?;
+                    if plane.replace(face).is_some_and(|old| old != face) {
+                        continue 'next;
+                    }
+                }
+            }
+        }
+        for t in input.tracks.iter().chain(tracks) {
+            meter.w(1)?;
+            if t.net == via.net && track_connects_via(t, via) {
+                continue 'next;
+            }
+        }
+        for v in input.vias.iter().chain(vias.iter()) {
+            meter.w(1)?;
+            if !std::ptr::eq(v, via) && v.net == via.net && vias_connect(v, via) {
+                continue 'next;
+            }
+        }
+        for pad in &input.pads {
+            meter.w(1 + pad.shape.parts().len() as u64)?;
+            if pad.net == via.net && via_connects_pad(via, pad) {
+                continue 'next;
+            }
+        }
+        // Be conservative about arbitrary artwork.
+        meter.w(input.graphics.len() as u64)?;
+        if !input.graphics.iter().any(|g| g.net == via.net) {
+            drop.insert(i);
+        }
+    }
+    if !drop.is_empty() {
+        meter.w(vias.len() as u64)?;
+        let mut i = 0;
+        vias.retain(|_| {
+            let keep = !drop.contains(&i);
+            i += 1;
+            keep
+        });
+    }
+    Ok(())
+}
 
 pub(super) fn prune_branch(
     input: &Input,
@@ -195,6 +272,105 @@ mod tests {
     fn warning(id: &str) -> BTreeMap<String, usize> {
         let finding = json!({"type":"track_dangling", "severity":"warning", "items":[{"uuid":id}]});
         BTreeMap::from([(finding.to_string(), 1)])
+    }
+
+    fn detached_fixture() -> (Input, Track, Via, Meter) {
+        let (mut input, plan) = junction();
+        input.layers = vec!["F.Cu".into(), "B.Cu".into()];
+        let mut track = plan.added_tracks[0].clone();
+        track.start = [7_000_000, 6_000_000];
+        track.end = [8_000_000, 6_000_000];
+        track.width_nm = 200_000;
+        let via = Via {
+            id: ID.to_owned(),
+            net: track.net,
+            at: track.end,
+            diameter_nm: 600_000,
+            drill_nm: 300_000,
+            start_layer: input.layers[0].clone(),
+            end_layer: input.layers[1].clone(),
+            kind: crate::model::ViaKind::Through,
+            locked: false,
+        };
+        input.zones.push(
+            serde_json::from_value(json!({
+                "id": "00000000-0000-0000-0000-000000000004", "net": via.net,
+                "layers": ["B.Cu"], "outer": [[0,0],[12000000,0],[12000000,12000000],[0,12000000]]
+            }))
+            .unwrap(),
+        );
+        let meter = Meter {
+            exp: 0,
+            max_exp: 0,
+            work: 0,
+            max_work: 1_000,
+        };
+        (input, track, via, meter)
+    }
+
+    #[test]
+    fn rip_up_removes_only_a_via_that_lost_its_last_trace() {
+        let (mut input, track, via, mut meter) = detached_fixture();
+        let mut separate = via.clone();
+        separate.at[1] += 2_000_000;
+        separate.id = "00000000-0000-0000-0000-000000000003".into();
+        let mut added = vec![via.clone(), separate.clone()];
+        let old = std::slice::from_ref(&track);
+        prune_detached_vias(&input, old, |_| false, &[], &mut added, &mut meter).unwrap();
+        assert_eq!(added.len(), 2);
+        let mut crossing = track.clone();
+        crossing.end[0] += 1_000_000;
+        crossing.layer = "B.Cu".into();
+        prune_detached_vias(
+            &input,
+            old,
+            |_| true,
+            &[crossing.clone()],
+            &mut added,
+            &mut meter,
+        )
+        .unwrap();
+        assert_eq!(added.len(), 2);
+        input.tracks.push(crossing);
+        prune_detached_vias(&input, old, |_| true, &[], &mut added, &mut meter).unwrap();
+        assert_eq!(added.len(), 2);
+        input.tracks.clear();
+        prune_detached_vias(&input, old, |_| true, &[], &mut added, &mut meter).unwrap();
+        assert_eq!(added, [separate]);
+        assert!(meter.work > 0);
+    }
+
+    #[test]
+    fn displaced_track_keeps_locked_pad_and_plane_connections() {
+        let (mut input, track, via, mut meter) = detached_fixture();
+        let mut added = vec![via.clone()];
+        let old = std::slice::from_ref(&track);
+        added[0].locked = true;
+        prune_detached_vias(&input, old, |_| true, &[], &mut added, &mut meter).unwrap();
+        added[0].locked = false;
+        input.zones[0].layers.push("F.Cu".into());
+        prune_detached_vias(&input, old, |_| true, &[], &mut added, &mut meter).unwrap();
+        assert_eq!(added.len(), 1);
+        input.zones.clear();
+        input.pads[0].net = via.net;
+        input.pads[0].at = via.at;
+        prune_detached_vias(&input, old, |_| true, &[], &mut added, &mut meter).unwrap();
+        assert_eq!(added, [via]);
+    }
+
+    #[test]
+    fn via_cleanup_exhaustion_leaves_the_draft_intact() {
+        let (input, track, via, mut meter) = detached_fixture();
+        let mut added = vec![via.clone()];
+        let old = std::slice::from_ref(&track);
+        prune_detached_vias(&input, old, |_| true, &[], &mut added, &mut meter).unwrap();
+        assert!(added.is_empty());
+        meter.max_work = meter.work - 1;
+        meter.work = 0;
+        added.push(via.clone());
+        assert!(prune_detached_vias(&input, old, |_| true, &[], &mut added, &mut meter).is_err());
+        assert_eq!(meter.work, meter.max_work);
+        assert_eq!(added, [via]);
     }
 
     #[test]

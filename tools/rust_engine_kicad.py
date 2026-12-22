@@ -3385,6 +3385,22 @@ def _check_result_groups(plan, names, selected):
             raise ValueError('Rust output bus group contains duplicate lanes')
 
 
+def _verify_saved_copper_nets(saved, expected):
+    """KiCad can reassign connected copper on save, even within one netclass."""
+    remaining = expected.copy()
+    for item in saved.GetTracks():
+        ident = item_id(item)
+        if ident not in remaining:
+            raise NativeValidationError(f'saved board has unexpected or duplicate copper {ident}')
+        intended = remaining.pop(ident)
+        actual = item.GetNetname()
+        if actual != intended:
+            raise NativeValidationError(
+                f'saved copper {ident} changed net from {intended!r} to {actual!r}')
+    if remaining:
+        raise NativeValidationError(f'saved board is missing copper {min(remaining)}')
+
+
 def _verify_added_copper_sizes(saved, added_ids, pairs, options):
     """Measure only newly published copper against KiCad's resolved project classes."""
     options = options or {}
@@ -3437,14 +3453,15 @@ def _verify_added_copper_sizes(saved, added_ids, pairs, options):
         raise NativeValidationError('saved board is missing added copper')
 
 
-def _write_refill_feedback(board, shift, introduced, opens, destination):
+def _write_refill_feedback(board, shift, introduced, opens, destination, req_doc):
     violations = [(json.loads(key), count) for key, count in introduced.items()]
     thermals = [v for v, _ in violations if v['type'] == 'starved_thermal']
     nonthermal_count = sum(n for v, n in violations if v['type'] != 'starved_thermal')
     if not opens and (not thermals or nonthermal_count):
         return
 
-    measured = _refilled_copper(board, shift)
+    codes = {name: code for code, name in _request_net_names(req_doc).items()}
+    measured = _refilled_copper(board, shift, codes)
     measured['introduced_violations'] = nonthermal_count
     if thermals:
         zone_ids = set(measured['zones'])
@@ -3457,7 +3474,7 @@ def _write_refill_feedback(board, shift, introduced, opens, destination):
     write_request(measured, destination)
 
 
-def _refilled_copper(board, shift):
+def _refilled_copper(board, shift, request_codes):
     """Measure the saved copper using the request's coordinate frame."""
     cu_layers, _ = _cu_stack(board)
     zones = {}
@@ -3475,9 +3492,12 @@ def _refilled_copper(board, shift):
         if not zone.IsTeardropArea():
             zones[item_id(zone)] = layers
             continue
+        name = zone.GetNetname()
+        if name not in request_codes:
+            raise NativeValidationError(f'unexpected refill teardrop net {name!r}')
         for layer in layers:
             for poly in layer['polygons']:
-                teardrops.append({'layer': layer['layer'], 'net': int(zone.GetNetCode()),
+                teardrops.append({'layer': layer['layer'], 'net': request_codes[name],
                                   'shape': {'kind': 'polygon', 'width_nm': 0,
                                             'filled': True, **poly}})
     # KiCad gives regenerated teardrops fresh UUIDs on each refill. The
@@ -3583,6 +3603,24 @@ def _verify_saved_connectivity(saved, before_board: Path, before_drc: dict, afte
                 raise NativeOpenConnections('native connectivity still has open connections on selected nets')
 
 
+def _request_net_names(req_doc):
+    """Map the retained request's positive net IDs to unambiguous names."""
+    names = {}
+    table = req_doc.get('nets')
+    if not isinstance(table, list):
+        raise ValueError('Rust request requires a list of nets')
+    for net in table:
+        if (not isinstance(net, dict) or type(net.get('id')) is not int
+                or not isinstance(net.get('name'), str) or net['id'] in names
+                or net['id'] < 0 or bool(net['id']) != bool(net['name'])):
+            raise ValueError('Rust request has an invalid net table')
+        names[net['id']] = net['name']
+    names.pop(0, None)
+    if len(set(names.values())) != len(names):
+        raise ValueError('Rust request has duplicate net names')
+    return names
+
+
 def _load_copper_edits(source, req_doc, plan, additions, added_vias):
     """Apply checked Rust copper to a KiCad board in memory."""
     req_bounds = req_doc['bounds']
@@ -3597,7 +3635,10 @@ def _load_copper_edits(source, req_doc, plan, additions, added_vias):
     cu_layers, layer_names = _cu_stack(board)
     layer_id_by_name = dict(zip(layer_names, cu_layers))
     layer_idx_by_name = {name: idx for idx, name in enumerate(layer_names)}
-    used_ids = {item_id(x) for x in board.GetTracks()} | {item_id(x) for x in board.GetPads()}
+    # SaveBoard mutates the live board. Keep the original assignments and
+    # the requested additions outside KiCad, using names across board loads.
+    expected_nets = {item_id(x): x.GetNetname() for x in board.GetTracks()}
+    used_ids = set(expected_nets) | {item_id(x) for x in board.GetPads()}
     used_ids |= {item_id(x) for x in board.GetFootprints()} | {item_id(x) for x in board.GetDrawings()}
     used_ids |= {item_id(x) for fp in board.GetFootprints() for x in fp.GraphicalItems()}
     used_ids |= {item_id(x) for x in board.Zones()}
@@ -3606,7 +3647,12 @@ def _load_copper_edits(source, req_doc, plan, additions, added_vias):
     has_copper_zones = any(not z.GetIsRuleArea() and not z.IsTeardropArea() for z in all_zones)
     has_teardrops = _board_has_teardrops(board, all_zones)
     needs_refill = has_copper_zones or has_teardrops
-    names = {int(code): net.GetNetname() for code, net in board.GetNetsByNetcode().items() if code}
+    # Keep selection, groups and edits in the request's numbering. Resolve
+    # each name to a local KiCad code only when writing the board.
+    names = _request_net_names(req_doc)
+    native_codes = {net.GetNetname(): int(code) for code, net in board.GetNetsByNetcode().items() if code}
+    if set(names.values()) != native_codes.keys():
+        raise NativeValidationError('Rust net name differs between request and source board')
     selected = _selected_net_codes(names, req_doc.get('routing_options'))
     selected_names = None if selected is None else {names[code] for code in selected}
     _check_result_groups(plan, names, selected)
@@ -3638,7 +3684,7 @@ def _load_copper_edits(source, req_doc, plan, additions, added_vias):
             raise ValueError('Rust output track must have distinct endpoints')
         track = pcbnew.PCB_TRACK(board)
         track.SetUuid(pcbnew.KIID(ident))
-        track.SetNetCode(item['net'])
+        track.SetNetCode(native_codes[names[item['net']]])
         track.SetLayer(layer_id_by_name[layer_name])
         track.SetStart(pcbnew.VECTOR2I(*orig_start))
         track.SetEnd(pcbnew.VECTOR2I(*orig_end))
@@ -3646,6 +3692,7 @@ def _load_copper_edits(source, req_doc, plan, additions, added_vias):
         track.SetLocked(item['locked'])
         board.Add(track)
         used_ids.add(ident)
+        expected_nets[ident] = names[item['net']]
     via_keys = {'id', 'net', 'at', 'diameter_nm', 'drill_nm', 'start_layer', 'end_layer', 'kind', 'locked'}
     for v in added_vias:
         if not isinstance(v, dict) or set(v) != via_keys:
@@ -3678,7 +3725,7 @@ def _load_copper_edits(source, req_doc, plan, additions, added_vias):
             raise ValueError('Rust output via coordinates exceed supported native range')
         via = pcbnew.PCB_VIA(board)
         via.SetUuid(pcbnew.KIID(ident))
-        via.SetNetCode(v['net'])
+        via.SetNetCode(native_codes[names[v['net']]])
         via.SetViaType(kicad_via_type)
         via.SetLayerPair(cu_layers[s_idx], cu_layers[e_idx])
         via.SetPosition(pcbnew.VECTOR2I(*orig_at))
@@ -3688,7 +3735,8 @@ def _load_copper_edits(source, req_doc, plan, additions, added_vias):
         via.SetLocked(v['locked'])
         board.Add(via)
         used_ids.add(ident)
-    return board, shift, selected_names, has_copper_zones, needs_refill
+        expected_nets[ident] = names[v['net']]
+    return board, shift, selected_names, has_copper_zones, needs_refill, expected_nets
 
 
 def apply_snapshot(source: Path, plan: dict, destination: Path, *, expected_request: bytes,
@@ -3766,7 +3814,7 @@ def apply_snapshot(source: Path, plan: dict, destination: Path, *, expected_requ
     added_vias = plan.get('added_vias', [])
     if not isinstance(added_vias, list):
         raise ValueError('Rust plan added_vias must be a list when present')
-    board, shift, selected_names, has_copper_zones, needs_refill = _load_copper_edits(
+    board, shift, selected_names, has_copper_zones, needs_refill, expected_nets = _load_copper_edits(
         source, req_doc, plan, additions, added_vias)
     # Keep the candidate unpublished until the saved native representation
     # independently confirms completion and DRC non-regression.
@@ -3833,24 +3881,32 @@ def apply_snapshot(source: Path, plan: dict, destination: Path, *, expected_requ
             saved.BuildConnectivity()
             before = native_violations(before_board, directory / 'before-drc.json', timeout=drc_timeout)
             after = native_violations(temporary, directory / 'after-drc.json', timeout=drc_timeout)
-        _verify_added_copper_sizes(saved, {item['id'] for item in additions + added_vias},
-                                   plan.get('diff_pairs', []), req_doc.get('routing_options'))
         introduced = (Counter(map(native_finding_key, after['violations']))
                       - Counter(map(native_finding_key, before['violations'])))
-        try:
-            _verify_saved_connectivity(saved, before_board, before, after, selected_names)
-        except NativeOpenConnections:
-            if refill_state is not None and has_copper_zones and after['unconnected_items']:
-                _write_refill_feedback(saved, shift, introduced, after['unconnected_items'], refill_state)
-            raise
         if introduced:
-            if refill_state is not None and has_copper_zones:
-                _write_refill_feedback(saved, shift, introduced, [], refill_state)
             by_type = Counter()
             for finding, count in introduced.items():
                 by_type[json.loads(finding)['type']] += count
             kinds = ', '.join(f'{name} ({by_type[name]})' for name in sorted(by_type))
-            raise NativeValidationError(f'candidate introduces native DRC violations: {kinds}')
+            drc_failure = f'candidate introduces native DRC violations: {kinds}'
+        try:
+            _verify_saved_copper_nets(saved, expected_nets)
+        except NativeValidationError as exc:
+            if introduced:
+                raise NativeValidationError(f'{exc}. {drc_failure}') from exc
+            raise
+        _verify_added_copper_sizes(saved, {item['id'] for item in additions + added_vias},
+                                   plan.get('diff_pairs', []), req_doc.get('routing_options'))
+        try:
+            _verify_saved_connectivity(saved, before_board, before, after, selected_names)
+        except NativeOpenConnections:
+            if refill_state is not None and has_copper_zones and after['unconnected_items']:
+                _write_refill_feedback(saved, shift, introduced, after['unconnected_items'], refill_state, req_doc)
+            raise
+        if introduced:
+            if refill_state is not None and has_copper_zones:
+                _write_refill_feedback(saved, shift, introduced, [], refill_state, req_doc)
+            raise NativeValidationError(drc_failure)
         pour_integrity_checked = False
         pour_integrity_passed = False
         if has_copper_zones:

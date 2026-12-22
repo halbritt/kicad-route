@@ -573,6 +573,16 @@ pub(super) fn change(
         vbase.retain(|v| !removed.contains(&v.id));
         tbase.extend(ts);
         vbase.extend(vs);
+        if !removed.is_empty() {
+            dangling::prune_detached_vias(
+                original,
+                &plan.added_tracks,
+                |id| removed.contains(id),
+                &tbase,
+                &mut vbase,
+                &mut m,
+            )?;
+        }
         Ok(Some((tbase, vbase)))
     })();
     *states += m.exp;

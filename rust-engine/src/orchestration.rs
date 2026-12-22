@@ -3727,6 +3727,8 @@ fn run_pour_facts_check(
 fn build_refilled_copper(
     saved_board_bytes: &[u8],
     shift: [i64; 2],
+    input: &Input,
+    plan: &Output,
     introduced: &BTreeMap<String, usize>,
     opens: &[serde_json::Value],
 ) -> Result<Option<refill::RefilledCopper>, (OperationStatus, String)> {
@@ -3748,7 +3750,7 @@ fn build_refilled_copper(
     if opens.is_empty() && (thermals.is_empty() || nonthermal_count > 0) {
         return Ok(None);
     }
-    let data = export::extract_refilled_copper(saved_board_bytes, shift)
+    let data = export::extract_route_refill(saved_board_bytes, shift, input, plan)
         .map_err(format_error_to_op_status)?;
     let mut thermal_contacts = BTreeSet::new();
     if !thermals.is_empty() {
@@ -3992,17 +3994,19 @@ fn try_adopt_portfolio_alternate(
                 let Ok(after_opens) = apply::extract_unconnected_pairs(&after_report) else {
                     break;
                 };
-                let conn_res = export::verify_saved_connectivity(
+                let conn_res = export::verify_saved_route(
                     &before_ref.board_bytes,
                     &saved_candidate_bytes,
                     &before_opens,
                     &after_opens,
                     selected_names,
+                    parsed_input,
+                    &cand_out,
                 );
                 let is_selected_open = matches!(
                     &conn_res,
                     Err(FormatError::NativeValidation(m))
-                        if m.contains("still has ") || m.contains("still reports open connections on selected nets")
+                        if m.starts_with("native connectivity still has ") || m == "native DRC still reports open connections on selected nets"
                 );
                 // A rejected alternate has its own native grade. Preserve the
                 // evidence before cleanup, including attempts that enter repair.
@@ -4025,6 +4029,8 @@ fn try_adopt_portfolio_alternate(
                     if let Ok(Some(measured)) = build_refilled_copper(
                         &saved_candidate_bytes,
                         centering_shift,
+                        parsed_input,
+                        &cand_out,
                         &introduced,
                         &after_report.unconnected_items,
                     ) {
@@ -4747,18 +4753,20 @@ fn run_rust_apply_validate<'scope>(
                 return fail(result, t_apply, st, msg, Some(after_child));
             }
         };
-        let conn_res = export::verify_saved_connectivity(
+        let conn_res = export::verify_saved_route(
             &before_ref.board_bytes,
             &saved_candidate_bytes,
             &before_opens,
             &after_opens,
             selected_names.as_ref(),
+            parsed_input,
+            route_output,
         );
 
         let is_selected_open = matches!(
             &conn_res,
             Err(FormatError::NativeValidation(m))
-                if m.contains("still has ") || m.contains("still reports open connections on selected nets")
+                if m.starts_with("native connectivity still has ") || m == "native DRC still reports open connections on selected nets"
         );
         // A dangling generated branch can prevent refill repair from
         // starting. Give the revised plan its own saved board and DRC.
@@ -4792,6 +4800,8 @@ fn run_rust_apply_validate<'scope>(
             let refilled_opt = build_refilled_copper(
                 &saved_candidate_bytes,
                 applied.centering_shift,
+                parsed_input,
+                route_output,
                 &introduced,
                 &after_report.unconnected_items,
             );
