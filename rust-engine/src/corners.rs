@@ -10,6 +10,17 @@ mod detours;
 mod junctions;
 mod plated;
 
+// Round the old route down and the replacement up at every segment.
+// This only rejects borderline ties. Coordinate limits bound both
+// squares and the sum over all admitted copper items.
+fn length(a: Point, b: Point, upper: bool) -> u64 {
+    let x = a[0].abs_diff(b[0]);
+    let y = a[1].abs_diff(b[1]);
+    let sq = x * x + y * y;
+    let d = sq.isqrt();
+    d + u64::from(upper && d * d < sq)
+}
+
 pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(), Failure> {
     // Keep the declared geometry of grouped, impedance-controlled and matched nets.
     if !engine.copper.has_generated_tracks()

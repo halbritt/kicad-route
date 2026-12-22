@@ -226,6 +226,117 @@ fn reversed_segments_shorten_and_leave_the_third_pad_connected() {
 }
 
 #[test]
+fn free_angle_elbows_must_shorten_the_path_without_tiny_legs() {
+    // The shortest 45-degree path is 92.43 units, longer than the
+    // original 90.88 even though the original corner is acute.
+    let b = [88, 45];
+    let c = [90, 40];
+    assert!(dot(A, b, c) > 0);
+    assert_eq!(shorter_elbows(A, b, c, 2), None);
+    // A one-unit axial tail fails at width two in both directions.
+    let bend = [60, 18];
+    let end = [51, 50];
+    for (p, q) in [(A, end), (end, A)] {
+        assert_eq!(shorter_elbows(p, bend, q, 2), None);
+        assert!(shorter_elbows(p, bend, q, 1).is_some());
+    }
+    assert_eq!(shorter_elbows(A, bend, C, 2), Some([C, C]));
+}
+
+#[test]
+fn trim_intersects_the_original_approach_on_the_integer_grid() {
+    let (a, b, c) = ([0, 0], [30, 100], [36, 87]);
+    for s in [-1, 1] {
+        for swap in [false, true] {
+            let map = |p: Point| {
+                let [x, y] = if swap { [p[1], p[0]] } else { p };
+                [s * x - 50, y - 40]
+            };
+            assert_eq!(
+                trim_approach(map(a), map(b), map(c), 10),
+                Some(map([22, 73]))
+            );
+            assert_eq!(trim_approach(map(a), map(b), map(c), 21), None);
+        }
+    }
+    assert_eq!(trim_approach(a, [0, 100], c, 2), None);
+    assert_eq!(trim_approach(a, b, [60, 200], 2), None);
+}
+
+#[test]
+fn free_angle_elbow_avoids_tracing_the_same_net_on_the_back() {
+    let (a, b, c) = ([0, 0], [30, 100], [36, 87]);
+    let u = segment(a, b).unwrap();
+    let v = segment(b, c).unwrap();
+    let ok = |turn: Point, start, end| {
+        let left = segment(a, turn).unwrap();
+        let right = segment(turn, c).unwrap();
+        let mut back = segment(start, end).unwrap();
+        back.layer = "B.Cu".into();
+        preserves_branches(
+            &[Some(u.clone()), Some(v.clone()), Some(back)],
+            [0, 1],
+            [&u, &v],
+            [Some(&left), Some(&right)],
+            [a, b, c, turn],
+        )
+    };
+    let stacked = [0, 51];
+    assert!(!ok(stacked, [0, 80], a));
+    assert!(!ok(stacked, [0, 1], [0, 3]));
+    assert!(ok(stacked, [0, -40], a));
+    assert!(ok(stacked, [-20, 10], [20, 10]));
+    assert!(ok([22, 73], [0, 80], a));
+}
+
+#[test]
+fn acute_free_angle_shortcut_keeps_attachments_and_respects_clearance() {
+    let corner = [60, 18];
+    for obstacle in [
+        None,
+        Some((1, [35, 14])),
+        Some((2, [30, 30])),
+        Some((1, corner)),
+    ] {
+        let mut board = input();
+        if let Some((net, at)) = obstacle {
+            let mut pad = board.pads[0].clone();
+            pad.id = "10000000-0000-4000-8000-000000000004".into();
+            pad.net = net;
+            pad.at = at;
+            board.pads.push(pad);
+        }
+        let mut engine = Engine::new(board).unwrap();
+        engine
+            .operation(|tx| {
+                let e = &mut *tx.engine;
+                e.insert_edges(1, vec![track(corner, A), track(corner, C), track(C, D)])?;
+                let original = tracks(e);
+                super::super::tighten(e, BTreeSet::new())?;
+                let result = tracks(e);
+                if obstacle.is_none() {
+                    assert_eq!(result.len(), 2);
+                    assert!(result.iter().any(|t| far(t, A) == Some(C)));
+                    assert!(result.contains(&original[2]));
+                } else if obstacle == Some((1, corner)) {
+                    assert_eq!(result, original);
+                } else {
+                    // A direct cut would miss the tap or cross foreign
+                    // copper. Trimming the approach avoids both.
+                    assert_eq!(result.len(), 3);
+                    assert!(result.contains(&original[2]));
+                    for p in [A, C] {
+                        assert!(result.iter().any(|t| far(t, p) == Some([50, 16])));
+                    }
+                }
+                assert_eq!(e.components(1)?.len(), 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn a_neighbor_or_an_attachment_blocks_the_diagonal() {
     for (net, at) in [(2, [30, 30]), (1, B), (1, [30, 10])] {
         let mut board = input();

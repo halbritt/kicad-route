@@ -1,5 +1,6 @@
-//! Replace a sharp join by a shorter octilinear path between the same
+//! Replace a sharp join by a shorter path between the same
 //! endpoints. A via or a branch elsewhere on the net stays in place.
+use super::length;
 use crate::{
     components::Copper,
     geometry,
@@ -97,6 +98,15 @@ fn octilinear(a: Point, b: Point) -> bool {
     a[0] == b[0] || a[1] == b[1] || a[0].abs_diff(b[0]) == a[1].abs_diff(b[1])
 }
 
+// Positive overlap on one line. A crossing or a single shared point
+// does not duplicate a span on the opposite face.
+fn overlaid(u: &Track, v: &Track) -> bool {
+    u.start.min(u.end) < v.start.max(v.end)
+        && v.start.min(v.end) < u.start.max(u.end)
+        && geometry::orientation(u.start, u.end, v.start) == 0
+        && geometry::orientation(u.start, u.end, v.end) == 0
+}
+
 // Other traces may use a retained endpoint. Reject changes that sharpen
 // its bend class or move a tap on the interior of either segment.
 fn preserves_branches(
@@ -106,16 +116,28 @@ fn preserves_branches(
     path: [Option<&Track>; 2],
     [a, b, c, bend]: [Point; 4],
 ) -> bool {
+    let sampled = !octilinear(a, b) || !octilinear(b, c);
     for (h, other) in proposed.iter().enumerate() {
         let Some(other) = other else { continue };
-        if indices.contains(&h) || other.layer != old[0].layer {
+        if indices.contains(&h) {
+            continue;
+        }
+        if other.layer != old[0].layer {
+            // A snapped approach can run directly above a second
+            // branch of this net, displacing the opposing pour.
+            if sampled && path.into_iter().flatten().any(|t| overlaid(t, other)) {
+                return false;
+            }
             continue;
         }
         let mut anchored = false;
         for (p, q) in [(a, bend), (c, if bend == c { a } else { bend })] {
             if let Some(end) = far(other, p) {
                 anchored = true;
-                if dot(end, p, q).signum() > dot(end, p, b).signum() {
+                let turn = dot(end, p, q);
+                // A free-angle shortcut could trade one acute bend for
+                // a sharper one in the same angle class at a neighbor.
+                if turn.signum() > dot(end, p, b).signum() || (turn > 0 && sampled) {
                     return false;
                 }
             }
@@ -142,15 +164,72 @@ fn alternatives(a: Point, b: Point, c: Point) -> Option<[Point; 2]> {
     {
         return None;
     }
+    Some(shortest_turns(a, c))
+}
+
+fn shortest_turns(a: Point, c: Point) -> [Point; 2] {
     if octilinear(a, c) {
-        return Some([c, c]);
+        return [c, c];
     }
     let d = (c[0] - a[0]).abs().min((c[1] - a[1]).abs());
     let diag = [0, 1].map(|i| d * (c[i] - a[i]).signum());
-    Some([
+    [
         [0, 1].map(|i| a[i] + diag[i]),
         [0, 1].map(|i| c[i] - diag[i]),
-    ])
+    ]
+}
+
+// A sampled approach can reach its terminal at any angle. Constraining
+// the replacement to 45-degree steps might add length even at an acute
+// bend. Both elbow orders have the same two leg lengths.
+fn shorter_elbows(a: Point, b: Point, c: Point, width: u64) -> Option<[Point; 2]> {
+    let turns = shortest_turns(a, c);
+    let m = turns[0];
+    if length(a, m, false) < width || (m != c && length(m, c, false) < width) {
+        return None;
+    }
+    let before = length(a, b, false) + length(b, c, false);
+    let after = length(a, m, true) + length(m, c, true);
+    (after < before).then_some(turns)
+}
+
+// Trim the existing sampled approach a-b where an axial or 45-degree
+// line through c crosses its interior. Round along that line, keeping
+// the new joint within one nm of the approach. The rounded segments
+// still need full clearance and terminal checks.
+fn trim_approach(a: Point, b: Point, c: Point, width: u64) -> Option<Point> {
+    if octilinear(a, b) {
+        return None;
+    }
+    let before = length(a, b, false) + length(b, c, false);
+    let area = geometry::orientation(a, b, c);
+    let mut best = None;
+    for d in [[1, 0], [0, 1], [1, 1], [1, -1]] {
+        let side = |p: Point| d[0] * (p[1] - c[1]) - d[1] * (p[0] - c[0]);
+        let (u, v) = (side(a), side(b));
+        if u.signum() * v.signum() != -1 {
+            continue;
+        }
+        // The sides straddle the line, so the rounded offset is
+        // bounded by the board span in each changing coordinate.
+        let det = i128::from(v - u);
+        let steps = (area.abs() + det.abs() / 2) / det.abs();
+        let k = (steps * area.signum() * det.signum()) as i64;
+        let p = [0, 1].map(|i| c[i] + k * d[i]);
+        if dot(a, p, c) >= 0
+            || dot(a, p, b) >= 0
+            || geometry::orientation(a, p, c) == 0
+            || !geometry::point_near_segment(p, a, b, 2, true)
+            || length(a, p, false).min(length(p, c, false)) < width
+        {
+            continue;
+        }
+        let cost = length(a, p, true) + length(p, c, true);
+        if cost < before && best.is_none_or(|(n, _)| cost < n) {
+            best = Some((cost, p));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 // A full two-piece shortcut can be blocked even when both approaches
@@ -388,8 +467,33 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
         }
         let (u, v) = (source[i], source[j]);
         let (a, c) = (far(u, b).unwrap(), far(v, b).unwrap());
-        let Some(options) = alternatives(a, b, c) else {
-            continue;
+        let (options, sampled) = if let Some(turns) = alternatives(a, b, c) {
+            ([Some(turns[0]), Some(turns[1]), None, None], false)
+        } else {
+            if engine.work.used() >= stop
+                || dot(a, b, c) <= 0
+                || geometry::orientation(a, b, c) == 0
+                || engine.effective_rules.whole_net_length_limit(net).is_some()
+                || engine
+                    .input
+                    .routing_options
+                    .as_ref()
+                    .is_some_and(|o| o.pair_impedance_ohm.is_some())
+            {
+                continue;
+            }
+            engine.work.charge_each(8 + 2 * 4 * 12)?;
+            let width = u.width_nm as u64;
+            let turns = shorter_elbows(a, b, c, width);
+            (
+                [
+                    turns.map(|t| t[0]),
+                    turns.map(|t| t[1]),
+                    trim_approach(a, b, c, width),
+                    trim_approach(c, b, a, width),
+                ],
+                true,
+            )
         };
         if u.locked
             || v.locked
@@ -398,8 +502,12 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
         {
             continue;
         }
-        for (k, m) in options.into_iter().enumerate() {
-            if k > 0 && m == options[0] {
+        for (k, turn) in options.into_iter().enumerate() {
+            let Some(m) = turn else { continue };
+            if options[..k].contains(&turn) {
+                continue;
+            }
+            if sampled && engine.work.used() >= stop {
                 break;
             }
             let first = Track {
@@ -423,7 +531,9 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
             if !ok {
                 continue;
             }
-            engine.work.charge_each(8 * n as u64)?;
+            engine
+                .work
+                .charge_each(if sampled { 12 } else { 8 } * n as u64)?;
             if !preserves_branches(&proposed, [i, j], [u, v], path, [a, b, c, m]) {
                 continue;
             }
