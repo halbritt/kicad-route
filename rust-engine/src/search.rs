@@ -13,6 +13,7 @@ mod contact_bound;
 mod graphic_start;
 mod layer_crossing;
 mod monotone_trunk;
+mod prepared;
 mod source_contacts;
 pub(crate) use monotone_trunk::clear_span;
 mod octilinear_exit;
@@ -1736,11 +1737,27 @@ fn search_component_path(
     } else {
         None
     };
+    let estimates = prepared::Prepared::new(
+        engine.work.limits().max_search_entries,
+        &goal_bounds,
+        target_quadrants.as_ref(),
+        &track_widths,
+        max_eff_width,
+        engine.input.rules.grid_nm,
+        minimum_step,
+        engine.layer_policy.scale(via_cost),
+        disallow_smd_via_in_pad && net != 0,
+    );
     loop {
         let use_bidirectional =
             reversible && conflict_filter.zones.is_empty() && track_via_conflicts.is_empty();
         let h_fwd_fn = |p, layer_idx| {
-            let h_comp = if let Some(ref summary) = target_quadrants {
+            let h_comp = if let Some(value) = estimates
+                .as_ref()
+                .and_then(|plan| plan.estimate(p, layer_idx, &engine.work))
+            {
+                value?
+            } else if let Some(ref summary) = target_quadrants {
                 summary.estimate(
                     p,
                     layer_idx,

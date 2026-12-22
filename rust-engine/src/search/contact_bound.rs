@@ -183,6 +183,72 @@ impl<'a> TargetBounds<'a> {
         Ok(geometry::point_in_pad(center, pad).then_some(center))
     }
 
+    fn route_radius(&self, width: i64) -> i64 {
+        match self.copper {
+            Copper::Pad(_) | Copper::Track(_) | Copper::Via(_) => {
+                (width / 2 - geometry::CONTACT_OVERLAP_NM).max(0)
+            }
+            Copper::Graphic(_) | Copper::ZoneFill { .. } => (width + 1) / 2,
+        }
+    }
+
+    fn circle(&self) -> Option<(Point, i64)> {
+        match self.copper {
+            Copper::Pad(pad) => match pad.shape {
+                crate::model::Shape::Circle { radius_nm } => Some((pad.at, radius_nm)),
+                _ => None,
+            },
+            Copper::Via(via) => Some((via.at, (via.diameter_nm + 1) / 2)),
+            _ => None,
+        }
+    }
+
+    fn diagonal_limit(&self, rad: i64, route_radius: i64) -> u64 {
+        // The heuristic considers the widest legal contact and the track on
+        // this layer. Cache both radii, computing any others exactly.
+        let compute = || {
+            let r = (rad.max(0) + route_radius) as u128;
+            let d = 2 * r * r;
+            u64::try_from(d)
+                .map(u64::isqrt)
+                .unwrap_or_else(|_| d.isqrt() as u64)
+        };
+        let &(radius, cached) = self.circle_limit[0].get_or_init(|| (route_radius, compute()));
+        if radius == route_radius {
+            cached
+        } else {
+            let &(other, limit) = self.circle_limit[1].get_or_init(|| (route_radius, compute()));
+            if other == route_radius {
+                limit
+            } else {
+                compute()
+            }
+        }
+    }
+
+    /// Re-express the circular bound as an adjustment to the sum of the
+    /// two signed gaps to the expanded box. Return no shortcut for slanted
+    /// capsules, which also require a supporting-line calculation.
+    pub(super) fn box_margins(&self, width: i64) -> Option<(i64, i64)> {
+        if self.slanted.is_some() {
+            return None;
+        }
+        let radius = self.route_radius(width);
+        let Some((at, rad)) = self.circle() else {
+            return Some((radius, 0));
+        };
+        if rad < 0
+            || (0..2).any(|i| {
+                at[i].checked_sub(rad) != Some(self.lo[i])
+                    || at[i].checked_add(rad) != Some(self.hi[i])
+            })
+        {
+            return None;
+        }
+        let limit = self.diagonal_limit(rad, radius) as i64;
+        Some((radius, 2 * (rad + radius) - limit))
+    }
+
     /// Lower bound to a superset of all endpoint-cap contacts with this target.
     /// Each orthogonal edge moves at most `grid` in one axis, including a shortened
     /// final edge. The sum of ceil(axis gap / grid) therefore cannot exceed the
@@ -194,20 +260,7 @@ impl<'a> TargetBounds<'a> {
     /// bound changes by at most one across an edge; the minimum over all targets is
     /// also consistent and is zero at every accepted contact endpoint.
     pub(super) fn contact_steps(&self, p: Point, width: i64, grid: i64) -> u64 {
-        let route_radius = match self.copper {
-            Copper::Pad(_) | Copper::Track(_) | Copper::Via(_) => {
-                (width / 2 - geometry::CONTACT_OVERLAP_NM).max(0)
-            }
-            Copper::Graphic(_) | Copper::ZoneFill { .. } => (width + 1) / 2,
-        };
-        let circle = match self.copper {
-            Copper::Pad(pad) => match pad.shape {
-                crate::model::Shape::Circle { radius_nm } => Some((pad.at, radius_nm)),
-                _ => None,
-            },
-            Copper::Via(via) => Some((via.at, (via.diameter_nm + 1) / 2)),
-            _ => None,
-        };
+        let route_radius = self.route_radius(width);
         let lo: Point = std::array::from_fn(|k| self.lo[k] - route_radius);
         let hi: Point = std::array::from_fn(|k| self.hi[k] + route_radius);
         let aabb_steps: u64 = (0..2)
@@ -216,28 +269,8 @@ impl<'a> TargetBounds<'a> {
                 ((gap + grid - 1) / grid) as u64
             })
             .sum();
-        if let Some((center, rad)) = circle {
-            // The heuristic considers the widest legal contact and the track on
-            // this layer. Cache both radii, computing any others exactly.
-            let compute = || {
-                let r = (rad.max(0) + route_radius) as u128;
-                let d = 2 * r * r;
-                u64::try_from(d)
-                    .map(u64::isqrt)
-                    .unwrap_or_else(|_| d.isqrt() as u64)
-            };
-            let &(radius, cached) = self.circle_limit[0].get_or_init(|| (route_radius, compute()));
-            let limit = if radius == route_radius {
-                cached
-            } else {
-                let &(other, limit) =
-                    self.circle_limit[1].get_or_init(|| (route_radius, compute()));
-                if other == route_radius {
-                    limit
-                } else {
-                    compute()
-                }
-            };
+        if let Some((center, rad)) = self.circle() {
+            let limit = self.diagonal_limit(rad, route_radius);
             let distance = p[0].abs_diff(center[0]) + p[1].abs_diff(center[1]);
             return aabb_steps.max(distance.saturating_sub(limit).div_ceil(grid as u64));
         }

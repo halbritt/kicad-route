@@ -7858,3 +7858,72 @@ fn bidirectional_links_preserve_drill_spans_and_terminal_contacts() {
     assert_eq!(shorter.edges, &path.edges[..4]);
     assert_eq!(shorter.points, &path.points[..5]);
 }
+
+#[test]
+fn grouped_contact_estimates_preserve_distances_and_partial_charges() {
+    use crate::budget::RouteControl;
+    let stack = ["F.Cu".to_string(), "In1.Cu".to_string(), "B.Cu".to_string()];
+    let mut widths = [None; 32];
+    widths[0] = Some(21);
+    widths[2] = Some(21);
+    let mut a = pad(1, 1, [-31, 3], Shape::Circle { radius_nm: 23 });
+    a.layers = vec![stack[2].clone()];
+    let mut b = pad(
+        2,
+        1,
+        [51, -8],
+        Shape::Rect {
+            half_size_nm: [8, 6],
+        },
+    );
+    b.layers = vec![stack[1].clone()];
+    let c = track(3, 1, [0, 240], [77, 240], 5);
+    let setup = WorkBudget::new(Limits::default());
+    let bounds = [Copper::Pad(&a), Copper::Pad(&b), Copper::Track(&c)]
+        .map(|item| TargetBounds::new(item, &stack, &setup).unwrap());
+    for restrict in [false, true] {
+        for targets in [&bounds[..1], &bounds[..2], &bounds[..]] {
+            let plan = prepared::Prepared::new(100, targets, None, &widths, 63, 8, 1, 8, restrict)
+                .unwrap();
+            for layer in 0..3 {
+                for x in -90..90 {
+                    let p = [x, x + 34];
+                    for max_work in 0..=targets.len() as u64 {
+                        let budget = || {
+                            WorkBudget::new(Limits {
+                                max_work,
+                                ..Limits::default()
+                            })
+                        };
+                        let old = budget();
+                        let new = budget();
+                        let want = component_estimate_multilayer(
+                            p, layer, &widths, targets, 1, 63, 1, 8, 8, restrict, &old,
+                        )
+                        .map_err(|e| e.status);
+                        let got = plan.estimate(p, layer, &new).unwrap().map_err(|e| e.status);
+                        assert_eq!((got, new.used()), (want, old.used()));
+                    }
+                }
+            }
+            let control = RouteControl {
+                deadline: std::time::Instant::now(),
+                cancelled: || true,
+            };
+            let stopped = WorkBudget::with_control(Limits::default(), Some(control));
+            let err = plan.estimate([1, 2], 0, &stopped).unwrap().unwrap_err();
+            assert_eq!((err.status, stopped.used()), (Status::Cancelled, 0));
+        }
+    }
+    let slant = track(4, 1, [0, 0], [28, 20], 3);
+    let diagonal = [TargetBounds::new(Copper::Track(&slant), &stack, &setup).unwrap()];
+    let build = |items: &[TargetBounds<'_>], widths: &[Option<i64>; 32], step, via, grid| {
+        prepared::Prepared::new(100, items, None, widths, 63, grid, step, via, true)
+    };
+    assert!(build(&diagonal, &widths, 1, 8, 8).is_none());
+    assert!(build(&bounds, &widths, 1, 7, 8).is_none());
+    assert!(build(&bounds, &widths, 2, 8, 8).is_none());
+    assert!(build(&bounds, &widths, 1, 100, 1).is_none());
+    widths[0] = Some(22);
+    assert!(build(&bounds, &widths, 1, 8, 8).is_none());
+}
