@@ -4215,7 +4215,6 @@ fn run_with_thermal_contacts_outcome(
             }
         };
         let arms = portfolio_arms(threads, model.supports_multilayer_grid());
-        let remaining = std::sync::atomic::AtomicUsize::new(arms.len());
         let outcomes: Vec<((bool, usize, usize, u128, u64, usize), &'static str, Output)> = arms
             .par_iter()
             .map(|&arm_idx| {
@@ -4223,8 +4222,9 @@ fn run_with_thermal_contacts_outcome(
                 let mut engine = Engine::from_model(Arc::clone(&model), control, strategy, true);
                 let out = solve_engine_with_thermal_contacts(&mut engine, &source, contacts);
                 if let Some(observer) = observer {
-                    let left = remaining.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    if arm_idx == 0 && left > 1 && out.status == Status::Complete {
+                    // Keep validation of a complete baseline independent of
+                    // the finishing order of the other strategies.
+                    if arm_idx == 0 && arms.len() > 1 && out.status == Status::Complete {
                         observer(&out);
                     }
                 }
@@ -4399,6 +4399,38 @@ mod outline_tests;
 mod portfolio_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_multi_arm_searches_expose_the_complete_baseline_once() {
+        let request = include_bytes!("../tests/fixtures/multiterminal-native-two-nets.json");
+        let mut baseline = solve_observed(request, None, 1, None).output;
+        assert_eq!(baseline.status, Status::Complete);
+        // The digest is attached after selection, outside the callback.
+        baseline.request_sha256 = None;
+        for threads in [1, 2, 4] {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let observe = |proposal: &Output| {
+                assert_eq!(
+                    serde_json::to_vec(proposal).unwrap(),
+                    serde_json::to_vec(&baseline).unwrap()
+                );
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            };
+            let trial = solve_observed(request, None, threads, Some(&observe));
+            assert_eq!(calls.into_inner(), usize::from(threads > 1));
+            let plain = solve_observed(request, None, threads, None);
+            assert_eq!(trial.winning_arm, plain.winning_arm);
+            assert_eq!(trial.threads_used, plain.threads_used);
+            assert_eq!(
+                serde_json::to_vec(&trial.output).unwrap(),
+                serde_json::to_vec(&plain.output).unwrap()
+            );
+            assert_eq!(
+                serde_json::to_vec(&trial.alternates).unwrap(),
+                serde_json::to_vec(&plain.alternates).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn grid_selection_requires_inner_layers_and_refill_on_multiple_faces() {

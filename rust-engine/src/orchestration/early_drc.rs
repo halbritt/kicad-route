@@ -62,14 +62,24 @@ impl<'s> Pending<'s> {
         scope: &'s thread::Scope<'s, 'env>,
         run: impl FnOnce(&AtomicBool) -> Option<Checked> + Send + 's,
     ) {
+        self.start_after(scope, Duration::from_millis(100), run);
+    }
+
+    fn start_after<'env>(
+        &self,
+        scope: &'s thread::Scope<'s, 'env>,
+        grace: Duration,
+        run: impl FnOnce(&AtomicBool) -> Option<Checked> + Send + 's,
+    ) {
         let cancel = Arc::clone(&self.abandoned);
         let (finished, pending) = std::sync::mpsc::channel();
         let child = thread::Builder::new().spawn_scoped(scope, move || {
-            // Short gaps between arms rarely cover even the startup of
-            // kicad-cli. Let the normal path check the winner in that case.
-            if !matches!(
-                pending.recv_timeout(Duration::from_millis(100)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            // Wait briefly before speculating. A winner starts its check
+            // immediately, even if selection precedes this worker. A losing
+            // draft can still be dropped without starting a child.
+            if matches!(
+                pending.recv_timeout(grace),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
             ) {
                 return None;
             }
@@ -84,7 +94,10 @@ impl<'s> Pending<'s> {
         let Some((finished, child)) = self.worker.into_inner() else {
             return Ok(None);
         };
-        if !won {
+        if won {
+            // A timeout already released the worker when the receiver is gone.
+            let _ = finished.send(());
+        } else {
             self.abandoned.store(true, Ordering::Release);
         }
         drop(finished);
@@ -193,7 +206,7 @@ pub(super) fn prepare(
     Some(Checked {
         inputs,
         refill,
-        detail: "used baseline DRC during portfolio search",
+        detail: "used DRC for matching baseline draft",
         result,
     })
 }
@@ -220,17 +233,47 @@ mod tests {
     }
 
     #[test]
+    fn selection_releases_only_a_winning_check_before_speculation() {
+        thread::scope(|scope| {
+            for won in [false, true] {
+                let check = Pending::default();
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let observed = Arc::clone(&calls);
+                // Selection is the only wakeup this test needs. A decision
+                // already queued before the worker starts must work too.
+                check.start_after(scope, Duration::from_secs(3600), move |cancel| {
+                    assert!(!cancel.load(Ordering::Acquire));
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    Some(rejection())
+                });
+                let outcome = check.finish(won).unwrap();
+                assert_eq!(calls.load(Ordering::Relaxed), usize::from(won));
+                assert_eq!(outcome.is_some(), won);
+            }
+        });
+    }
+
+    #[test]
+    fn absent_worker_leaves_validation_to_the_apply_stage() {
+        for won in [false, true] {
+            assert!(Pending::default().finish(won).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn early_failure_follows_the_winning_draft_only() {
         thread::scope(|scope| {
             for won in [false, true] {
                 let pending = Pending::default();
                 let (started, waiting) = std::sync::mpsc::channel();
-                pending.start(scope, move |_| {
+                let cancelled = Arc::clone(&pending.abandoned);
+                pending.start_after(scope, Duration::ZERO, move |_| {
                     started.send(()).unwrap();
                     Some(rejection())
                 });
                 waiting.recv_timeout(Duration::from_secs(10)).unwrap();
                 let outcome = pending.finish(won).unwrap();
+                assert_eq!(cancelled.load(Ordering::Acquire), !won);
                 if won {
                     let check = outcome.unwrap();
                     let name = OsStr::new("route.kicad_pcb");
