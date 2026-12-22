@@ -72,7 +72,7 @@ fn apply(engine: &mut Engine, net: u32, edit: Edit) -> Result<(), Failure> {
     Ok(())
 }
 
-fn far(t: &Track, at: Point) -> Option<Point> {
+pub(super) fn far(t: &Track, at: Point) -> Option<Point> {
     if t.start == at {
         Some(t.end)
     } else if t.end == at {
@@ -82,7 +82,7 @@ fn far(t: &Track, at: Point) -> Option<Point> {
     }
 }
 
-fn dot(a: Point, b: Point, c: Point) -> i128 {
+pub(super) fn dot(a: Point, b: Point, c: Point) -> i128 {
     (0..2)
         .map(|k| i128::from(a[k] - b[k]) * i128::from(c[k] - b[k]))
         .sum()

@@ -1006,6 +1006,32 @@ impl CopperStore {
             .collect()
     }
 
+    pub(crate) fn remove_one_via(
+        &mut self,
+        net: u32,
+        id: &str,
+        work: &WorkBudget,
+    ) -> Result<bool, Failure> {
+        let Some(seqs) = self.via_by_net.get(&net) else {
+            return Ok(false);
+        };
+        work.charge(seqs.len() as u64)?;
+        let seq = seqs
+            .iter()
+            .find(|s| {
+                self.via_slots[self.via_by_seq[s] as usize]
+                    .as_ref()
+                    .is_some_and(|v| v.id == id && !v.locked)
+            })
+            .copied();
+        let Some(seq) = seq else { return Ok(false) };
+        self.admit_journal(1, work)?;
+        work.charge(1 + self.generated_via_spatial.mutation_work())?;
+        let v = self.remove_via_raw(seq);
+        self.journal.push(Undo::RemovedVia(seq, v));
+        Ok(true)
+    }
+
     pub(crate) fn remove_one_track(
         &mut self,
         net: u32,

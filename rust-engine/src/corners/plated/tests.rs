@@ -32,18 +32,19 @@ fn input() -> Input {
     })).unwrap()
 }
 fn add(e: &mut Engine) -> Result<(), Failure> {
+    let back = (e.layer_count() - 1) as u8;
     e.insert_edges(
         1,
         vec![
             PathEdge::Track {
-                start: A,
+                start: e.input.pads[0].at,
                 end: V,
-                layer: 1,
+                layer: back,
             },
             PathEdge::Via(PlacedViaKey {
                 at: V,
                 start_layer: 0,
-                end_layer: 1,
+                end_layer: back,
                 kind: 0,
             }),
             PathEdge::Track {
@@ -246,4 +247,271 @@ fn reuse_existing_landing_in_a_plated_hole_to_avoid_a_short_jog() {
         Ok(())
     })
     .unwrap();
+}
+
+// A and B are the existing fixture. Continue the net from B to a third pin.
+// The segment beyond B must survive with its original id and geometry.
+const C: Point = [5_650_000, 1_000_000];
+
+fn three_pins() -> Input {
+    let mut board = input();
+    let mut third = board.pads[1].clone();
+    third.id = "00000000-0000-4000-8000-000000000003".into();
+    third.at = C;
+    board.pads.push(third);
+    board
+}
+
+fn branch(e: &mut Engine) -> Result<(), Failure> {
+    e.insert_edges(
+        1,
+        vec![PathEdge::Track {
+            start: B,
+            end: C,
+            layer: 0,
+        }],
+    )?;
+    add(e)
+}
+
+fn shorten_branch(e: &mut Engine) -> Result<(), Failure> {
+    shorten(
+        e,
+        &[(1, vec![0, 1, 2])].into(),
+        &BTreeSet::new(),
+        &[1].into(),
+    )
+}
+
+#[test]
+fn plated_branch_keeps_the_other_arm_and_can_be_rolled_back() {
+    let mut e = Engine::new(three_pins()).unwrap();
+    e.operation(|tx| branch(tx.engine)).unwrap();
+    let before = snapshot(&e);
+    let untouched = before.0.iter().find(|t| t.end == C).unwrap();
+    let result = e.transaction(|tx| {
+        let e = &mut *tx.engine;
+        shorten(e, &[(1, vec![0, 1, 2])].into(), &[1].into(), &[1].into())?;
+        assert_eq!(snapshot(e), before);
+        shorten_branch(e)?;
+        let (tracks, vias) = snapshot(e);
+        assert!(vias.is_empty());
+        assert!(tracks.contains(untouched));
+        assert!(tracks.len() <= before.0.len());
+        assert!(tracks
+            .iter()
+            .all(|t| t.layer == "F.Cu" && t.width_nm == 100_000));
+        assert_eq!(e.components(1)?.len(), 1);
+        Err::<(), _>(Failure::new(Status::Unroutable, "outer abort"))
+    });
+    assert!(matches!(result,Err(TransactionError::Operation(f)) if f.reason=="outer abort"));
+    assert_eq!(snapshot(&e), before);
+    e.operation(|tx| {
+        let e = &mut *tx.engine;
+        shorten_branch(e)?;
+        assert_eq!(e.copper.generated_vias().count(), 0);
+        assert!(snapshot(e).0.contains(untouched));
+        assert_eq!(e.components(1)?.len(), 1);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn branch_leaves_shared_vias_and_interior_contacts_alone() {
+    for (pin, layer, join) in [
+        ([1_650_000, 3_000_000], "F.Cu", None),
+        ([1_000_000, 2_000_000], "B.Cu", None),
+        ([2_000_000, 4_000_000], "F.Cu", Some(V)),
+        ([2_000_000, 2_000_000], "B.Cu", Some([1_000_000, 2_000_000])),
+    ] {
+        let mut board = three_pins();
+        board.pads[2].at = pin;
+        board.pads[2].layers = vec![layer.into()];
+        let mut e = Engine::new(board).unwrap();
+        e.operation(|tx| {
+            let e = &mut *tx.engine;
+            if let Some(start) = join {
+                e.insert_edges(
+                    1,
+                    vec![PathEdge::Track {
+                        start,
+                        end: pin,
+                        layer: u8::from(layer == "B.Cu"),
+                    }],
+                )?;
+            }
+            add(e)?;
+            let original = snapshot(e);
+            shorten_branch(e)?;
+            assert_eq!(snapshot(e), original, "interior contact at {pin:?}");
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn branch_respects_blocked_paths_and_resource_limits() {
+    for mode in 0..5 {
+        let mut board = three_pins();
+        match mode {
+            0 => {
+                for (i, p) in [
+                    [2_000_000, 2_000_000],
+                    [3_000_000, 1_000_000],
+                    [4_000_000, 2_000_000],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let mut pad = board.pads[1].clone();
+                    pad.id = format!("00000000-0000-4000-8000-{:012}", i + 4);
+                    pad.at = p;
+                    pad.net = 2;
+                    board.pads.push(pad);
+                }
+            }
+            1 => {
+                board.pads[0].drill = None;
+                board.pads[0].layers = vec!["B.Cu".into()];
+            }
+            2 => board.limits.max_journal_entries = 12,
+            3 => board.limits.max_depth = 1,
+            _ => (),
+        }
+        let mut e = Engine::new(board).unwrap();
+        e.operation(|tx| {
+            let e = &mut *tx.engine;
+            branch(e)?;
+            let original = snapshot(e);
+            if mode == 4 {
+                e.work.charge(e.work.remaining() - 2)?;
+            }
+            shorten_branch(e)?;
+            assert_eq!(snapshot(e), original, "mode {mode}");
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn independent_branches_replan_after_each_layer_change() {
+    let mut board = three_pins();
+    let at = [5_000_000, 4_500_000];
+    let pin = [5_650_000, 4_500_000];
+    board.pads[2].at = pin;
+    board.pads[2].drill = board.pads[0].drill;
+    board.pads[2].layers = board.pads[0].layers.clone();
+    let mut e = Engine::new(board).unwrap();
+    e.operation(|tx| {
+        let e = &mut *tx.engine;
+        e.insert_edges(
+            1,
+            vec![
+                PathEdge::Track {
+                    start: K,
+                    end: at,
+                    layer: 0,
+                },
+                PathEdge::Via(PlacedViaKey {
+                    at,
+                    start_layer: 0,
+                    end_layer: 1,
+                    kind: 0,
+                }),
+                PathEdge::Track {
+                    start: at,
+                    end: pin,
+                    layer: 1,
+                },
+            ],
+        )?;
+        add(e)?;
+        assert_eq!(e.copper.generated_vias().count(), 2);
+        shorten_branch(e)?;
+        assert_eq!(e.copper.generated_vias().count(), 0);
+        assert_eq!(e.components(1)?.len(), 1);
+        assert_eq!(
+            e.copper
+                .generated()
+                .filter(|t| super::super::junctions::far(t, K).is_some())
+                .count(),
+            3
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn with_plane(mut board: Input) -> Input {
+    board.layers = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        .map(str::to_owned)
+        .to_vec();
+    board.pads[0].layers = board.layers.clone();
+    let outline = [
+        [300_000, 300_000],
+        [5_700_000, 300_000],
+        [5_700_000, 4_700_000],
+        [300_000, 4_700_000],
+    ];
+    board.zones.push(
+        serde_json::from_value(json!({
+                "id":"30000000-0000-4000-8000-000000000001","net":2,
+                "layers":["In1.Cu","In2.Cu"],"connection":"solid","refillable":true,"filled":true,
+                "outer":outline,
+                "layer_fills":[{"layer":"In1.Cu","polygons":[{"outer":outline}]},
+                               {"layer":"In2.Cu","polygons":[{"outer":outline}]}]
+        }))
+        .unwrap(),
+    );
+    board
+}
+
+#[test]
+fn plated_two_pin_route_leaves_interlayer_refill_channels_in_place() {
+    let board = with_plane(input());
+    let mut e = Engine::new(board).unwrap();
+    assert!(e.has_multilayer_refill);
+    e.operation(|tx| {
+        let e = &mut *tx.engine;
+        add(e)?;
+        let before = snapshot(e);
+        clean(e, BTreeSet::new())?;
+        assert_eq!(snapshot(e), before);
+        Ok(())
+    })
+    .unwrap()
+}
+
+#[test]
+fn interlayer_pour_limits_extra_trace_area_on_the_receiving_face() {
+    // Moving the first arm onto the face of K adds sqrt(2)-1 times the
+    // height to that face. The removed via permits 0.6 mm extra length.
+    // The junction at K precludes extending the replacement beyond it.
+    for (height, expected_vias) in [(1_300_000, 0), (2_000_000, 1)] {
+        let mut board = with_plane(three_pins());
+        board.pads[0].at[1] = V[1] - height;
+        let c = [K[0], 4_400_000];
+        board.pads[2].at = c;
+        let mut e = Engine::new(board).unwrap();
+        e.operation(|tx| {
+            let e = &mut *tx.engine;
+            e.insert_edges(
+                1,
+                vec![PathEdge::Track {
+                    start: K,
+                    end: c,
+                    layer: 0,
+                }],
+            )?;
+            add(e)?;
+            shorten_branch(e)?;
+            assert_eq!(e.copper.generated_vias().count(), expected_vias);
+            assert_eq!(e.components(1)?.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
 }

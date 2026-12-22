@@ -1,4 +1,4 @@
-//! Remove unnecessary layer changes on two-pad nets. Only a plated
+//! Remove unnecessary layer changes on generated connections. Only a plated
 //! terminal gives access to the other face without a separate via.
 use crate::{
     components::Copper,
@@ -256,7 +256,6 @@ pub(super) fn shorten(
     via_nets: &BTreeSet<u32>,
 ) -> Result<(), Failure> {
     if via_nets.is_empty()
-        || (e.layer_count() > 2 && e.has_multilayer_refill)
         || e.input
             .routing_options
             .as_ref()
@@ -283,38 +282,54 @@ pub(super) fn shorten(
         {
             continue;
         }
-        let Some(&[a, b]) = pads.get(&net).map(Vec::as_slice) else {
-            continue;
-        };
-        if !e.copper.can_replace_branch(net, &e.work) {
-            continue;
-        }
-        let Some(edges) = propose(e, net, [a, b], stop)? else {
-            continue;
-        };
-        if e.work.used() >= stop {
-            break;
-        }
-        let result = e.transaction(|tx| {
-            let e = &mut *tx.engine;
-            e.copper.remove_net(net, &e.work)?;
-            e.insert_edges(net, edges)?;
-            if e.components(net)?.len() != 1 {
-                return Err(Failure::new(
-                    Status::Unroutable,
-                    "plated connection did not join both terminals",
-                ));
+        let Some(pins) = pads.get(&net) else { continue };
+        // Replan only after a committed edit. Each success consumes a via.
+        while e.work.used() < stop && e.copper.can_replace_branch(net, &e.work) {
+            let (part, edges) = match pins.as_slice() {
+                // Replacing an entire path can obstruct plane stitching on inner layers.
+                &[a, b] if e.layer_count() <= 2 || !e.has_multilayer_refill => {
+                    let Some(edges) = propose(e, net, [a, b], stop)? else {
+                        break;
+                    };
+                    (None, edges)
+                }
+                pins if pins.len() > 2 => {
+                    let Some((part, edges)) = branches::propose(e, net, pins, stop)? else {
+                        break;
+                    };
+                    (Some(part), edges)
+                }
+                _ => break,
+            };
+            if e.work.used() >= stop {
+                break;
             }
-            Ok(())
-        });
-        match result {
-            Ok(()) => (),
-            Err(TransactionError::Operation(f)) if f.status == Status::Unroutable => (),
-            Err(f) => return Err(f.into()),
+            let result = e.transaction(|tx| {
+                let e = &mut *tx.engine;
+                if let Some(branch) = part {
+                    branch.remove(e, net)?;
+                } else {
+                    e.copper.remove_net(net, &e.work)?;
+                }
+                e.insert_edges(net, edges)?;
+                if e.components(net)?.len() != 1 {
+                    return Err(Failure::new(
+                        Status::Unroutable,
+                        "plated connection left disconnected copper",
+                    ));
+                }
+                Ok(())
+            });
+            match result {
+                Ok(()) => (),
+                Err(TransactionError::Operation(f)) if f.status == Status::Unroutable => break,
+                Err(f) => return Err(f.into()),
+            }
         }
     }
     Ok(())
 }
 
+mod branches;
 #[cfg(test)]
 mod tests;
