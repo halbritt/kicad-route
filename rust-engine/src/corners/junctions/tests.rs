@@ -279,6 +279,7 @@ fn free_angle_elbow_avoids_tracing_the_same_net_on_the_back() {
             [&u, &v],
             [Some(&left), Some(&right)],
             [a, b, c, turn],
+            false,
         )
     };
     let stacked = [0, 51];
@@ -400,6 +401,11 @@ fn interlayer_pours_keep_the_first_pass_channels_for_stitching() {
         let original = tracks(e);
         super::super::tighten(e, BTreeSet::new())?;
         assert_eq!(original, tracks(e));
+        super::super::after_refill(e, [1].into())?;
+        assert_eq!(original, tracks(e));
+        super::super::after_refill(e, BTreeSet::new())?;
+        assert_eq!(tracks(e).len(), 2);
+        assert_eq!(e.components(1)?.len(), 1);
         Ok(())
     })
     .unwrap();
@@ -462,6 +468,7 @@ fn rejected_shortcut_restores_the_net_and_its_index() {
             &[(1, vec![0, 1, 2])].into(),
             &BTreeSet::new(),
             &BTreeSet::new(),
+            Stage::Routing,
         )
         .unwrap_err();
         assert_eq!(limited.status, Status::WorkExhausted);
@@ -621,8 +628,8 @@ fn perpendicular_diagonals_keep_their_landings_and_obey_the_probe_limit() {
             connect_return_pad(e)?;
             assert!(!e.legal_edge_on(1, 0, a, C)?);
             let pins = [0, 1, 2];
-            assert!(plan(e, 1, &pins, e.work.used())?.is_none());
-            let edit = plan(e, 1, &pins, e.limits().max_work)?.unwrap();
+            assert!(plan(e, 1, &pins, e.work.used(), None)?.is_none());
+            let edit = plan(e, 1, &pins, e.limits().max_work, None)?.unwrap();
             assert_eq!((edit.old.len(), edit.new.len()), (2, 3));
             apply(e, 1, edit)?;
             let after = tracks(e);
@@ -653,7 +660,7 @@ fn rolling_back_a_partial_cut_restores_original_geometry_and_index() {
             connect_return_pad(e)?;
             let before = tracks(e);
             let via = e.copper.vias().next().unwrap().clone();
-            let edit = plan(e, 1, &[0, 1, 2], e.limits().max_work)?.unwrap();
+            let edit = plan(e, 1, &[0, 1, 2], e.limits().max_work, None)?.unwrap();
             let r = e.transaction(|tx| {
                 apply(tx.engine, 1, edit)?;
                 assert_eq!(tracks(tx.engine).len(), before.len() + 1);
@@ -666,4 +673,51 @@ fn rolling_back_a_partial_cut_restores_original_geometry_and_index() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn deferred_joins_preserve_opposite_spans_and_avoid_straight_splits() {
+    let u = segment(A, B).unwrap();
+    let v = segment(B, C).unwrap();
+    let shortcut = segment(A, C).unwrap();
+    let check = |stage, other: Track| {
+        preserves_branches(
+            &[Some(u.clone()), Some(v.clone()), Some(other)],
+            [0, 1],
+            [&u, &v],
+            [Some(&shortcut), None],
+            [A, B, C, C],
+            stage,
+        )
+    };
+    let mut back = shortcut.clone();
+    back.layer = "In1.Cu".into();
+    assert!(check(false, back.clone()));
+    assert!(!check(true, back));
+    let next = segment(C, [60, 60]).unwrap();
+    assert!(check(false, next.clone()));
+    assert!(!check(true, next));
+    assert!(check(true, segment(C, D).unwrap()));
+}
+
+#[test]
+fn deferred_cut_never_creates_a_leg_shorter_than_its_width() {
+    let mut board = input();
+    // The endpoints differ by 40 and 39. Either full shortcut needs a
+    // one-unit leg, although each original leg is wider than that gap.
+    board.pads[1].at = [50, 49];
+    board.layers = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        .map(str::to_owned)
+        .to_vec();
+    let mut e = Engine::new(board).unwrap();
+    e.operation(|tx| {
+        let e = &mut *tx.engine;
+        let c = [50, 49];
+        e.insert_edges(1, vec![track(A, B), track(B, c), track(c, D)])?;
+        let stop = e.limits().max_work;
+        let edges = Boundaries::build(e)?;
+        assert!(plan(e, 1, &[0, 1, 2], stop, Some(&edges))?.is_none());
+        Ok(())
+    })
+    .unwrap();
 }

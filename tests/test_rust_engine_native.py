@@ -3200,6 +3200,52 @@ def test_m3_3_native_route_and_pour_integrity_checks(guarded_cli, tmp_path):
         assert ok is False and any(f['kind'] == kind for f in failures), (kind, failures)
 
 
+def test_shorter_route_preserves_the_last_validated_pour(tmp_path, monkeypatch):
+    import copy
+
+    paths = [tmp_path / (name + '.kicad_pcb') for name in ('original', 'routed', 'shorter')]
+    for path in paths:
+        path.write_bytes(b'(kicad_pcb)')
+    pad = dict(connection='thermal', touches_fill=True, in_main=True, solid=False, spokes=3, track_spokes=1)
+    accepted = {'layers': {'power': {'area_twice_nm2': 1_000_000}},
+                'pads': {'terminal': pad}, 'min_resolved_spokes': 2}
+    original = copy.deepcopy(accepted)
+    original['pads']['terminal']['touches_fill'] = False
+    original['layers']['power']['area_twice_nm2'] -= 10
+    candidate = copy.deepcopy(accepted)
+    measured = dict(zip(paths, (original, accepted, candidate)))
+
+    def measure(path, board, **options):
+        if not options['comparison_only']:
+            assert not options['pad_checks_only']
+        return measured[path]
+
+    monkeypatch.setattr(bridge, '_extract_pour_facts', measure)
+    original_path, prior, shorter = paths
+
+    def compare():
+        return bridge.pour_facts(original_path, shorter, prior_board=prior)
+
+    assert compare() == {'passed': True, 'failures': [], 'preserved_prior': True}
+    candidate['pads']['terminal']['track_spokes'] = 0
+    # Three spokes still meet the board minimum. The previous route had four.
+    assert bridge.pour_facts(original_path, shorter) == {'passed': True, 'failures': []}
+    assert compare()['failures'] == [{'kind': 'changed_thermal_relief', 'pad': 'terminal'}]
+    candidate['pads']['terminal'].update(track_spokes=1, solid=True)
+    assert not compare()['preserved_prior']
+    candidate['pads']['terminal']['solid'] = False
+    candidate['layers']['power']['area_twice_nm2'] -= 1
+    assert compare()['failures'][0]['kind'] == 'area_loss'
+    candidate['layers']['power']['area_twice_nm2'] += 1
+    candidate['pads']['terminal']['touches_fill'] = False
+    assert compare()['failures'][0]['kind'] == 'lost_fill_contact'
+    # The original check remains mandatory even when it is stricter.
+    candidate['pads']['terminal']['touches_fill'] = True
+    original['layers']['power']['area_twice_nm2'] += 20
+    proof = bridge.pour_facts(original_path, shorter, prior_board=prior, pour_area_loss=0)
+    assert proof['preserved_prior'] and not proof['passed']
+
+
 def test_pour_tiles_match_eager_clipping_at_shared_edges_and_corners():
     # A large serrated ring forces several levels of exact KiCad clipping.
     # The central hole and a boundary-aligned query exercise empty children.

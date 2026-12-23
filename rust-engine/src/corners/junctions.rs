@@ -1,6 +1,6 @@
 //! Replace a sharp join by a shorter path between the same
 //! endpoints. A via or a branch elsewhere on the net stays in place.
-use super::length;
+use super::{boundary::Boundaries, length, Stage};
 use crate::{
     components::Copper,
     geometry,
@@ -15,17 +15,20 @@ pub(super) fn shorten(
     pads: &BTreeMap<u32, Vec<usize>>,
     fixed: &BTreeSet<u32>,
     via_nets: &BTreeSet<u32>,
+    stage: Stage,
 ) -> Result<(), Failure> {
     // On stacks with internal layers the interlayer plane stitcher needs
     // the channels left by the first pass. Moving signal corners before
     // that refill can strand a plane even when all signal nets still pass.
-    if engine.layer_count() > 2 && engine.has_multilayer_refill {
+    let deferred = engine.layer_count() > 2 && engine.has_multilayer_refill;
+    if deferred != (stage == Stage::AfterRefill) {
         return Ok(());
     }
     // A geometric rejection leaves the original net in place. Budget and
     // control failures must propagate through the enclosing route transaction.
     // Partial cuts are optional. Stop probing while most work is
     // still available for subsequent cleanup and verification.
+    let boundaries = deferred.then(|| Boundaries::build(engine)).transpose()?;
     let stop = engine.work.used() + engine.work.remaining() / 8;
     for (&net, pins) in pads {
         if net == 0
@@ -36,7 +39,7 @@ pub(super) fn shorten(
             continue;
         }
         engine.work.charge(1)?;
-        let Some(edit) = plan(engine, net, pins, stop)? else {
+        let Some(edit) = plan(engine, net, pins, stop, boundaries.as_ref())? else {
             continue;
         };
         let attempt = engine.transaction(|tx| apply(tx.engine, net, edit));
@@ -115,6 +118,7 @@ fn preserves_branches(
     old: [&Track; 2],
     path: [Option<&Track>; 2],
     [a, b, c, bend]: [Point; 4],
+    deferred: bool,
 ) -> bool {
     let sampled = !octilinear(a, b) || !octilinear(b, c);
     for (h, other) in proposed.iter().enumerate() {
@@ -125,7 +129,7 @@ fn preserves_branches(
         if other.layer != old[0].layer {
             // A snapped approach can run directly above a second
             // branch of this net, displacing the opposing pour.
-            if sampled && path.into_iter().flatten().any(|t| overlaid(t, other)) {
+            if (sampled || deferred) && path.into_iter().flatten().any(|t| overlaid(t, other)) {
                 return false;
             }
             continue;
@@ -135,6 +139,10 @@ fn preserves_branches(
             if let Some(end) = far(other, p) {
                 anchored = true;
                 let turn = dot(end, p, q);
+                // A retained neighbor cannot be coalesced with this cut.
+                if deferred && turn < 0 && geometry::orientation(end, p, q) == 0 {
+                    return false;
+                }
                 // A free-angle shortcut could trade one acute bend for
                 // a sharper one in the same angle class at a neighbor.
                 if turn.signum() > dot(end, p, b).signum() || (turn > 0 && sampled) {
@@ -427,7 +435,25 @@ fn join_straight(
     Ok(())
 }
 
-fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<Edit>, Failure> {
+fn plan(
+    engine: &Engine,
+    net: u32,
+    pins: &[usize],
+    stop: u64,
+    boundaries: Option<&Boundaries>,
+) -> Result<Option<Edit>, Failure> {
+    let deferred = boundaries.is_some();
+    let constrained = || {
+        engine.effective_rules.whole_net_length_limit(net).is_some()
+            || engine
+                .input
+                .routing_options
+                .as_ref()
+                .is_some_and(|o| o.pair_impedance_ohm.is_some())
+    };
+    if deferred && constrained() {
+        return Ok(None);
+    }
     let source = engine.copper.net_generated_tracks(net);
     let n = source.len();
     engine.work.charge_each(n as u64)?;
@@ -473,12 +499,7 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
             if engine.work.used() >= stop
                 || dot(a, b, c) <= 0
                 || geometry::orientation(a, b, c) == 0
-                || engine.effective_rules.whole_net_length_limit(net).is_some()
-                || engine
-                    .input
-                    .routing_options
-                    .as_ref()
-                    .is_some_and(|o| o.pair_impedance_ohm.is_some())
+                || constrained()
             {
                 continue;
             }
@@ -521,9 +542,23 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
                 ..v.clone()
             });
             let path = [Some(&first), second.as_ref()];
+            if deferred {
+                engine.work.charge_each(2)?;
+                if path
+                    .into_iter()
+                    .flatten()
+                    .any(|t| length(t.start, t.end, false) < t.width_nm as u64)
+                {
+                    continue;
+                }
+            }
             let mut ok = true;
             for t in path.into_iter().flatten() {
                 if !engine.legal_edge_on(net, layer, t.start, t.end)? {
+                    ok = false;
+                    break;
+                }
+                if deferred && !super::parallel::clear(engine, layer, [u, v], t)? {
                     ok = false;
                     break;
                 }
@@ -531,10 +566,20 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
             if !ok {
                 continue;
             }
-            engine
-                .work
-                .charge_each(if sampled { 12 } else { 8 } * n as u64)?;
-            if !preserves_branches(&proposed, [i, j], [u, v], path, [a, b, c, m]) {
+            if let Some(edges) = boundaries {
+                if !edges.clear(engine, layer, [a, b, c, m])? {
+                    continue;
+                }
+            }
+            let per_track = if deferred {
+                16
+            } else if sampled {
+                12
+            } else {
+                8
+            };
+            engine.work.charge_each(per_track * n as u64)?;
+            if !preserves_branches(&proposed, [i, j], [u, v], path, [a, b, c, m], deferred) {
                 continue;
             }
             let terminals = pins
@@ -570,7 +615,10 @@ fn plan(engine: &Engine, net: u32, pins: &[usize], stop: u64) -> Result<Option<E
             used[j] = true;
             break;
         }
-        if !used[i]
+        // After refill, replace two pieces by at most two. A partial bevel
+        // would add a third piece and require another opposite-face check.
+        if !deferred
+            && !used[i]
             && old.is_empty()
             && !vias.is_empty()
             && engine.work.used() < stop

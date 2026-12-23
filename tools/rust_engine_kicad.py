@@ -3253,7 +3253,7 @@ def _pour_area_rows(ref, cand):
 
 
 def _compare_pour_facts(ref: dict, cand: dict, *, area_loss_pct: float | None = None,
-                        min_spokes: int | None = None) -> tuple[bool, list[dict]]:
+                        min_spokes: int | None = None, preserve_spokes=False) -> tuple[bool, list[dict]]:
     board_min = int(ref.get('min_resolved_spokes') or 0)
     minimum = max(board_min, int(min_spokes or 0))
     failures = []
@@ -3283,10 +3283,12 @@ def _compare_pour_facts(ref: dict, cand: dict, *, area_loss_pct: float | None = 
         if r['in_main'] and not c['in_main']:
             failures.append({'kind': 'isolated_island', 'pad': key})
             continue
-        if (r['connection'] == 'thermal' and r['touches_fill']
-                and eff_spokes(r) >= minimum > eff_spokes(c)):
-            failures.append({'kind': 'spokes_below_minimum', 'pad': key,
-                             'spokes': [r['spokes'], c['spokes']], 'minimum': minimum})
+        if r['connection'] == 'thermal' and r['touches_fill']:
+            if eff_spokes(r) >= minimum > eff_spokes(c):
+                failures.append({'kind': 'spokes_below_minimum', 'pad': key,
+                                 'spokes': [r['spokes'], c['spokes']], 'minimum': minimum})
+            elif preserve_spokes and (c['solid'] != r['solid'] or eff_spokes(c) < eff_spokes(r)):
+                failures.append({'kind': 'changed_thermal_relief', 'pad': key})
     return not failures, failures
 
 
@@ -4187,8 +4189,8 @@ def _load_saved_pour_board(path: Path, data: bytes):
 
 def pour_facts(before_board: Path, candidate_board: Path | None, *,
                pour_area_loss: float | None = None,
-               pour_min_spokes: int | None = None) -> dict:
-    """Compare pour area and thermal spoke integrity across two already-refilled boards."""
+               pour_min_spokes: int | None = None, prior_board: Path | None = None) -> dict:
+    """Check the original rules and optionally preserve an already validated layout."""
     if pour_area_loss is not None and (not math.isfinite(pour_area_loss) or not 0.0 <= pour_area_loss <= 100.0):
         raise ValueError('pour area loss percentage must be finite and in 0..=100')
     if pour_min_spokes is not None and (type(pour_min_spokes) is not int or not 0 <= pour_min_spokes <= 16):
@@ -4202,10 +4204,15 @@ def pour_facts(before_board: Path, candidate_board: Path | None, *,
     def extract(board_path, reference_pads=None):
         data = read_bounded(board_path)
         loaded = _load_saved_pour_board(board_path, data) if worker else None
-        return _extract_pour_facts(board_path, loaded, pad_checks_only=pour_area_loss is None,
-                                   comparison_only=True, reference_pads=reference_pads, tile_cache=tile_cache)
+        # A first route may have connected thermals that were originally
+        # isolated. Measure the replacement against both sets of contacts.
+        return _extract_pour_facts(board_path, loaded,
+                                   pad_checks_only=pour_area_loss is None and prior_board is None,
+                                   comparison_only=prior_board is None, reference_pads=reference_pads,
+                                   tile_cache=tile_cache)
 
     ref_pour = extract(before_board)
+    prior = extract(prior_board) if prior_board is not None else None
     if candidate_board is None:
         # The Rust parent releases the selected saved candidate after DRC.
         # It sends a path only, never precomputed validation or facts.
@@ -4217,6 +4224,11 @@ def pour_facts(before_board: Path, candidate_board: Path | None, *,
     pour_ok, pour_failures = _compare_pour_facts(
         ref_pour, cand_pour, area_loss_pct=pour_area_loss, min_spokes=pour_min_spokes
     )
+    if prior is not None:
+        kept, changes = _compare_pour_facts(prior, cand_pour, area_loss_pct=0,
+                                            min_spokes=pour_min_spokes, preserve_spokes=True)
+        return {'passed': bool(pour_ok and kept), 'failures': pour_failures + changes,
+                'preserved_prior': kept}
     return {'passed': bool(pour_ok), 'failures': pour_failures}
 
 
@@ -4266,6 +4278,7 @@ def main():
     pour.add_argument('candidate', type=Path)
     pour.add_argument('output', type=Path)
     pour.add_argument('--wait-for-boards', action='store_true', help=argparse.SUPPRESS)
+    pour.add_argument('--prior-board', type=Path, help=argparse.SUPPRESS)
     pour.add_argument('--pour-area-loss', type=float, default=None,
                       help='fail pour_integrity if any net/layer loses more than PCT percent fill area')
     pour.add_argument('--pour-min-spokes', type=int, default=None,
@@ -4287,7 +4300,7 @@ def main():
                 raise FileExistsError(f'pour-facts output already exists: {args.output}')
             facts = pour_facts(args.before, None if args.wait_for_boards else args.candidate,
                                pour_area_loss=args.pour_area_loss,
-                               pour_min_spokes=args.pour_min_spokes)
+                               pour_min_spokes=args.pour_min_spokes, prior_board=args.prior_board)
             write_request(facts, args.output)
         else:
             apply_plan(args.board, read_object(args.plan), args.output,

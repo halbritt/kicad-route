@@ -666,6 +666,11 @@ impl<'a> CopperWriter<'a> {
         })
     }
 
+    /// Reuse the coordinate frame of a board already written by this operation.
+    pub(crate) fn applied_shift(&self) -> Option<Point> {
+        self.layout.get()?.as_ref().ok().map(|layout| layout.shift)
+    }
+
     pub(crate) fn apply(&self, plan: &Output) -> Result<AppliedBoard, FormatError> {
         if plan.version != RESULT_VERSION || plan.status != Status::Complete {
             return Err(FormatError::invalid(

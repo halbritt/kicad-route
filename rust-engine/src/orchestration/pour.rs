@@ -9,6 +9,7 @@ pub(super) fn args(
     before: &Path,
     candidate: &Path,
     output: &Path,
+    prior: Option<&Path>,
 ) -> Vec<OsString> {
     let mut args = vec![
         "-B".into(),
@@ -18,6 +19,10 @@ pub(super) fn args(
         candidate.into(),
         output.into(),
     ];
+    if let Some(prior) = prior {
+        args.push("--prior-board".into());
+        args.push(prior.into());
+    }
     if let Some(pct) = config.pour_area_loss {
         args.push("--pour-area-loss".into());
         args.push(format!("{pct}").into());
@@ -48,11 +53,13 @@ pub(super) struct Prepared<'scope> {
 }
 
 impl<'scope> Prepared<'scope> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
         scope: &'scope thread::Scope<'scope, '_>,
         config: &OperationConfig,
         bridge: &Path,
         before: PathBuf,
+        prior: Option<&Path>,
         stage: &Path,
         deadline: Instant,
         lease: Option<&'scope std::process::ChildStdin>,
@@ -64,7 +71,7 @@ impl<'scope> Prepared<'scope> {
         }
         let (reader, writer) = std::io::pipe().ok()?;
         let output = stage.join("prepared-pour.json");
-        let mut argv = args(config, bridge, &before, Path::new("-"), &output);
+        let mut argv = args(config, bridge, &before, Path::new("-"), &output, prior);
         argv.push("--wait-for-boards".into());
         let program = config.python.clone();
         let limit = config.max_child_output_bytes;

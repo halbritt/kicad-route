@@ -15,6 +15,7 @@ mod rail;
 mod rail_search;
 mod refill;
 mod residual;
+mod shorten;
 mod shove;
 mod zone_cut;
 
@@ -3644,17 +3645,21 @@ struct PourFactsFailure {
 struct PourFactsReport {
     passed: bool,
     #[serde(default)]
+    preserved_prior: bool,
+    #[serde(default)]
     failures: Vec<PourFactsFailure>,
 }
 
 mod pour;
 mod stable_pour;
 
+#[allow(clippy::too_many_arguments)]
 fn run_pour_facts_check(
     config: &OperationConfig,
     bridge_path: &Path,
     before_board: &Path,
     candidate_board: &Path,
+    prior: Option<&Path>,
     output_path: &Path,
     deadline: Instant,
     stage_lease: Option<&std::process::ChildStdin>,
@@ -3669,6 +3674,7 @@ fn run_pour_facts_check(
             before_board,
             candidate_board,
             output_path,
+            prior,
         );
         let outcome = run_bounded_child(
             &config.python,
@@ -3698,7 +3704,7 @@ fn run_pour_facts_check(
             Some(outcome.record.clone()),
         )
     })?;
-    if !report.passed {
+    if !report.passed || (prior.is_some() && !report.preserved_prior) {
         let summary = report
             .failures
             .iter()
@@ -4073,6 +4079,7 @@ fn try_adopt_portfolio_alternate(
                         &admitted.bridge_path,
                         &before_ref.board_path,
                         &temporary,
+                        None,
                         &alt_dir.join("pour-facts.json"),
                         deadline,
                         stage_lease,
@@ -4156,7 +4163,8 @@ fn run_rust_apply_validate<'scope>(
     staging_dir: &Path,
     deadline: Instant,
     stage_lease: Option<&'scope std::process::ChildStdin>,
-    request_bytes: &[u8],
+    writer: &apply::CopperWriter<'_>,
+    previous: Option<&[u8]>,
     req_sha: &str,
     published_table: Option<&[u8]>,
     route_output: &mut Output,
@@ -4226,7 +4234,6 @@ fn run_rust_apply_validate<'scope>(
             None,
         );
     }
-    let writer = apply::CopperWriter::new(&admitted.source_bytes, request_bytes);
     let parsed_input = match writer.request() {
         Ok(input) => input,
         Err(err) => {
@@ -4404,11 +4411,54 @@ fn run_rust_apply_validate<'scope>(
         });
         Ok(proposal)
     };
+    // An optional shortcut gets the normal original-board checks plus
+    // a separate comparison with the last successful native save. It may
+    // neither trigger a new search nor prune another generated branch.
+    let prior_board = if let Some(saved) = previous {
+        let dir = staging_dir.join("validated");
+        stage_candidate(&dir, saved)?;
+        Some(dir.join(dest_name))
+    } else {
+        None
+    };
     let mut early_drc = None;
-    let mut request_refill = has_copper_zones;
+    let mut request_refill = has_copper_zones && prior_board.is_none();
     let mut check_migration = needs_refill && config.routing_options.net_filters.is_empty();
+    let mut convert_draft = prior_board.is_some();
     let mut attempt = 0usize;
     loop {
+        // Subsequent drafts already have a refilled source for verifying
+        // legacy field conversion. Stage the stable IDs before DRC when
+        // possible. The normal post-save check is still mandatory.
+        if convert_draft && check_migration && !has_teardrops && admitted.dru_bytes.is_none() {
+            let before = saved_before_drc
+                .as_ref()
+                .expect("verified native reference");
+            let t_upgrade = Instant::now();
+            let stage = || {
+                // Never use sidecars written by the upgrade for DRC.
+                let dir = staging_dir.join("repair-upgrade");
+                stage_candidate(&dir, &applied.bytes)?;
+                Ok(dir.join(dest_name))
+            };
+            match upgrade_legacy_repair(
+                &admitted.source_bytes,
+                before,
+                route_output,
+                &applied.bytes,
+                &net_names,
+                stage,
+                deadline,
+                config.max_child_output_bytes,
+                stage_lease,
+                result,
+            ) {
+                Ok(Some(bytes)) => applied.bytes = bytes,
+                Ok(None) => {}
+                Err((st, msg, child)) => return fail(result, t_upgrade, st, msg, child),
+            }
+        }
+        convert_draft = false;
         let (t_apply, early_report) = early_drc.take().map_or_else(
             || {
                 (
@@ -4553,6 +4603,7 @@ fn run_rust_apply_validate<'scope>(
                 config,
                 &admitted.bridge_path,
                 before_path,
+                prior_board.as_deref(),
                 staging_dir,
                 deadline,
                 stage_lease,
@@ -4770,7 +4821,7 @@ fn run_rust_apply_validate<'scope>(
         );
         // A dangling generated branch can prevent refill repair from
         // starting. Give the revised plan its own saved board and DRC.
-        if attempt == 0 && (conn_res.is_ok() || is_selected_open) {
+        if prior_board.is_none() && attempt == 0 && (conn_res.is_ok() || is_selected_open) {
             if let Some(id) = dangling::prune_branch(parsed_input, route_output, &introduced) {
                 push_failed_phase(
                     result,
@@ -4843,7 +4894,7 @@ fn run_rust_apply_validate<'scope>(
                         staging_dir,
                         deadline,
                         stage_lease,
-                        &writer,
+                        writer,
                         parsed_input,
                         &rules_input,
                         &eff_rules,
@@ -4893,7 +4944,7 @@ fn run_rust_apply_validate<'scope>(
                         staging_dir,
                         deadline,
                         stage_lease,
-                        &writer,
+                        writer,
                         parsed_input,
                         &rules_input,
                         &eff_rules,
@@ -4946,38 +4997,8 @@ fn run_rust_apply_validate<'scope>(
                 if let Some(alt_bytes) = alternate {
                     return finish(alt_bytes, before_ref, result);
                 }
-                // A parallel check is bound to its exact input. Only
-                // prepare a repair that still needs a fresh native check.
-                if checked.is_none()
-                    && check_migration
-                    && !has_teardrops
-                    && admitted.dru_bytes.is_none()
-                {
-                    let t_upgrade = Instant::now();
-                    let stage = || {
-                        // Never use sidecars written by the upgrade for DRC.
-                        let dir = staging_dir.join("repair-upgrade");
-                        stage_candidate(&dir, &applied.bytes)?;
-                        Ok(dir.join(dest_name))
-                    };
-                    match upgrade_legacy_repair(
-                        &admitted.source_bytes,
-                        before_ref,
-                        route_output,
-                        &applied.bytes,
-                        &net_names,
-                        stage,
-                        deadline,
-                        config.max_child_output_bytes,
-                        stage_lease,
-                        result,
-                    ) {
-                        Ok(Some(bytes)) => applied.bytes = bytes,
-                        Ok(None) => {}
-                        Err((st, msg, child)) => return fail(result, t_upgrade, st, msg, child),
-                    }
-                }
-
+                // A parallel check can only be used with its exact input.
+                convert_draft = checked.is_none();
                 early_drc = checked;
                 request_refill = false;
                 attempt += 1;
@@ -5031,6 +5052,7 @@ fn run_rust_apply_validate<'scope>(
                     attempt += 1;
                     continue;
                 } else if has_copper_zones
+                    && prior_board.is_none()
                     && prepared.is_none()
                     && before_ref.simple_pours.as_ref().is_some_and(|reference| {
                         reference.preserved(
@@ -5057,6 +5079,7 @@ fn run_rust_apply_validate<'scope>(
                         &admitted.bridge_path,
                         &before_ref.board_path,
                         &temporary,
+                        prior_board.as_deref(),
                         &pour_report_path,
                         deadline,
                         stage_lease,
@@ -5087,7 +5110,7 @@ fn run_rust_apply_validate<'scope>(
                     staging_dir,
                     deadline,
                     stage_lease,
-                    &writer,
+                    writer,
                     parsed_input,
                     &rules_input,
                     &eff_rules,
@@ -5488,6 +5511,7 @@ fn execute_staged_phases(
                     config,
                     &admitted.bridge_path,
                     saved.board_path.clone(),
+                    None,
                     staging_dir,
                     deadline,
                     stage_lease,
@@ -5652,7 +5676,8 @@ fn execute_phase5_and_publish<'scope>(
     }
     let candidate_bytes = if use_rust_apply {
         result.apply_backend = Some("rust".to_owned());
-        run_rust_apply_validate(
+        let writer = apply::CopperWriter::new(&admitted.source_bytes, request_bytes);
+        let saved = run_rust_apply_validate(
             scope,
             prepared,
             config,
@@ -5661,7 +5686,8 @@ fn execute_phase5_and_publish<'scope>(
             staging_dir,
             deadline,
             stage_lease,
-            request_bytes,
+            &writer,
+            None,
             req_sha,
             published_table.as_deref(),
             route_output,
@@ -5669,6 +5695,35 @@ fn execute_phase5_and_publish<'scope>(
             &staged_plan,
             evidence,
             result,
+        )?;
+        shorten::after_validation(
+            &writer,
+            saved,
+            route_output,
+            deadline,
+            result,
+            |trial, prior, stop, result| {
+                let dir = staging_dir.join("shorten");
+                run_rust_apply_validate(
+                    scope,
+                    None,
+                    config,
+                    op_id,
+                    admitted,
+                    &dir,
+                    stop,
+                    stage_lease,
+                    &writer,
+                    Some(prior),
+                    req_sha,
+                    published_table.as_deref(),
+                    trial,
+                    &[],
+                    &dir.join("plan.json"),
+                    evidence,
+                    result,
+                )
+            },
         )?
     } else {
         result.apply_backend = Some("python".to_owned());
@@ -7385,6 +7440,7 @@ elif cmd == "apply":
                     &config,
                     &bridge,
                     config.source.clone(),
+                    None,
                     &dir,
                     Instant::now() + Duration::from_secs(10),
                     None,

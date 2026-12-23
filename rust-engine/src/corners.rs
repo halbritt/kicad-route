@@ -6,8 +6,10 @@ use crate::{
     Engine,
 };
 use std::collections::{BTreeMap, BTreeSet};
+mod boundary;
 mod detours;
 mod junctions;
+mod parallel;
 mod plated;
 
 // Round the old route down and the replacement up at every segment.
@@ -21,7 +23,23 @@ fn length(a: Point, b: Point, upper: bool) -> u64 {
     d + u64::from(upper && d * d < sq)
 }
 
-pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(), Failure> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Routing,
+    AfterRefill,
+}
+
+pub(crate) fn tighten(engine: &mut Engine, fixed: BTreeSet<u32>) -> Result<(), Failure> {
+    adjust(engine, fixed, Stage::Routing)
+}
+
+/// Only the joins withheld for plane stitching are candidates on this pass.
+/// Its caller must validate the entire replacement with a new native refill.
+pub(crate) fn after_refill(engine: &mut Engine, fixed: BTreeSet<u32>) -> Result<(), Failure> {
+    adjust(engine, fixed, Stage::AfterRefill)
+}
+
+fn adjust(engine: &mut Engine, mut fixed: BTreeSet<u32>, stage: Stage) -> Result<(), Failure> {
     // Keep the declared geometry of grouped, impedance-controlled and matched nets.
     if !engine.copper.has_generated_tracks()
         || engine.input.routing_options.as_ref().is_some_and(|o| {
@@ -63,6 +81,9 @@ pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(
                 .saturating_add(via_nets.len() + 1),
         )?;
         via_nets.insert(v.net);
+    }
+    if stage == Stage::AfterRefill {
+        return junctions::shorten(engine, &pads, &fixed, &via_nets, stage);
     }
     for (&net, pins) in &pads {
         let [first, second] = pins.as_slice() else {
@@ -119,7 +140,7 @@ pub(crate) fn tighten(engine: &mut Engine, mut fixed: BTreeSet<u32>) -> Result<(
         engine.copper.remove_net(net, &engine.work)?;
         engine.insert_edges(net, edges)?;
     }
-    junctions::shorten(engine, &pads, &fixed, &via_nets)?;
+    junctions::shorten(engine, &pads, &fixed, &via_nets, stage)?;
     plated::shorten(engine, &pads, &fixed, &via_nets)?;
     detours::shorten(engine, &pads, &fixed, &via_nets)
 }
