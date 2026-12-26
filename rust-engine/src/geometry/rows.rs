@@ -162,6 +162,16 @@ impl RingRows {
     }
 
     #[inline]
+    fn buckets(&self, y: i64) -> impl Iterator<Item = &[u32]> {
+        let mut row = self.row(y);
+        self.levels.iter().map(move |rows| {
+            let ids = &rows[row];
+            row /= 4;
+            ids.as_slice()
+        })
+    }
+
+    #[inline]
     fn location(&self, p: Point, ring: &[Point]) -> Location {
         let [a, b] = self.interior;
         if (p[0] > a[0]) & (p[1] > a[1]) & (p[0] < b[0]) & (p[1] < b[1]) {
@@ -175,19 +185,10 @@ impl RingRows {
         // Each edge occurs in just one level. Querying one row at each
         // level sees every crossing exactly once, including a vertex on
         // a row boundary. Parity is independent of traversal order.
-        let mut row = self.row(p[1]);
-        let edges = self
-            .levels
-            .iter()
-            .flat_map(|rows| {
-                let ids = &rows[row];
-                row /= 4;
-                ids
-            })
-            .map(|&i| {
-                let i = i as usize;
-                (ring[i], ring[if i + 1 == ring.len() { 0 } else { i + 1 }])
-            });
+        let edges = self.buckets(p[1]).flatten().map(|&i| {
+            let i = i as usize;
+            (ring[i], ring[if i + 1 == ring.len() { 0 } else { i + 1 }])
+        });
         locate(p, edges)
     }
 }
@@ -212,6 +213,83 @@ impl PolygonRows {
                 .iter()
                 .zip(&poly.holes)
                 .all(|(index, h)| index.location(p, h) == Location::Outside)
+    }
+
+    /// Same strict interior as fill_landing_ranges, clipped to the inclusive
+    /// integer window. Only the parity of crossings outside the window can
+    /// affect its interior. Keep coincident boundaries separate from parity.
+    pub(crate) fn horizontal_landings(
+        &self,
+        poly: &OutlinePolygon,
+        y: i64,
+        (left, right): (i64, i64),
+        work: &crate::budget::WorkBudget,
+    ) -> Result<Vec<(i64, i64)>, crate::model::Failure> {
+        let sort_cost = |n: usize| n as u64 * (1 + n.max(1).ilog2() as u64);
+        let lo = i128::from(left) * 2;
+        let hi = i128::from(right) * 2;
+        let mut boundary = Vec::new();
+        let mut scan = |index: &RingRows, ring: &[Point]| -> Result<_, crate::model::Failure> {
+            work.charge(1)?;
+            if y < index.lo[1]
+                || y > index.hi[1]
+                || right < index.lo[0]
+                || left > index.hi[0]
+                || ring.is_empty()
+            {
+                return Ok(Vec::new());
+            }
+            let mut crossings = Vec::new();
+            let (mut before, mut after) = (false, false);
+            work.charge(index.levels.len() as u64)?;
+            for ids in index.buckets(y) {
+                work.charge(ids.len() as u64)?;
+                for &id in ids {
+                    let i = id as usize;
+                    let a = ring[i];
+                    let b = ring[if i + 1 == ring.len() { 0 } else { i + 1 }];
+                    if a[1] == y {
+                        let end = if b[1] == y { b[0] } else { a[0] };
+                        let x = (a[0].min(end), a[0].max(end));
+                        if x.0 <= right && x.1 >= left {
+                            boundary.push(x);
+                        }
+                    }
+                    if let Some((n, d)) = super::slab_crossing(a, b, i128::from(y) * 2, 0) {
+                        if n < lo * d {
+                            before = !before;
+                        } else if n > hi * d {
+                            after = !after;
+                        } else {
+                            crossings.push((n, d));
+                        }
+                    }
+                }
+            }
+            // A half nanometre beyond each bound includes the endpoint
+            // after strict integer rounding without adding another point.
+            if before {
+                crossings.push((lo - 1, 1));
+            }
+            if after {
+                crossings.push((hi + 1, 1));
+            }
+            work.charge(sort_cost(crossings.len()))?;
+            Ok(super::crossing_intervals(&mut crossings))
+        };
+        let mut ranges = scan(&self.outer, &poly.outer)?;
+        for (index, hole) in self.holes.iter().zip(&poly.holes) {
+            if ranges.is_empty() {
+                break;
+            }
+            let cut = scan(index, hole)?;
+            if !cut.is_empty() {
+                work.charge((ranges.len() + cut.len()) as u64)?;
+                ranges = super::subtract_holes(ranges, std::iter::once(cut));
+            }
+        }
+        work.charge(sort_cost(boundary.len()) + ranges.len() as u64)?;
+        Ok(super::integer_landings(ranges, boundary))
     }
 
     // Zero-width landing is inclusive on every ring, including a hole rim.
@@ -239,6 +317,79 @@ mod tests {
         point_in_polygon_with_holes, via_lands_on_filled_polygon, via_lands_on_indexed_fill,
     };
     use crate::model::{Via, ViaKind};
+
+    #[test]
+    fn horizontal_landings_match_exact_slabs_clipped_after_rounding() {
+        use crate::budget::WorkBudget;
+        use crate::geometry::fill_landing_ranges;
+        let mut comb = vec![[-50, -17], [50, -17], [50, 27]];
+        for i in (-23..=23).rev() {
+            let x = 2 * i;
+            comb.extend([[x + 1, 27], [x, 5 + i % 4], [x - 1, 27]]);
+        }
+        comb.push([-50, 27]);
+        let shapes = [
+            OutlinePolygon {
+                outer: comb,
+                holes: vec![
+                    vec![[-25, -7], [-23, 2], [-11, -8]],
+                    vec![[0, -9], [9, -9], [9, 0], [0, 0]],
+                ],
+            },
+            OutlinePolygon {
+                outer: vec![[-21, 1], [0, -13], [37, -11], [13, 21], [0, 21]],
+                holes: vec![vec![[-8, 0], [0, 0], [3, 3], [2, 8], [-8, 5]]],
+            },
+            // Two lobes with a retraced link, as in a fractured fill.
+            OutlinePolygon {
+                outer: vec![
+                    [-50, 0],
+                    [-50, -17],
+                    [-2, -17],
+                    [-2, 0],
+                    [9, 0],
+                    [9, -5],
+                    [27, -5],
+                    [27, 11],
+                    [9, 11],
+                    [9, 0],
+                    [-2, 0],
+                    [-2, 18],
+                    [-50, 18],
+                ],
+                holes: vec![],
+            },
+        ];
+        for mut poly in shapes {
+            for _ in 0..2 {
+                let index = PolygonRows::new(&poly);
+                for y in -18..=28 {
+                    let full = fill_landing_ranges(&poly, 0, y);
+                    for x in [
+                        -51, -50, -23, -8, -3, -2, -1, 0, 1, 7, 9, 10, 21, 35, 50, 51,
+                    ] {
+                        for end in [x, x + 1, x + 5, x + 19, 52] {
+                            let expected: Vec<_> = full
+                                .iter()
+                                .map(|&(a, b)| (a.max(x), b.min(end)))
+                                .filter(|&(a, b)| a <= b)
+                                .collect();
+                            let work = WorkBudget::new(Default::default());
+                            let got = index
+                                .horizontal_landings(&poly, y, (x, end), &work)
+                                .unwrap();
+                            assert_eq!(got, expected, "window {x}..={end}, y={y}");
+                            assert!(work.used() > 0);
+                        }
+                    }
+                }
+                poly.outer.reverse();
+                for h in &mut poly.holes {
+                    h.reverse();
+                }
+            }
+        }
+    }
 
     #[test]
     fn interior_never_hides_a_boundary_or_a_notch() {

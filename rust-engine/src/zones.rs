@@ -537,6 +537,7 @@ fn thermal_feed_corridors(
     width: i64,
     gap: i64,
     fills: &[OutlinePolygon],
+    index: Option<&[geometry::PolygonRows]>,
     work: &crate::budget::WorkBudget,
 ) -> Result<Vec<[Point; 4]>, crate::Failure> {
     let step = (width / 2).max(1);
@@ -554,10 +555,15 @@ fn thermal_feed_corridors(
     let size = vertices(fills);
     let rings = fills.len() + fills.iter().map(|p| p.holes.len()).sum::<usize>();
     let capacity = work.limits().max_search_entries;
+    // The support probes have already indexed these contours. Reuse the
+    // index when there is room for the crossings, cuts and intermediate
+    // intervals of a whole row. Keep the strip fallback for small limits.
+    let scratch = 8 * size + rings;
+    let index = index.filter(|rows| rows.len() == fills.len() && size > 32 && scratch <= capacity);
     // Every probe, including transverse ones, lies within this closed band.
     // Filter the contour once before scanning the individual rows.
     let mut band = None;
-    if size > 32 && 2 * size + rings <= capacity {
+    if index.is_none() && size > 32 && 2 * size + rings <= capacity {
         work.charge((3 * size + rings) as u64)?;
         let reach = radius + probe;
         let local: Vec<_> = fills
@@ -582,12 +588,22 @@ fn thermal_feed_corridors(
     let mut inside = |p: Point| -> Result<bool, crate::Failure> {
         debug_assert!(p[1].abs_diff(tip[1]) <= (radius + probe) as u64);
         if let std::collections::btree_map::Entry::Vacant(slot) = rows.entry(p[1]) {
-            work.charge(vertices as u64 * (1 + vertices.max(1).ilog2() as u64))?;
-            let intervals: Vec<_> = fills
-                .iter()
-                .flat_map(|poly| geometry::fill_landing_ranges(poly, 0, p[1]))
-                .filter(|&(lo, hi)| hi >= tip[0] - radius - probe && lo <= tip[0] + radius + probe)
-                .collect();
+            let window = (tip[0] - radius - probe, tip[0] + radius + probe);
+            let intervals: Vec<_> =
+                if let Some(index) = index.filter(|_| entries + scratch <= capacity) {
+                    let mut found = Vec::new();
+                    for (rows, poly) in index.iter().zip(fills) {
+                        found.extend(rows.horizontal_landings(poly, p[1], window, work)?);
+                    }
+                    found
+                } else {
+                    work.charge(vertices as u64 * (1 + vertices.max(1).ilog2() as u64))?;
+                    fills
+                        .iter()
+                        .flat_map(|poly| geometry::fill_landing_ranges(poly, 0, p[1]))
+                        .filter(|&(lo, hi)| hi >= window.0 && lo <= window.1)
+                        .collect()
+                };
             entries += 1 + intervals.len();
             work.search_storage(entries)?;
             slot.insert(intervals);
@@ -840,6 +856,7 @@ pub(crate) fn plan_spoke_corridors(
                         zone.min_thickness_nm,
                         gap,
                         fill_polys,
+                        rows[z_idx].get().map(Vec::as_slice),
                         work,
                     )? {
                         out.push(SpokeCorridor {
@@ -896,6 +913,7 @@ mod tests {
     #[test]
     fn thermal_feed_band_matches_full_contours_including_holes_and_side_probes() {
         let fills = feeds();
+        let index: Vec<_> = fills.iter().map(geometry::PolygonRows::new).collect();
         let mut nonempty = 0;
         for y in [-530, -315, -300, -76, -12, 0, 9, 70, 300, 515] {
             for x in [-86, -60, -22, 0, 25, 102] {
@@ -906,17 +924,77 @@ mod tests {
                     });
                     let band = WorkBudget::new(Limits::default());
                     let run = |work| {
-                        thermal_feed_corridors([x, y], [x - 10, y + 6], width, gap, &fills, work)
-                            .unwrap()
+                        thermal_feed_corridors(
+                            [x, y],
+                            [x - 10, y + 6],
+                            width,
+                            gap,
+                            &fills,
+                            None,
+                            work,
+                        )
+                        .unwrap()
                     };
                     let expected = run(&full);
                     nonempty += usize::from(!expected.is_empty());
                     assert_eq!(run(&band), expected, "{x},{y} width {width} gap {gap}");
                     assert!(band.used() < full.used());
+                    let indexed = WorkBudget::new(Limits::default());
+                    assert_eq!(
+                        thermal_feed_corridors(
+                            [x, y],
+                            [x - 10, y + 6],
+                            width,
+                            gap,
+                            &fills,
+                            Some(&index),
+                            &indexed
+                        )
+                        .unwrap(),
+                        expected,
+                        "indexed {x},{y} width {width} gap {gap}"
+                    );
+                    assert!(indexed.used() < full.used());
                 }
             }
         }
         assert!(nonempty > 0);
+    }
+
+    #[test]
+    fn thermal_feed_index_pays_for_rows_and_falls_back_with_limited_storage() {
+        let fills = feeds();
+        let index: Vec<_> = fills.iter().map(geometry::PolygonRows::new).collect();
+        let run = |budget: &WorkBudget, rows| {
+            thermal_feed_corridors([0, 0], [-20, 0], 10, 8, &fills, rows, budget)
+        };
+        let index = Some(index.as_slice());
+        let budget = |max_work, max_search_entries| {
+            WorkBudget::new(Limits {
+                max_work,
+                max_search_entries,
+                ..Limits::default()
+            })
+        };
+        let normal = WorkBudget::new(Limits::default());
+        let direct = WorkBudget::new(Limits::default());
+        let expected = run(&normal, index).unwrap();
+        assert_eq!(run(&direct, None).unwrap(), expected);
+        assert!(normal.used() < direct.used());
+        assert_eq!(
+            run(&budget(normal.used(), 1_000_000), index).unwrap(),
+            expected
+        );
+        for limit in [0, 1, normal.used() / 2, normal.used() - 1] {
+            let work = budget(limit, 1_000_000);
+            assert_eq!(run(&work, index).unwrap_err().status, Status::WorkExhausted);
+            assert!(work.used() <= limit);
+        }
+        let small = budget(100_000_000, 1024);
+        let control = budget(100_000_000, 1024);
+        assert_eq!(run(&small, index).unwrap(), expected);
+        assert_eq!(run(&control, None).unwrap(), expected);
+        assert_eq!(small.used(), control.used());
     }
 
     #[test]
@@ -927,7 +1005,8 @@ mod tests {
                 max_search_entries,
                 ..Limits::default()
             });
-            let result = thermal_feed_corridors([0, 0], [-20, 0], 10, 8, &fills, &work).unwrap();
+            let result =
+                thermal_feed_corridors([0, 0], [-20, 0], 10, 8, &fills, None, &work).unwrap();
             (result, work.used())
         };
         let (full, original_cost) = run(1024);
@@ -946,8 +1025,9 @@ mod tests {
     #[test]
     fn thermal_feed_band_pays_for_filtering_before_scanning() {
         let fills = feeds();
-        let run =
-            |budget: &WorkBudget| thermal_feed_corridors([0, 0], [-20, 0], 10, 8, &fills, budget);
+        let run = |budget: &WorkBudget| {
+            thermal_feed_corridors([0, 0], [-20, 0], 10, 8, &fills, None, budget)
+        };
         let zero = WorkBudget::new(Limits {
             max_work: 0,
             ..Limits::default()

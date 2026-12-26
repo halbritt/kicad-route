@@ -1717,22 +1717,30 @@ fn ring_slab_intervals_2x_rational(
     let n = ring.len();
     let mut crossings: Vec<(i128, i128)> = Vec::new();
     for i in 0..n {
-        let ax = i128::from(ring[i][axis]) * 2;
-        let ay = i128::from(ring[i][1 - axis]) * 2;
-        let bx = i128::from(ring[(i + 1) % n][axis]) * 2;
-        let by = i128::from(ring[(i + 1) % n][1 - axis]) * 2;
-        if (ay > py) != (by > py) {
-            let mut num = ax * (by - ay) + (py - ay) * (bx - ax);
-            let mut den = by - ay;
-            if den < 0 {
-                num = -num;
-                den = -den;
-            }
-            let g = gcd_u128(num.unsigned_abs(), den as u128) as i128;
-            crossings.push((num / g, den / g));
+        if let Some(x) = slab_crossing(ring[i], ring[(i + 1) % n], py, axis) {
+            crossings.push(x);
         }
     }
     crossing_intervals(&mut crossings)
+}
+
+#[inline]
+fn slab_crossing(a: Point, b: Point, py: i128, axis: usize) -> Option<Rational> {
+    let ay = i128::from(a[1 - axis]) * 2;
+    let by = i128::from(b[1 - axis]) * 2;
+    if (ay > py) == (by > py) {
+        return None;
+    }
+    let ax = i128::from(a[axis]) * 2;
+    let bx = i128::from(b[axis]) * 2;
+    let mut num = ax * (by - ay) + (py - ay) * (bx - ax);
+    let mut den = by - ay;
+    if den < 0 {
+        num = -num;
+        den = -den;
+    }
+    let g = gcd_u128(num.unsigned_abs(), den as u128) as i128;
+    Some((num / g, den / g))
 }
 
 fn crossing_intervals(crossings: &mut [Rational]) -> Vec<Interval> {
@@ -1863,6 +1871,10 @@ pub(crate) fn fill_landing_ranges(
             }
         }
     }
+    integer_landings(ranges, boundary)
+}
+
+fn integer_landings(ranges: Vec<Interval>, mut boundary: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     boundary.sort_unstable();
     let mut result = Vec::new();
     let mut j = 0;

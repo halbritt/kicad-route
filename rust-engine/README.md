@@ -1298,13 +1298,18 @@ these limits are entry counts, not an exact process RSS cap.
 
 Thermal feed protection charges setup work to the first routing operation.
 For a narrow connection between a spoke and its pour, all width probes
-lie in a closed horizontal band around the tip. Large fills can discard
-contour chains outside that band before computing exact landing intervals.
-The filter reserves three visits per original vertex and one per ring.
-Each new row pays for the vertices it scans and sorts, and each probe
-pays for its cached intervals. Small contours and tight storage budgets
-use the full geometry. The band includes transverse probes and preserves
-coincident boundaries and hole rims.
+lie in a closed window around the tip. Large fills can reuse the row index
+from spoke selection. Each new row pays for the rings, index buckets and
+edge references it visits, sorting local crossings and boundary cuts, and
+merging intervals. Crossings outside the window contribute only their
+parity. Crossings at its endpoints retain their exact rational coordinates.
+
+When the index or scratch space is unavailable the filter can discard
+chains outside the horizontal band for three visits per original vertex
+and one per ring. Each new row then pays for the vertices it scans and
+sorts. Small contours and tight storage budgets use the full geometry.
+All paths include transverse probes, exclude coincident boundaries and hole
+rims from landing intervals, and charge each probe for its cached intervals.
 
 Deliberate exclusions are input reading/JSON parsing and `Engine::new`
 validation/index construction (bounded separately as above), scalar bookkeeping
