@@ -1870,3 +1870,17 @@ mod tests {
         assert_eq!(check3.used(), 3);
     }
 }
+
+/// Carry the allocation cursor across native measurements. Keeping only
+/// extant items in the next request must not let a removed ID be reused.
+#[derive(Default)]
+pub(crate) struct GeneratedIds(u64);
+
+impl CopperStore {
+    pub(crate) fn resume_ids(&mut self, cursor: &GeneratedIds) {
+        self.next = self.next.max(cursor.0);
+    }
+    pub(crate) fn remember_ids(&self, cursor: &mut GeneratedIds) {
+        cursor.0 = cursor.0.max(self.next);
+    }
+}

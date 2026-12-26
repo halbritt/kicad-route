@@ -1,17 +1,19 @@
-//! Revisit only generated signal joins deferred for interlayer stitching.
+//! Revisit generated signal joins after stitching the measured planes.
 //! The successful, refilled board stays private and intact until a complete
 //! second native validation also preserves its measured pours.
 use super::*;
 use crate::{
     corners, diff_pair,
-    model::{Failure, Track},
+    model::{Failure, Track, Via},
     Engine,
 };
 
 type Error = (OperationStatus, String);
 
+mod landings;
+
 fn eligible(q: &Input, plan: &Output) -> bool {
-    if q.layers.len() <= 2
+    if (q.layers.len() <= 2 && !(crate::refill_search::eligible(q) && plan.diff_pairs.is_empty()))
         || plan.status != Status::Complete
         || !plan.removed_track_ids.is_empty()
         || plan.added_tracks.len() < 2
@@ -40,7 +42,7 @@ fn eligible(q: &Input, plan: &Output) -> bool {
     })
 }
 
-fn rewrite(e: &mut Engine, plan: &Output) -> Result<Vec<Track>, Failure> {
+fn rewrite(e: &mut Engine, plan: &Output) -> Result<(Vec<Track>, Vec<Via>), Failure> {
     e.operation(|tx| {
         let e = &mut *tx.engine;
         for t in &plan.added_tracks {
@@ -69,7 +71,12 @@ fn rewrite(e: &mut Engine, plan: &Output) -> Result<Vec<Track>, Failure> {
             e.work.charge_each(2)?;
             fixed.extend([pair.pos_net, pair.neg_net]);
         }
-        corners::after_refill(e, fixed)?;
+        let vias = if e.layer_count() == 2 {
+            landings::tighten(e, fixed, &original, &plan.added_vias)?
+        } else {
+            corners::after_refill(e, fixed)?;
+            plan.added_vias.clone()
+        };
         let mut tracks = Vec::with_capacity(n);
         for t in e.copper.generated() {
             e.work.charge_each(2 + n.max(1).ilog2() as u64)?;
@@ -84,7 +91,7 @@ fn rewrite(e: &mut Engine, plan: &Output) -> Result<Vec<Track>, Failure> {
             }
             tracks.push(out);
         }
-        Ok(tracks)
+        Ok((tracks, vias))
     })
 }
 
@@ -104,6 +111,15 @@ fn propose(
     if fill.zones.len() != q.zones.len() || !fill.teardrops.is_empty() || !eligible(&input, plan) {
         return Ok(None);
     }
+    if input.layers.len() == 2 {
+        // Limit the optional joins to free space in the accepted refill.
+        // Only the private clearance index sees fixed polygons. Publication
+        // still uses the original request and requires a new native refill.
+        for zone in &mut input.zones {
+            zone.refillable = false;
+            zone.filled = zone.layer_fills.iter().any(|f| !f.polygons.is_empty());
+        }
+    }
     // Keep the cumulative counters even if the edit is later rejected.
     // No search expansions or changes to existing copper are allowed.
     let count = (plan.added_tracks.len() + plan.added_vias.len()) as u64;
@@ -118,14 +134,26 @@ fn propose(
     };
     let edits = rewrite(&mut e, plan);
     plan.work_used += e.work_used();
-    let tracks = edits?;
-    if tracks == plan.added_tracks || tracks.len() > plan.added_tracks.len() {
+    let (tracks, vias) = edits?;
+    if (tracks == plan.added_tracks && vias == plan.added_vias)
+        || tracks.len() > plan.added_tracks.len()
+    {
         return Ok(None);
     }
     let trial = Output {
         added_tracks: tracks,
+        added_vias: vias,
         ..plan.clone()
     };
+    // On two layers a shorter path can also eliminate a layer change.
+    // Require a length saving even when there are fewer vias. Lengths
+    // are rounded down per segment, so allow one nm for each new segment.
+    if q.layers.len() == 2
+        && crate::generated_track_length_nm(&trial) + trial.added_tracks.len() as u128
+            >= crate::generated_track_length_nm(plan)
+    {
+        return Ok(None);
+    }
     Ok((copper_metric(&trial) < copper_metric(plan)).then_some(trial))
 }
 
@@ -158,7 +186,9 @@ pub(super) fn after_validation(
     validate: impl FnOnce(&mut Output, &[u8], Instant, &mut OperationResult) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
     let q = writer.request().map_err(format_error_to_op_status)?;
-    if !eligible(q, plan) {
+    if (q.layers.len() == 2 && result.winning_arm.as_deref() != Some("measured_islands"))
+        || !eligible(q, plan)
+    {
         return Ok(saved);
     }
     check_cancel_or_deadline(deadline)?;
@@ -246,7 +276,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn board() -> (Input, Output) {
+    pub(super) fn board() -> (Input, Output) {
         let outline = [[5, 5], [95, 5], [95, 95], [5, 95]];
         let pads = [[10, 10], [50, 50], [80, 50]]
             .into_iter()
@@ -314,6 +344,33 @@ mod tests {
     }
     fn limit() -> Instant {
         Instant::now() + Duration::from_secs(10)
+    }
+
+    #[test]
+    fn shortcuts_use_the_saved_fill_on_the_actual_face() {
+        let (mut q, first) = board();
+        q.layers = vec!["F.Cu".into(), "B.Cu".into()];
+        let zone = &mut q.zones[0];
+        zone.layers.clone_from(&q.layers);
+        for (layer, fill) in q.layers.iter().zip(&mut zone.layer_fills) {
+            fill.layer.clone_from(layer);
+        }
+        let mut fill = measured(&q);
+        let faces = fill.zones.values_mut().next().unwrap();
+        faces[0].polygons[0].outer = vec![[27, 27], [33, 27], [33, 33], [27, 33]];
+        faces[1].polygons[0].outer = vec![[67, 67], [73, 67], [73, 73], [67, 73]];
+        let mut plan = first.clone();
+        assert!(propose(&q, &fill, &mut plan, limit()).unwrap().is_none());
+        assert!(plan.work_used > first.work_used);
+        assert_eq!(plan.added_tracks, first.added_tracks);
+        assert!(q.zones[0].refillable);
+
+        let (front, back) = fill.zones.values_mut().next().unwrap().split_at_mut(1);
+        std::mem::swap(&mut front[0].polygons, &mut back[0].polygons);
+        let trial = propose(&q, &fill, &mut plan, limit()).unwrap().unwrap();
+        assert_eq!(trial.added_tracks.len(), 2);
+        assert_eq!(trial.request_sha256, first.request_sha256);
+        assert_eq!(trial.expanded_states, first.expanded_states);
     }
 
     #[test]

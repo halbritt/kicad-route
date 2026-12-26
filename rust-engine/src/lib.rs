@@ -20,6 +20,7 @@ pub mod model;
 pub mod negotiate;
 mod net_scope;
 pub mod orchestration;
+mod refill_search;
 pub mod rules;
 pub mod search;
 mod shared;
@@ -53,6 +54,25 @@ fn portfolio_arms(threads: usize, multilayer_grid: bool) -> &'static [usize] {
         (true, 4) => &[0, 1, 2, 5],
         (true, 5) => &[0, 1, 2, 3, 5],
         _ => &ORDER[..threads.clamp(1, NUM_PORTFOLIO_ARMS)],
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortfolioPlan {
+    Ordinary,
+    // Native KiCad measurements need the admitted files and a staging
+    // directory. Leave one slot for that strategy outside the Rayon pool.
+    ReserveIslands,
+}
+
+impl PortfolioPlan {
+    fn arms(self, threads: usize, multilayer_grid: bool) -> &'static [usize] {
+        if self == Self::ReserveIslands && threads >= NUM_PORTFOLIO_ARMS && !multilayer_grid {
+            // via_bias_2x already ranks last on a board with pours.
+            &[0, 1, 2, 3, 4, 5, 7]
+        } else {
+            portfolio_arms(threads, multilayer_grid)
+        }
     }
 }
 
@@ -3380,6 +3400,13 @@ impl Engine {
     }
 
     pub(crate) fn components(&self, net: u32) -> Result<Vec<Vec<Copper<'_>>>, Failure> {
+        self.update_groups(net, None)
+    }
+    fn update_groups(
+        &self,
+        net: u32,
+        held: Option<usize>,
+    ) -> Result<Vec<Vec<Copper<'_>>>, Failure> {
         let mut items = Vec::new();
         for p in &self.input.pads {
             self.work.charge(1)?;
@@ -3426,7 +3453,10 @@ impl Engine {
                 }
             }
         }
-        let mut groups = self.partitions.groups(self, net, items)?;
+        let mut groups = match held {
+            Some(held) => components::sweep::swept(self, net, items, held)?,
+            None => self.partitions.groups(self, net, items)?,
+        };
         if includes_refillable_fill && groups.len() > 1 {
             // Source fills supply a few seed vertices. Target fills can accept
             // a legal connection anywhere on their copper, including long edges.
@@ -4203,6 +4233,7 @@ fn run_with_thermal_contacts_outcome(
     contacts: &std::collections::BTreeSet<(String, String)>,
     threads: usize,
     observer: Option<BaselineObserver<'_>>,
+    plan: PortfolioPlan,
     input_copper: InputCopper,
 ) -> PortfolioOutcome {
     let threads = threads.max(1);
@@ -4258,7 +4289,7 @@ fn run_with_thermal_contacts_outcome(
                 };
             }
         };
-        let arms = portfolio_arms(threads, model.supports_multilayer_grid());
+        let arms = plan.arms(threads, model.supports_multilayer_grid());
         let outcomes: Vec<((bool, usize, usize, u128, u64, usize), &'static str, Output)> = arms
             .par_iter()
             .map(|&arm_idx| {
@@ -4349,8 +4380,16 @@ pub fn run_with_thermal_contacts_and_threads(
     contacts: &std::collections::BTreeSet<(String, String)>,
     threads: usize,
 ) -> Output {
-    run_with_thermal_contacts_outcome(input, control, contacts, threads, None, InputCopper::Board)
-        .output
+    run_with_thermal_contacts_outcome(
+        input,
+        control,
+        contacts,
+        threads,
+        None,
+        PortfolioPlan::Ordinary,
+        InputCopper::Board,
+    )
+    .output
 }
 
 pub fn run_json(bytes: &[u8]) -> Output {
@@ -4374,7 +4413,7 @@ pub fn run_json_with_threads_and_control_outcome(
     control: Option<RouteControl>,
     threads: usize,
 ) -> PortfolioOutcome {
-    solve_observed(bytes, control, threads, None)
+    solve_observed(bytes, control, threads, None, PortfolioPlan::Ordinary)
 }
 
 fn solve_observed(
@@ -4382,6 +4421,7 @@ fn solve_observed(
     control: Option<RouteControl>,
     threads: usize,
     observer: Option<BaselineObserver<'_>>,
+    plan: PortfolioPlan,
 ) -> PortfolioOutcome {
     let threads = threads.max(1);
     if bytes.len() > identity::MAX_REQUEST_BYTES {
@@ -4404,6 +4444,7 @@ fn solve_observed(
             &Default::default(),
             threads,
             observer,
+            plan,
             InputCopper::Board,
         ),
         Err(error) => {
@@ -4447,9 +4488,31 @@ mod portfolio_tests {
     use serde_json::json;
 
     #[test]
+    fn measured_islands_replace_one_zoned_arm_only_at_full_size() {
+        for threads in 1..=NUM_PORTFOLIO_ARMS + 1 {
+            for grid in [false, true] {
+                let regular = portfolio_arms(threads, grid);
+                assert_eq!(PortfolioPlan::Ordinary.arms(threads, grid), regular);
+                let scheduled = PortfolioPlan::ReserveIslands.arms(threads, grid);
+                if grid || threads < NUM_PORTFOLIO_ARMS {
+                    assert_eq!(scheduled, regular);
+                } else {
+                    assert_eq!(scheduled.len() + 1, regular.len());
+                    assert!(regular
+                        .iter()
+                        .filter(|&&i| {
+                            let s = SolveStrategy::for_arm(i);
+                            s.via_cost_num <= s.via_cost_den
+                        })
+                        .eq(scheduled));
+                }
+            }
+        }
+    }
+    #[test]
     fn only_multi_arm_searches_expose_the_complete_baseline_once() {
         let request = include_bytes!("../tests/fixtures/multiterminal-native-two-nets.json");
-        let mut baseline = solve_observed(request, None, 1, None).output;
+        let mut baseline = solve_observed(request, None, 1, None, PortfolioPlan::Ordinary).output;
         assert_eq!(baseline.status, Status::Complete);
         // The digest is attached after selection, outside the callback.
         baseline.request_sha256 = None;
@@ -4462,9 +4525,15 @@ mod portfolio_tests {
                 );
                 calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             };
-            let trial = solve_observed(request, None, threads, Some(&observe));
+            let trial = solve_observed(
+                request,
+                None,
+                threads,
+                Some(&observe),
+                PortfolioPlan::Ordinary,
+            );
             assert_eq!(calls.into_inner(), usize::from(threads > 1));
-            let plain = solve_observed(request, None, threads, None);
+            let plain = solve_observed(request, None, threads, None, PortfolioPlan::Ordinary);
             assert_eq!(trial.winning_arm, plain.winning_arm);
             assert_eq!(trial.threads_used, plain.threads_used);
             assert_eq!(

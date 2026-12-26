@@ -72,6 +72,29 @@ fn clean(e: &mut Engine, fixed: BTreeSet<u32>) -> Result<(), Failure> {
     shorten(e, &[(1, vec![0, 1])].into(), &fixed, &[1].into())
 }
 #[test]
+fn trimming_on_measured_faces_keeps_the_interlayer_transition() {
+    let mut e = Engine::new(input()).unwrap();
+    e.operation(|tx| add(tx.engine)).unwrap();
+    let before = snapshot(&e);
+    e.operation(|tx| {
+        let e = &mut *tx.engine;
+        crate::corners::trim_on_layers(e, BTreeSet::new())?;
+        let (tracks, vias) = snapshot(e);
+        assert_eq!(vias, before.1);
+        let face = |route: &[Track]| {
+            route
+                .iter()
+                .filter(|t| t.layer == "B.Cu")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(face(&tracks), face(&before.0));
+        assert_eq!(e.components(1)?.len(), 1);
+        Ok(())
+    })
+    .unwrap();
+}
+#[test]
 fn plated_pin_supplies_the_other_face_and_outer_rollback_restores_the_via() {
     let mut e = Engine::new(input()).unwrap();
     e.operation(|tx| add(tx.engine)).unwrap();

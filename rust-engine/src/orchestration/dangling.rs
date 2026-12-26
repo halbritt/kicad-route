@@ -305,6 +305,169 @@ pub(super) fn clean_measured(
     changed
 }
 
+// When the native report identifies a loose track, removing it can
+// expose the next segment of the very same branch. Only follow a chain
+// if each newly exposed end has no other contact. Always refill again.
+pub(super) fn follow_removed_ends(
+    input: &Input,
+    plan: &Output,
+    marked: &BTreeSet<&str>,
+    protected: &BTreeSet<u32>,
+    tracks: &mut Vec<Track>,
+    work: &mut u64,
+) {
+    if !unconstrained_route(input, plan)
+        || input.custom_rules.is_some()
+        || !plan.removed_track_ids.is_empty()
+        || tracks.len() >= plan.added_tracks.len()
+    {
+        return;
+    }
+    // Spend at most half of the remaining budget on this optional pass.
+    // A partial proof never changes the plan.
+    let mut meter = Meter {
+        work: 0,
+        max_work: input.limits.max_work.saturating_sub(*work) / 2,
+        exp: 0,
+        max_exp: 0,
+    };
+    let find = |m: &mut Meter| -> Result<BTreeSet<usize>, Limit> {
+        m.w((plan.added_tracks.len() + 2 * tracks.len()) as u64)?;
+        let kept: BTreeSet<_> = tracks.iter().map(|t| t.id.as_str()).collect();
+        let mut drop = BTreeSet::new();
+        if kept.len() != tracks.len() {
+            return Ok(drop);
+        }
+        for lost in &plan.added_tracks {
+            if lost.locked
+                || lost.net == 0
+                || !marked.contains(lost.id.as_str())
+                || kept.contains(lost.id.as_str())
+                || protected.contains(&lost.net)
+            {
+                continue;
+            }
+            m.w((input.zones.len() + input.graphics.len() + tracks.len()) as u64)?;
+            if input.zones.iter().any(|z| z.net == lost.net)
+                || input.graphics.iter().any(|g| g.net == lost.net)
+                || tracks
+                    .iter()
+                    .any(|t| t.net == lost.net && marked.contains(t.id.as_str()))
+            {
+                continue;
+            }
+            for mut tip in [lost.start, lost.end] {
+                loop {
+                    m.w(tracks.len() as u64)?;
+                    let mut touching = tracks.iter().enumerate().filter(|(i, t)| {
+                        !drop.contains(i)
+                            && t.net == lost.net
+                            && t.layer == lost.layer
+                            && (t.start == tip || t.end == tip)
+                    });
+                    let Some((i, t)) = touching.next() else { break };
+                    if touching.next().is_some()
+                        || t.locked
+                        || t.start == t.end
+                        || marked.contains(t.id.as_str())
+                    {
+                        break;
+                    }
+                    let joint = if t.start == tip { t.end } else { t.start };
+                    if !only_joint(input, plan, tracks, &drop, t, joint, m)? {
+                        break;
+                    }
+                    drop.insert(i);
+                    tip = joint;
+                }
+            }
+        }
+        Ok(drop)
+    };
+    let removals = find(&mut meter);
+    *work += meter.work;
+    if let Ok(drop) = removals {
+        let mut i = 0;
+        tracks.retain(|_| {
+            let keep = !drop.contains(&i);
+            i += 1;
+            keep
+        });
+    }
+}
+
+fn only_joint(
+    input: &Input,
+    plan: &Output,
+    tracks: &[Track],
+    drop: &BTreeSet<usize>,
+    t: &Track,
+    joint: [i64; 2],
+    m: &mut Meter,
+) -> Result<bool, Limit> {
+    let radius2 = i128::from(t.width_nm) + 2;
+    for p in &input.pads {
+        m.w(1 + p.shape.parts().len() as u64)?;
+        if crate::geometry::track_near_pad(t.start, t.end, t.width_nm, 1, p, true) {
+            return Ok(false);
+        }
+    }
+    for v in input.vias.iter().chain(&plan.added_vias) {
+        m.w(1)?;
+        if point_near_segment(
+            v.at,
+            t.start,
+            t.end,
+            radius2 + i128::from(v.diameter_nm),
+            true,
+        ) {
+            return Ok(false);
+        }
+    }
+    let near = |s: &Track| {
+        t.layer == s.layer
+            && segments_near(
+                t.start,
+                t.end,
+                s.start,
+                s.end,
+                radius2 + i128::from(s.width_nm),
+                true,
+            )
+    };
+    m.w((input.tracks.len() + tracks.len()) as u64)?;
+    if input.tracks.iter().any(near) {
+        return Ok(false);
+    }
+    let ray = |s: &Track| {
+        let q = if s.start == joint { s.end } else { s.start };
+        [
+            i128::from(q[0]) - i128::from(joint[0]),
+            i128::from(q[1]) - i128::from(joint[1]),
+        ]
+    };
+    let a = ray(t);
+    let mut anchored = false;
+    for (i, s) in tracks.iter().enumerate() {
+        if std::ptr::eq(s, t) || drop.contains(&i) || !near(s) {
+            continue;
+        }
+        // Only allow a continuation or bend at the same exact point.
+        // A crossing or a run back along the branch could be a tap.
+        let b = ray(s);
+        if s.locked
+            || s.net != t.net
+            || s.start == s.end
+            || (s.start != joint && s.end != joint)
+            || a[0] * b[0] + a[1] * b[1] > 0
+        {
+            return Ok(false);
+        }
+        anchored = true;
+    }
+    Ok(anchored)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +514,118 @@ mod tests {
     fn warning(id: &str) -> BTreeMap<String, usize> {
         let finding = json!({"type":"track_dangling", "severity":"warning", "items":[{"uuid":id}]});
         BTreeMap::from([(finding.to_string(), 1)])
+    }
+
+    fn chain() -> (Input, Output) {
+        let (mut input, mut plan) = junction();
+        input.pads.clear();
+        input.tracks.clear();
+        let mut segment = plan.added_tracks[0].clone();
+        segment.width_nm = 200_000;
+        let points = [
+            ([1, 1], [1, 2]),
+            ([1, 2], [4, 2]),
+            ([4, 2], [4, 3]),
+            ([4, 3], [6, 3]),
+            ([4, 3], [4, 6]),
+        ];
+        plan.added_tracks = points
+            .iter()
+            .enumerate()
+            .map(|(i, (a, b))| {
+                segment.id = format!("00000000-0000-0000-0000-{:012}", i + 2);
+                segment.start = a.map(|x| x * 1_000_000);
+                segment.end = b.map(|x| x * 1_000_000);
+                segment.clone()
+            })
+            .collect();
+        (input, plan)
+    }
+
+    fn follow(input: &Input, plan: &Output, protected: BTreeSet<u32>) -> (Vec<Track>, u64) {
+        let mut tracks = plan.added_tracks[1..].to_vec();
+        let mut work = 0;
+        follow_removed_ends(
+            input,
+            plan,
+            &BTreeSet::from([ID]),
+            &protected,
+            &mut tracks,
+            &mut work,
+        );
+        assert!(work <= input.limits.max_work);
+        (tracks, work)
+    }
+
+    #[test]
+    fn newly_loose_chain_stops_at_a_shared_joint_and_is_atomic_on_budget() {
+        let (mut input, mut plan) = chain();
+        for _ in 0..2 {
+            let (tracks, cost) = follow(&input, &plan, BTreeSet::new());
+            assert_eq!(tracks, plan.added_tracks[3..]);
+            assert!(cost > 0);
+            let available = input.limits.max_work;
+            input.limits.max_work = 2 * cost - 1;
+            assert_eq!(
+                follow(&input, &plan, BTreeSet::new()).0,
+                plan.added_tracks[1..]
+            );
+            input.limits.max_work = available;
+            for t in &mut plan.added_tracks {
+                std::mem::swap(&mut t.start, &mut t.end);
+            }
+        }
+        assert_eq!(
+            follow(&input, &plan, BTreeSet::from([1])).0,
+            plan.added_tracks[1..]
+        );
+    }
+
+    #[test]
+    fn do_not_follow_contacts_or_special_routes() {
+        let (input, plan) = chain();
+        let keep = |q: &Input, p: &Output| {
+            assert_eq!(follow(q, p, BTreeSet::new()).0, p.added_tracks[1..]);
+        };
+        let (mut source, _, mut via, _) = detached_fixture();
+        let mut q = input.clone();
+        q.zones = source.zones;
+        keep(&q, &plan);
+        let mut q = input.clone();
+        let mut pad = source.pads.remove(0);
+        pad.at = [2_000_000, 2_000_000];
+        q.pads.push(pad);
+        keep(&q, &plan);
+        let mut p = plan.clone();
+        via.at = [2_000_000, 2_000_000];
+        via.id = "00000000-0000-0000-0000-000000000009".to_owned();
+        p.added_vias.push(via);
+        keep(&input, &p);
+        let mut q = input.clone();
+        let mut tap = plan.added_tracks[4].clone();
+        tap.id = "00000000-0000-0000-0000-000000000010".to_owned();
+        tap.start = [2_000_000, 1_000_000];
+        tap.end = [2_000_000, 3_000_000];
+        q.tracks.push(tap.clone());
+        keep(&q, &plan);
+        let mut p = plan.clone();
+        p.added_tracks.push(tap);
+        keep(&input, &p);
+        let mut p = plan.clone();
+        p.added_tracks[1].locked = true;
+        keep(&input, &p);
+        let mut p = plan.clone();
+        p.added_tracks[2].start[0] -= 1;
+        keep(&input, &p);
+        let mut p = plan.clone();
+        p.added_tracks[2].end[0] -= 100_000;
+        keep(&input, &p);
+        let mut q = input.clone();
+        q.routing_options = Some(RoutingOptions {
+            net_filters: vec!["SIGNAL".to_string()],
+            ..Default::default()
+        });
+        keep(&q, &plan);
     }
 
     fn detached_fixture() -> (Input, Track, Via, Meter) {

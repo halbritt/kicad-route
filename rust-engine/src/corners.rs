@@ -27,10 +27,18 @@ fn length(a: Point, b: Point, upper: bool) -> u64 {
 enum Stage {
     Routing,
     AfterRefill,
+    KeepLayers,
 }
 
 pub(crate) fn tighten(engine: &mut Engine, fixed: BTreeSet<u32>) -> Result<(), Failure> {
     adjust(engine, fixed, Stage::Routing)
+}
+
+/// A plated terminal can replace a via by moving a signal to the other
+/// face. That can consume an already measured plane even when total
+/// length decreases. Trim the paths on their current layers instead.
+pub(crate) fn trim_on_layers(engine: &mut Engine, fixed: BTreeSet<u32>) -> Result<(), Failure> {
+    adjust(engine, fixed, Stage::KeepLayers)
 }
 
 /// Only the joins withheld for plane stitching are candidates on this pass.
@@ -141,7 +149,9 @@ fn adjust(engine: &mut Engine, mut fixed: BTreeSet<u32>, stage: Stage) -> Result
         engine.insert_edges(net, edges)?;
     }
     junctions::shorten(engine, &pads, &fixed, &via_nets, stage)?;
-    plated::shorten(engine, &pads, &fixed, &via_nets)?;
+    if stage == Stage::Routing {
+        plated::shorten(engine, &pads, &fixed, &via_nets)?;
+    }
     detours::shorten(engine, &pads, &fixed, &via_nets)
 }
 

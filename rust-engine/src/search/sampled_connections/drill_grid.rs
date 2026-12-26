@@ -219,6 +219,7 @@ impl DrillGrid {
         net: u32,
         a: usize,
         b: usize,
+        survey: bool,
     ) -> Result<Option<(Vec<usize>, Vec<usize>)>, Failure> {
         let mut sides = [Vec::new(), Vec::new()];
         for items in e.components(net)? {
@@ -255,7 +256,16 @@ impl DrillGrid {
                     }
                     Copper::Pad(p) => {
                         let i = self.pad(p.copper_center());
-                        dest.extend((0..self.l).map(|l| l * self.n + i));
+                        if survey {
+                            let mask = c.layer_mask(e.all_layers_slice());
+                            dest.extend(
+                                (0..self.l)
+                                    .filter(|l| mask & (1 << l) != 0)
+                                    .map(|l| l * self.n + i),
+                            );
+                        } else {
+                            dest.extend((0..self.l).map(|l| l * self.n + i));
+                        }
                     }
                     Copper::Via(v) => {
                         let i = self.pad(v.at);
@@ -468,6 +478,29 @@ pub(crate) fn seed(
     exp: &mut u64,
     limit: u64,
 ) -> Result<(), Failure> {
+    seed_grid(e, units, exp, limit, false)
+}
+
+/// Survey a mixed surface-mount and drilled board before deciding net
+/// order. Only the measured path may test a trace near a thermal spoke
+/// without reserving the entire relief envelope on the coarse grid.
+/// The trace still has to pass continuous clearance and native refill.
+pub(crate) fn survey(
+    e: &mut Engine,
+    units: &[UnitSpec],
+    exp: &mut u64,
+    limit: u64,
+) -> Result<(), Failure> {
+    seed_grid(e, units, exp, limit, true)
+}
+
+fn seed_grid(
+    e: &mut Engine,
+    units: &[UnitSpec],
+    exp: &mut u64,
+    limit: u64,
+    survey: bool,
+) -> Result<(), Failure> {
     let layer_count = e.layer_count();
     let two_layer = layer_count == 2;
     let refilled = e.input_copper == crate::InputCopper::RefilledDraft;
@@ -601,7 +634,7 @@ pub(crate) fn seed(
                 }
                 let radius = zone.thermal_gap_nm + zone.local_clearance_nm + zone.min_thickness_nm;
                 for (l, name) in e.all_layers_slice().iter().enumerate() {
-                    if zone.layers.contains(name) {
+                    if !survey && zone.layers.contains(name) {
                         let cost = m.area(a, b, radius + width / 2, STOP, l..l + 1);
                         e.work.charge(cost as u64 + 20)?;
                     }
@@ -613,8 +646,16 @@ pub(crate) fn seed(
         if id != STOP {
             points.entry(id).or_default().push(pad.copper_center());
         }
-        let cost =
-            m.area(a, b, clearance, id, 0..layer_count) + m.area(a, b, diam / 2 + gap, 0, 0..0);
+        let keepout = if survey {
+            let mask = Copper::Pad(pad).layer_mask(e.all_layers_slice());
+            (0..layer_count)
+                .filter(|l| mask & (1 << l) != 0)
+                .map(|l| m.area(a, b, clearance, id, l..l + 1))
+                .sum()
+        } else {
+            m.area(a, b, clearance, id, 0..layer_count)
+        };
+        let cost = keepout + m.area(a, b, diam / 2 + gap, 0, 0..0);
         e.work.charge(cost as u64 + 50)?;
     }
     for h in &e.input.holes {
@@ -688,17 +729,20 @@ pub(crate) fn seed(
     }
     e.work.charge((jobs.len() * 15) as u64)?;
     jobs.sort_unstable();
-    let mut failed = Vec::new();
     let start = *exp;
     let stop = start + (limit - start) / 10 * 9;
-
-    for round in 0..6 {
-        let allowance = stop.saturating_sub(*exp) / jobs.len().max(1) as u64;
-        if allowance == 0 {
-            break;
-        }
-
-        for &(_, net, i, j) in &jobs {
+    type Job = (u64, u32, usize, usize);
+    let pass = |e: &mut Engine,
+                m: &mut DrillGrid,
+                exp: &mut u64,
+                jobs: &[Job],
+                round: usize,
+                allowance: u64,
+                stop: u64,
+                mut trapped: Option<&mut BTreeSet<u32>>|
+     -> Result<Vec<Job>, Failure> {
+        let mut failed = Vec::new();
+        for &(length, net, i, j) in jobs {
             if *exp >= stop {
                 break;
             }
@@ -709,7 +753,7 @@ pub(crate) fn seed(
             }
             let end = (*exp + allowance).min(stop);
             let mut ok = false;
-            let Some((sources, targets)) = m.tree(e, net, a, b)? else {
+            let Some((sources, targets)) = m.tree(e, net, a, b, survey)? else {
                 continue;
             };
             let mut goal = b;
@@ -743,7 +787,7 @@ pub(crate) fn seed(
                 goal,
                 exp,
                 end,
-                two_layer && (round > 0 || !regions.is_empty()),
+                two_layer && (survey || round > 0 || !regions.is_empty()),
             )?;
             if let Some(path) = route {
                 let edges = m.edges(&path);
@@ -765,12 +809,70 @@ pub(crate) fn seed(
                     Err(x) if x.status == Status::Unroutable => {}
                     Err(x) => return Err(x),
                 }
+            } else if *exp < end {
+                // No path was found even though this pair had states
+                // left. Retain this distinction from a capped search.
+                if let Some(blocked) = trapped.as_deref_mut() {
+                    blocked.insert(net);
+                }
             }
             if !ok {
-                failed.push((0, net, i, j));
+                failed.push((length, net, i, j));
             }
         }
-        jobs = std::mem::take(&mut failed);
+        Ok(failed)
+    };
+
+    let allowance = (stop - start) / jobs.len().max(1) as u64;
+    if survey && !jobs.is_empty() && allowance > 0 {
+        // Roll back provisional copper and both occupancy maps together.
+        // Epoch tags isolate old queue entries. Work and states stay spent.
+        let retained = size + n + jobs.len() * 18;
+        e.work
+            .search_storage(7 * size + n + regions.len() + retained)?;
+        e.work
+            .charge(2 * (size + n) as u64 + 48 * jobs.len() as u64)?;
+        let snapshot = (m.owner.clone(), m.no_via.clone());
+        let mut trapped = BTreeSet::new();
+        let midpoint = start + (stop - start) / 2;
+        let trial = e.transaction(|tx| -> Result<(), Option<Failure>> {
+            pass(
+                tx.engine,
+                &mut m,
+                exp,
+                &jobs,
+                0,
+                allowance,
+                midpoint,
+                Some(&mut trapped),
+            )
+            .map_err(Some)?;
+            Err(None)
+        });
+        match trial {
+            Err(crate::TransactionError::Operation(None)) => (),
+            Err(crate::TransactionError::Operation(Some(f)))
+            | Err(crate::TransactionError::Limit(f)) => return Err(f),
+            Ok(()) => return Err(Failure::new(Status::InternalError, "grid survey committed")),
+        }
+        (m.owner, m.no_via) = snapshot;
+        let depth = 1 + u64::from(jobs.len().ilog2());
+        e.work.charge(12 * depth * depth * jobs.len() as u64)?;
+        jobs.sort_unstable_by_key(|&job| (!trapped.contains(&job.1), job));
+    }
+    let rounds = if survey { 3 } else { 6 };
+    for round in 0..rounds {
+        // Reserve capacity for signal and plane recovery after the survey.
+        let stop = if survey && round + 1 == rounds {
+            *exp + stop.saturating_sub(*exp) / 2
+        } else {
+            stop
+        };
+        let allowance = stop.saturating_sub(*exp) / jobs.len().max(1) as u64;
+        if allowance == 0 {
+            break;
+        }
+        jobs = pass(e, &mut m, exp, &jobs, round, allowance, stop, None)?;
         if jobs.is_empty() || *exp >= stop {
             break;
         }
@@ -1008,3 +1110,153 @@ impl DrillGrid {
 
 #[cfg(test)]
 mod tests;
+
+/// Propose a forest of vias in the overlap of opposite-face pours.
+/// Prefer sites well inside both polygons. A raster match alone cannot
+/// certify a connection, so check the new partition after exact insertion.
+pub(crate) fn bridge_islands(
+    e: &mut Engine,
+    net: u32,
+    expanded: &mut u64,
+) -> Result<(usize, usize), Failure> {
+    use crate::model::ViaKind;
+    let groups = e.components(net)?;
+    let before = groups.len();
+    if before < 2 {
+        return Ok((before, before));
+    }
+    let partial = || Failure::new(Status::Unroutable, "via forest incomplete");
+    if e.layer_count() != 2
+        || !e.layer_policy.via_allowed(net, 0, 1)
+        || e.effective_rules.disallow_via_on(net, e.all_layers_slice())
+    {
+        return Err(partial());
+    }
+    let (diam, _) = e
+        .effective_rules
+        .via_dims_for(net, false, e.all_layers_slice())?;
+    let b = e.input.bounds;
+    let span = [0, 1].map(|k| b.max[k] - b.min[k]);
+    let objects = groups.iter().map(Vec::len).sum::<usize>();
+    let cap = e.input.limits.max_search_entries.saturating_sub(objects);
+    let Some(pitch) = fitting_pitch(span, (diam / 2).max(1), cap.saturating_sub(8 * before) / 8)
+    else {
+        return Err(partial());
+    };
+    let [x, y] = [0, 1].map(|k| {
+        let m = span[k] / pitch;
+        (0..=m)
+            .map(|i| b.min[k] + (span[k] - pitch * m) / 2 + i * pitch)
+            .collect::<Vec<_>>()
+    });
+    let w = x.len();
+    let n = w * y.len();
+    e.work.search_storage(8 * n + 8 * before + objects)?;
+    e.work.charge((x.len() + y.len() + 4 * n) as u64)?;
+    let g = DrillGrid {
+        x,
+        y,
+        w,
+        n,
+        l: 2,
+        owner: vec![],
+        no_via: vec![],
+        seen: vec![],
+        parent: vec![],
+        score: vec![],
+        round: 0,
+        via_cost: 0,
+        via_track: 0,
+        via_via: 0,
+    };
+    let mut mask = vec![0usize; 2 * n];
+    for (k, group) in groups.iter().enumerate() {
+        e.work.charge(group.len() as u64)?;
+        for obj in group {
+            if let Copper::ZoneFill {
+                layer_idx, poly, ..
+            } = obj
+            {
+                g.raster(e, poly, *layer_idx, &mut mask, k + 1)?;
+            }
+        }
+    }
+    let mut sites = Vec::new();
+    for i in 0..n {
+        let a = mask[i];
+        let b = mask[i + n];
+        if a == 0 || b == 0 || a == b {
+            continue;
+        }
+        let (x, y) = g.xy(i);
+        let mut weight = 0;
+        if x > 0 && x + 1 < w && y > 0 && y + 1 < g.y.len() {
+            e.work.charge(16)?;
+            for j in [
+                i - w - 1,
+                i - w,
+                i - w + 1,
+                i - 1,
+                i + 1,
+                i + w - 1,
+                i + w,
+                i + w + 1,
+            ] {
+                weight += usize::from(mask[j] == a) + usize::from(mask[j + n] == b);
+            }
+        }
+        sites.push((Reverse(weight), i));
+    }
+    e.work
+        .charge(sites.len() as u64 * (2 + sites.len().max(1).ilog2() as u64))?;
+    sites.sort_unstable();
+    let mut rep = (0..=before).collect::<Vec<_>>();
+    let mut plan = Vec::new();
+    for (_, i) in sites.iter().copied() {
+        e.work.charge(3)?;
+        let a = rep[mask[i]];
+        let b = rep[mask[i + n]];
+        if a == b {
+            continue;
+        }
+        if *expanded >= e.remaining_max_expansions {
+            break;
+        }
+        *expanded += 1;
+        let at = g.point(i);
+        if e.legal_via(net, at, 0, 1, ViaKind::Through, &plan)?
+            .is_none()
+        {
+            continue;
+        }
+        e.work.charge(rep.len() as u64)?;
+        for r in &mut rep {
+            if *r == b {
+                *r = a
+            }
+        }
+        plan.push(PlacedViaKey {
+            at,
+            start_layer: 0,
+            end_layer: 1,
+            kind: 0,
+        });
+        if plan.len() + 1 == before {
+            break;
+        }
+    }
+    let count = plan.len();
+    if count == 0 {
+        return Ok((before, before));
+    }
+    drop((groups, sites, mask, rep, g));
+    e.insert_edges(net, plan.into_iter().map(PathEdge::Via).collect())?;
+    let after = e.components(net)?.len();
+    if after == 0 || after + count > before {
+        return Err(Failure::new(
+            Status::Unroutable,
+            "a proposed via missed a plane",
+        ));
+    }
+    Ok((before, after))
+}

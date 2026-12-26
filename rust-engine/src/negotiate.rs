@@ -2976,6 +2976,44 @@ fn two_layer_seed(e: &Engine) -> bool {
     e.strategy().seed_drilled_pairs && e.layer_count() == 2 && initial_batch(e)
 }
 
+/// Produce a starting draft for a native refill trial. The grid alone
+/// does not establish connectivity or allow publication.
+pub(crate) fn survey_draft(e: &mut Engine, expanded: &mut u64) -> Result<(), Failure> {
+    if !supports_shared_search(e)
+        || !two_layer_seed(e)
+        || !e.copper.input().is_empty()
+        || !e.copper.input_vias().is_empty()
+    {
+        return Err(Failure::new(
+            Status::Unroutable,
+            "grid survey requires an empty two-layer routing task",
+        ));
+    }
+    let pairs = crate::diff_pair::plan_diff_pairs(e)?;
+    if !pairs.plan.pairs.is_empty()
+        || !pairs.protected_nets.is_empty()
+        || !pairs.routed_pair_nets.is_empty()
+    {
+        return Err(Failure::new(
+            Status::Unroutable,
+            "grid survey requires independent nets",
+        ));
+    }
+    e.delay_profile_layers = crate::diff_pair::delay_profile_layers(e, &pairs);
+    let adapter = SingleEndedAdapter::new(pairs.routed_pair_nets, pairs.active_single_ended_nets);
+    let units = adapter.units(e)?;
+    covered_terminal::check(e, &units)?;
+    if units.len() < 2 {
+        return Err(Failure::new(
+            Status::Unroutable,
+            "grid survey requires multiple routing units",
+        ));
+    }
+    let limit = e.batch_max_expansions();
+    e.set_prefer_higher_g(true);
+    crate::search::sampled_connections::drill_grid::survey(e, &units, expanded, limit)
+}
+
 pub fn solve_with_adapter(
     tx: &mut Transaction<'_>,
     adapter: &mut dyn RouteUnitAdapter,

@@ -6233,6 +6233,77 @@ def test_native_refill_retains_outer_layer_only_mounting_holes(zoned_text_source
     assert {'--refill-zones', '--save-board'} <= set(checks[0]['child']['argv'])
 
 
+def test_dual_face_native_portfolio_preserves_budget_and_ordinary_route(
+        native_board, guarded_cli, tmp_path):
+    """A native measurement can spend one strategy's allowance after an ordinary miss."""
+    run, _ = guarded_cli
+    engine = _built_rust_engine(run)
+    board = pcbnew.LoadBoard(str(native_board))
+    for track in list(board.GetTracks()):
+        board.Remove(track)
+
+    # Carry a single fixed plane net on both sides. The long plated pad
+    # blocks a direct connection between the two existing signal pads.
+    plane = board.FindNet('OBSTACLE')
+    fp = pcbnew.FOOTPRINT(board)
+    fp.SetReference('J3')
+    fp.SetPosition(pcbnew.VECTOR2I(10_000_000, 10_000_000))
+    board.Add(fp)
+    pad = pcbnew.PAD(fp)
+    pad.SetNumber('1')
+    pad.SetPosition(fp.GetPosition())
+    pad.SetAttribute(pcbnew.PAD_ATTRIB_PTH)
+    pad.SetLayerSet(pcbnew.LSET.AllCuMask())
+    pad.SetShape(pcbnew.PAD_SHAPE_RECT)
+    pad.SetSize(pcbnew.VECTOR2I(1_000_000, 14_000_000))
+    pad.SetDrillSize(pcbnew.VECTOR2I(400_000, 400_000))
+    pad.SetNetCode(plane.GetNetCode())
+    fp.Add(pad)
+    for face in (pcbnew.F_Cu, pcbnew.B_Cu):
+        zone = pcbnew.ZONE(board)
+        zone.SetLayer(face)
+        zone.SetNet(plane)
+        zone.SetPadConnection(pcbnew.ZONE_CONNECTION_FULL)
+        _add_rect_outline(zone.Outline(), 7_000_000, 3_000_000, 13_000_000, 17_000_000)
+        board.Add(zone)
+    pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    assert pcbnew.SaveBoard(str(native_board), board)
+    original = native_board.read_bytes()
+    rules_path = tmp_path / 'rules.json'
+    rules_path.write_text(json.dumps(RULES))
+
+    attempts = []
+    for threads in (7, 8):
+        output = tmp_path / f'limited-{threads}.kicad_pcb'
+        proc = run([str(engine), 'route-native', str(native_board), str(output),
+                    '--rules', str(rules_path), '--threads', str(threads),
+                    '--max-expansions', '1'], check=False)
+        op = json.loads(proc.stdout)
+        assert proc.returncode == 4 and op['status'] == 'budget_exhausted', op.get('reason')
+        assert not op['publication']['published'] and not output.exists()
+        assert op['staging']['cleaned_up'] and native_board.read_bytes() == original
+        assert op['routing']['expanded_states'] <= 1
+        fallback = [p for p in op['phases'] if p['phase'] == 'measured_islands']
+        assert len(fallback) == (1 if threads == 8 else 0)
+        if fallback:
+            assert fallback[0]['status'] == 'failed'
+        attempts.append((op['request']['request_sha256'], op['routing']))
+    assert attempts[0] == attempts[1]
+
+    output = tmp_path / 'connected.kicad_pcb'
+    proc = run([str(engine), 'route-native', str(native_board), str(output),
+                '--rules', str(rules_path), '--threads', '8'])
+    op = json.loads(proc.stdout)
+    assert op['winning_arm'] and op['winning_arm'] != 'measured_islands'
+    assert not any(p['phase'] in ('measured_islands', 'measure_refilled_copper')
+                   for p in op['phases'])
+    assert op['publication']['published'] and output.exists()
+    assert native_board.read_bytes() == original
+    drc = bridge.native_violations(output, tmp_path / 'connected.json', refill_zones=True)
+    assert not drc['unconnected_items']
+    assert not [v for v in drc['violations'] if v['severity'] == 'error']
+
+
 def test_zoned_fallback_reuses_a_separate_source_check(zoned_text_source, guarded_cli, tmp_path):
     run, _ = guarded_cli
     engine = _built_rust_engine(run)

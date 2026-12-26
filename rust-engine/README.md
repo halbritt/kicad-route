@@ -209,6 +209,42 @@ or already loaded project, and any pad or via that may lose an unused
 annulus select the general board loader. Both modes use the original
 KiCad CLI DRC reports.
 
+On an unrouted two-layer board where every filled plane net occupies
+both copper faces, an eight-worker native run can reserve its last
+strategy for `measured_islands`. This replaces the `via_bias_2x` strategy
+on these inputs. The other seven strategies run first.
+Any complete plan keeps priority. If all seven miss, Rust can use the
+remaining strategy for a grid draft and a series of KiCad refills.
+Each strategy has its own expansion and work limits. All drafts within the
+last strategy share those limits and the operation's original deadline.
+
+This path requires unlocked, refillable, assigned zones, no input tracks
+or vias, and no footprint table. It accepts default options or explicit
+protection of existing copper. A net filter or other custom option keeps
+the ordinary portfolio. The draft needs at least two independent routing
+units and stops if it encounters a differential pair. An input that needs
+KiCad to reconstruct a chamfered pad skips intermediate measurement.
+The Rust solver for a saved JSON request keeps the ordinary portfolio.
+
+The draft connects signals through intervals of free space. Each turn
+requires overlapping exits and each via requires space on both layers.
+The graph proposes paths. The engine checks each track and via before
+insertion. After each refill the router identifies open connections by
+object ID and net. It can move generated branches to restore signals and
+stitch isolated plane regions. A lost signal, an ambiguous endpoint or a
+new thermal finding can stop that strategy. The operation report records
+unsuccessful attempts under `measured_islands`. A search miss retains the
+baseline solver's stopping condition.
+
+A draft with no opens still needs connectivity, copper preservation,
+thermal, pour and DRC checks. The router can remove a chain of dangling
+signal ends only after proving each newly exposed end has no other
+contact. It then refills and checks again. A proposed shorter signal
+join must pass a separate native check before replacing an accepted
+route. When saved fill contours differ only by collinear vertices,
+the writer also checks that a further native refill reproduces the
+graded candidate exactly.
+
 On a measured two-layer route, removing a whole dangling segment can
 disconnect a branch along it. When KiCad finds no opens or new errors,
 Rust can trim the loose end back to an interior junction. It requires two

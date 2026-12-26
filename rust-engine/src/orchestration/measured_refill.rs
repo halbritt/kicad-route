@@ -45,9 +45,15 @@ fn measured_faces(original: &Input) -> Option<BTreeMap<u32, BTreeSet<String>>> {
             .as_ref()
             .is_some_and(|o| !o.net_filters.is_empty()),
         &faces,
-        cfg!(feature = "refill-experiment"),
+        cfg!(feature = "refill-experiment") || crate::refill_search::eligible(original),
     )
     .then_some(faces)
+}
+
+fn islands(input: &Input, faces: &BTreeMap<u32, BTreeSet<String>>) -> bool {
+    crate::refill_search::eligible(input)
+        && !faces.is_empty()
+        && faces.values().all(|s| s.len() == 2)
 }
 
 // Both exporters already have the typed input before starting search.
@@ -57,18 +63,118 @@ pub(super) enum RefillMode {
     NoZones,
     Validate,
     Measure,
+    Islands,
 }
 
 impl RefillMode {
     pub(super) fn for_input(input: &Input) -> Self {
         if input.zones.is_empty() {
             Self::NoZones
-        } else if measured_faces(input).is_some() {
+        } else if let Some(faces) = measured_faces(input) {
+            if islands(input, &faces) {
+                return Self::Islands;
+            }
             Self::Measure
         } else {
             Self::Validate
         }
     }
+
+    pub(super) fn plan(self, threads: usize, files_available: bool) -> crate::PortfolioPlan {
+        if self == Self::Islands && threads >= crate::NUM_PORTFOLIO_ARMS && files_available {
+            crate::PortfolioPlan::ReserveIslands
+        } else {
+            crate::PortfolioPlan::Ordinary
+        }
+    }
+}
+
+// Resolve every end by its saved object ID. A name can occur in the
+// description of a different pad, footprint, zone or bracketed bus.
+fn gap_counts(
+    q: &Input,
+    draft: &Output,
+    report: &apply::DrcReport,
+    work: &mut u64,
+) -> Result<BTreeMap<u32, usize>, OpError> {
+    let mut counts = BTreeMap::new();
+    if report.unconnected_items.is_empty() {
+        return Ok(counts);
+    }
+    let n = q.pads.len()
+        + q.tracks.len()
+        + q.vias.len()
+        + q.graphics.len()
+        + q.zones.len()
+        + draft.added_tracks.len()
+        + draft.added_vias.len();
+    let gaps = report.unconnected_items.len();
+    if n + gaps > q.limits.max_search_entries {
+        return Err((
+            OperationStatus::AdmissionExceeded,
+            "gap index exceeds storage allowance".into(),
+        ));
+    }
+    let cost = (n + 3 * gaps) as u64 * (3 + u64::from((n + gaps).ilog2()));
+    if cost > q.limits.max_work.saturating_sub(*work) {
+        return Err((
+            OperationStatus::WorkExhausted,
+            "gap index exceeds work allowance".into(),
+        ));
+    }
+    *work += cost;
+    let invalid = || {
+        (
+            OperationStatus::NativeValidationFailed,
+            "cannot resolve a native copper gap".to_owned(),
+        )
+    };
+    let mut ids = BTreeMap::new();
+    for (id, net) in q
+        .pads
+        .iter()
+        .map(|p| (&p.id, p.net))
+        .chain(
+            q.tracks
+                .iter()
+                .chain(&draft.added_tracks)
+                .map(|t| (&t.id, t.net)),
+        )
+        .chain(
+            q.vias
+                .iter()
+                .chain(&draft.added_vias)
+                .map(|v| (&v.id, v.net)),
+        )
+        .chain(q.graphics.iter().map(|g| (&g.id, g.net)))
+        .chain(q.zones.iter().map(|z| (&z.id, z.net)))
+    {
+        if ids.insert(id.as_str(), net).is_some() {
+            return Err(invalid());
+        }
+    }
+    for entry in &report.unconnected_items {
+        let pair = entry["items"]
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(invalid)?;
+        let net = |v: &serde_json::Value| {
+            v["uuid"]
+                .as_str()
+                .and_then(|uid| ids.get(uid))
+                .copied()
+                .filter(|&n| n != 0)
+                .ok_or_else(invalid)
+        };
+        // Disjoint filled islands can share the same zone UUID. Each
+        // reported pair counts even if both IDs are equal.
+        let a = net(&pair[0])?;
+        if a != net(&pair[1])? {
+            return Err(invalid());
+        }
+        *counts.entry(a).or_insert(0) += 1;
+    }
+    Ok(counts)
 }
 
 pub(super) fn initial(
@@ -88,6 +194,12 @@ pub(super) fn initial(
     let Some(faces) = measured_faces(&original) else {
         return Ok(None);
     };
+    let mut survey = islands(&original, &faces).then(crate::refill_search::Planner::default);
+    let planes = original
+        .zones
+        .iter()
+        .map(|z| z.net)
+        .collect::<BTreeSet<_>>();
     let writer = apply::CopperWriter::new(&admitted.source_bytes, bytes);
     let source = &original.source_id;
     let project = prepare_drc_pro_bytes(admitted.project_bytes.as_deref())?;
@@ -143,6 +255,35 @@ pub(super) fn initial(
         check_cancel_or_deadline(deadline)?;
         let mut output = if let Some(proposal) = pending.take() {
             proposal
+        } else if let Some(planner) = survey.as_mut() {
+            let proposal = planner.propose(
+                request,
+                &planes,
+                route_control(deadline),
+                &mut states,
+                &mut work,
+            );
+            let next = match proposal {
+                Ok(v) => v,
+                Err(mut f) => {
+                    f.expanded_states = states;
+                    f.work_used = work;
+                    let why = (map_routing_status(f.status), f.reason.clone());
+                    let mut failed = Output::failure(source.clone(), f);
+                    failed.request_sha256 = crate::request_sha256(bytes);
+                    result.routing = Some(summarize_routing(&failed));
+                    return Err(why);
+                }
+            };
+            tracks = next.tracks;
+            vias = next.vias;
+            Output::failure(
+                source.clone(),
+                crate::model::Failure::new(
+                    Status::BudgetExhausted,
+                    "draft requires native validation",
+                ),
+            )
         } else {
             let mut engine =
                 crate::Engine::with_geometry(request, Some(route_control(deadline)), true)
@@ -216,24 +357,31 @@ pub(super) fn initial(
             .sum();
         let opens = report.unconnected_items.len();
         let mut counts = BTreeMap::<u32, usize>::new();
-        for n in &original.nets {
-            let marker = format!("[{}]", n.name);
-            let count = report
-                .unconnected_items
-                .iter()
-                .filter(|v| {
-                    v["items"].as_array().is_some_and(|items| {
-                        items.iter().any(|i| {
-                            i["description"]
-                                .as_str()
-                                .is_some_and(|d| d.contains(&marker))
+        if survey.is_none() {
+            for n in &original.nets {
+                let marker = format!("[{}]", n.name);
+                let count = report
+                    .unconnected_items
+                    .iter()
+                    .filter(|v| {
+                        v["items"].as_array().is_some_and(|items| {
+                            items.iter().any(|i| {
+                                i["description"]
+                                    .as_str()
+                                    .is_some_and(|d| d.contains(&marker))
+                            })
                         })
                     })
-                })
-                .count();
-            if count > 0 {
-                counts.insert(n.id, count);
+                    .count();
+                if count > 0 {
+                    counts.insert(n.id, count);
+                }
             }
+        } else {
+            let measured = gap_counts(&original, &output, &report, &mut work);
+            output.work_used = work;
+            result.routing = Some(summarize_routing(&output));
+            counts = measured?;
         }
         summary=format!("{opens} open connections, {errors} new DRC errors, {states} expansions, {work} work, repaired {selected:?}, residuals {counts:?}");
         result.phases.push(PhaseRecord {
@@ -243,6 +391,16 @@ pub(super) fn initial(
             detail: Some(summary.clone()),
             child: Some(child.clone()),
         });
+        if survey.is_some() {
+            let invalid = report.violations.iter().any(|v| {
+                introduced.contains_key(&apply::native_finding_key(v))
+                    && (v["severity"] != "warning"
+                        || !matches!(v["type"].as_str(), Some("track_dangling" | "via_dangling")))
+            });
+            if invalid || errors != 0 {
+                return Err((OperationStatus::NativeValidationFailed, summary));
+            }
+        }
         if states >= original.max_expansions
             || work >= original.limits.max_work
             || round == 16
@@ -274,7 +432,18 @@ pub(super) fn initial(
         request.graphics.extend(copper.teardrops);
         request.tracks.extend_from_slice(&tracks);
         request.vias.extend_from_slice(&vias);
-        request.source_id = sha256_hex(&filled);
+        if let Some(planner) = survey.as_mut() {
+            if opens == 0 {
+                planner.finish();
+            } else {
+                planner
+                    .observe(counts.clone(), &planes)
+                    .map_err(|f| (map_routing_status(f.status), f.reason))?;
+                continue;
+            }
+        } else {
+            request.source_id = sha256_hex(&filled);
+        }
         if opens == 0 && errors == 0 {
             let stubs = report
                 .violations
@@ -295,12 +464,29 @@ pub(super) fn initial(
                 work += inspected;
                 let changed =
                     dangling::clean_measured(&original, &output, &stubs, &mut tracks, &mut work);
+                if survey.is_some() && changed && request.graphics.len() == original.graphics.len()
+                {
+                    dangling::follow_removed_ends(
+                        &original,
+                        &output,
+                        &stubs,
+                        &protected,
+                        &mut tracks,
+                        &mut work,
+                    );
+                }
                 let before = vias.len();
                 vias.retain(|v| v.locked || !stubs.contains(v.id.as_str()));
                 if changed || vias.len() < before {
                     pending = Some(output);
                     continue;
                 }
+            }
+            if survey.is_some() && !introduced.is_empty() {
+                return Err((
+                    OperationStatus::NativeValidationFailed,
+                    "draft retained new native findings".into(),
+                ));
             }
             let proof_input = if result.export_backend.as_deref() == Some("rust") {
                 export::export_snapshot_from_bytes(
@@ -706,6 +892,90 @@ pub(super) fn initial(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_admitted_full_native_portfolio_can_defer_measurement() {
+        use crate::PortfolioPlan::{Ordinary, ReserveIslands};
+        for mode in [
+            RefillMode::NoZones,
+            RefillMode::Validate,
+            RefillMode::Measure,
+        ] {
+            assert_eq!(mode.plan(8, true), Ordinary);
+        }
+        assert_eq!(RefillMode::Islands.plan(7, true), Ordinary);
+        assert_eq!(RefillMode::Islands.plan(8, false), Ordinary);
+        assert_eq!(RefillMode::Islands.plan(8, true), ReserveIslands);
+    }
+
+    #[test]
+    fn native_gap_endpoints_are_physical_objects_on_the_same_net() {
+        let fixture = include_bytes!("../../tests/fixtures/multiterminal-native-two-nets.json");
+        let mut q: Input = serde_json::from_slice(fixture).unwrap();
+        let mut draft = Output::failure(
+            q.source_id.clone(),
+            crate::model::Failure::new(Status::Unroutable, "test draft"),
+        );
+        let mut added = q.tracks.remove(0);
+        added.net = 1;
+        let track = added.id.clone();
+        draft.added_tracks.push(added);
+        let (a, b) = (q.pads[0].id.clone(), q.pads[1].id.clone());
+        let report = |left: &str, right: &str| apply::DrcReport {
+            raw: serde_json::Value::Null,
+            violations: vec![],
+            unconnected_items: vec![serde_json::json!({"items": [
+                {"uuid":left,"description":"Pad [SECOND_SIGNAL]"},
+                {"uuid":right,"description":"Track [SECOND_SIGNAL]"}
+            ]})],
+        };
+        let mut work = 0;
+        let gap = report(&a, &track);
+        assert_eq!(
+            gap_counts(&q, &draft, &gap, &mut work).unwrap(),
+            BTreeMap::from([(1, 1)])
+        );
+        assert!(work > 0);
+        let ring = [[0, 0], [10, 0], [10, 10]];
+        q.zones.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"pour", "net":2, "outer":ring, "layers":["F.Cu"]
+            }))
+            .unwrap(),
+        );
+        let mut split = report("pour", "pour");
+        split
+            .unconnected_items
+            .extend(report("pour", "pour").unconnected_items);
+        assert_eq!(
+            gap_counts(&q, &draft, &split, &mut work).unwrap(),
+            BTreeMap::from([(2, 2)])
+        );
+        for bad in [report(&a, &b), report(&a, "unknown")] {
+            assert_eq!(
+                gap_counts(&q, &draft, &bad, &mut work).unwrap_err().0,
+                OperationStatus::NativeValidationFailed
+            );
+        }
+        let mut duplicate = draft.clone();
+        duplicate.added_tracks[0].id = a.clone();
+        assert_eq!(
+            gap_counts(&q, &duplicate, &gap, &mut work).unwrap_err().0,
+            OperationStatus::NativeValidationFailed
+        );
+        let spent = work;
+        q.limits.max_work = spent;
+        assert_eq!(
+            gap_counts(&q, &draft, &gap, &mut work).unwrap_err().0,
+            OperationStatus::WorkExhausted
+        );
+        assert_eq!(work, spent);
+        q.limits.max_search_entries = 0;
+        assert_eq!(
+            gap_counts(&q, &draft, &gap, &mut work).unwrap_err().0,
+            OperationStatus::AdmissionExceeded
+        );
+    }
 
     #[test]
     fn export_distinguishes_ordinary_fills_from_measured_routes() {

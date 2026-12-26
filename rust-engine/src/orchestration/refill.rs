@@ -140,6 +140,7 @@ pub(super) fn repair_with_threads(
                 &copper.thermal_contacts,
                 threads,
                 None,
+                crate::PortfolioPlan::Ordinary,
                 input_copper,
             )
             .output

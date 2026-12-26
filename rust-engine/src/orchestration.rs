@@ -2507,6 +2507,7 @@ fn summarize_routing(route_output: &crate::model::Output) -> RoutingSummary {
 
 struct NativeRouteStage<'a> {
     observer: Option<crate::BaselineObserver<'a>>,
+    plan: crate::PortfolioPlan,
     dir: &'a Path,
     measurement: Option<(
         &'a AdmittedInputs,
@@ -2522,8 +2523,98 @@ impl<'a, P: AsRef<Path> + ?Sized> From<&'a P> for NativeRouteStage<'a> {
         Self {
             dir: dir.as_ref(),
             observer: None,
+            plan: crate::PortfolioPlan::Ordinary,
             measurement: None,
         }
+    }
+}
+
+impl NativeRouteStage<'_> {
+    fn solve(
+        self,
+        request: &[u8],
+        deadline: Instant,
+        threads: usize,
+        result: &mut OperationResult,
+    ) -> Result<crate::PortfolioOutcome, (OperationStatus, String)> {
+        use crate::PortfolioPlan::{Ordinary, ReserveIslands};
+        use measured_refill::Measured;
+        let route = |plan| {
+            crate::solve_observed(
+                request,
+                Some(route_control(deadline)),
+                threads,
+                self.observer,
+                plan,
+            )
+        };
+        let Some((admitted, python, limit, lease, evidence)) = self.measurement else {
+            return Ok(route(Ordinary));
+        };
+        if admitted.footprint_table.is_some() {
+            return Ok(route(Ordinary));
+        }
+
+        // This last slot cannot outrank a completed ordinary arm. Respect
+        // admission, cancellation and timeouts even if no route completed.
+        let previous = if self.plan == ReserveIslands {
+            let outcome = route(self.plan);
+            if !matches!(
+                outcome.output.status,
+                Status::Unroutable | Status::BudgetExhausted | Status::WorkExhausted
+            ) {
+                return Ok(outcome);
+            }
+            check_cancel_or_deadline(deadline)?;
+            result.threads_used = outcome.threads_used;
+            Some(outcome)
+        } else {
+            None
+        };
+        let start = Instant::now();
+        let attempt = measured_refill::initial(
+            request, self.dir, admitted, python, deadline, limit, lease, evidence, result,
+        );
+        let failure = match attempt {
+            Ok(Some(Measured::Connected(output))) => {
+                return Ok(crate::PortfolioOutcome {
+                    output,
+                    threads_used: if previous.is_some() { threads } else { 1 },
+                    winning_arm: previous.is_some().then(|| "measured_islands".into()),
+                    alternates: vec![],
+                });
+            }
+            Ok(Some(Measured::Disconnected(why))) => (OperationStatus::BudgetExhausted, why),
+            Ok(None) => return Ok(previous.unwrap_or_else(|| route(Ordinary))),
+            Err(failure) => failure,
+        };
+        // Keep the public portfolio's baseline stopping condition when
+        // the final search misses. Record the separate search cost too.
+        if let Some(outcome) = previous {
+            let (states, work) = result
+                .routing
+                .as_ref()
+                .map_or((0, 0), |r| (r.expanded_states, r.work_used));
+            push_failed_phase(
+                result,
+                "measured_islands",
+                start.elapsed(),
+                format!(
+                    "{:?}, {states} expansions, {work} work, {}",
+                    failure.0, failure.1
+                ),
+                None,
+            );
+            if matches!(
+                failure.0,
+                OperationStatus::Unroutable
+                    | OperationStatus::BudgetExhausted
+                    | OperationStatus::WorkExhausted
+            ) {
+                return Ok(outcome);
+            }
+        }
+        Err(failure)
     }
 }
 
@@ -2544,65 +2635,25 @@ fn phase_rust_route_with_hook<'a>(
     ),
     (OperationStatus, String),
 > {
-    let NativeRouteStage {
-        dir: staging_dir,
-        measurement: measure,
-        observer,
-    } = stage.into();
+    let stage = stage.into();
+    let staging_dir = stage.dir;
     if let Err(err) = check_cancel_or_deadline(deadline) {
         push_failed_phase(result, "rust_route", Duration::ZERO, err.1.clone(), None);
         return Err(err);
     }
     let t_route = Instant::now();
-    let measured = match measure {
-        Some((admitted, python, limit, lease, evidence)) if admitted.footprint_table.is_none() => {
-            measured_refill::initial(
-                request_bytes,
-                staging_dir,
-                admitted,
-                python,
-                deadline,
-                limit,
-                lease,
-                evidence,
-                result,
-            )?
-        }
-        _ => None,
-    };
-    let outcome = match measured {
-        Some(measured_refill::Measured::Disconnected(detail)) => {
-            push_failed_phase(
-                result,
-                "rust_route",
-                t_route.elapsed(),
-                detail.clone(),
-                None,
-            );
-            return Err((OperationStatus::BudgetExhausted, detail));
-        }
-        Some(measured_refill::Measured::Connected(output)) => crate::PortfolioOutcome {
-            output,
-            threads_used: 1,
-            winning_arm: None,
-            alternates: vec![],
-        },
-        None => match catch_unwind(AssertUnwindSafe(|| {
-            crate::solve_observed(
-                request_bytes,
-                Some(route_control(deadline)),
-                threads,
-                observer,
-            )
-        })) {
-            Ok(out) => out,
-            Err(_) => {
-                let msg = "routing executor panicked; edits discarded".to_owned();
-                push_failed_phase(result, "rust_route", t_route.elapsed(), msg.clone(), None);
-                return Err((OperationStatus::InternalError, msg));
-            }
-        },
-    };
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        stage.solve(request_bytes, deadline, threads, result)
+    }))
+    .unwrap_or_else(|_| {
+        Err((
+            OperationStatus::InternalError,
+            "routing executor panicked, edits discarded".to_owned(),
+        ))
+    })
+    .inspect_err(|(_, why)| {
+        push_failed_phase(result, "rust_route", t_route.elapsed(), why.clone(), None)
+    })?;
     result.threads_used = outcome.threads_used;
     result.winning_arm = outcome.winning_arm;
     let route_output = outcome.output;
@@ -4424,6 +4475,7 @@ fn run_rust_apply_validate<'scope>(
     let mut early_drc = None;
     let mut request_refill = has_copper_zones && prior_board.is_none();
     let mut check_migration = needs_refill && config.routing_options.net_filters.is_empty();
+    let mut regrade: Option<outer_pads::Regrade> = None;
     let mut convert_draft = prior_board.is_some();
     let mut attempt = 0usize;
     loop {
@@ -4491,6 +4543,9 @@ fn run_rust_apply_validate<'scope>(
                 )
         });
         let mut detail = prior.as_ref().map(|c| c.detail.to_owned());
+        if let Some(check) = regrade {
+            detail = Some(check.detail().into());
+        }
         let checked = match prior.map(|c| c.result).transpose() {
             Ok(Some(mut check)) => {
                 if let Some(saved) = check.reference.take() {
@@ -4764,6 +4819,21 @@ fn run_rust_apply_validate<'scope>(
             }
         } else {
             applied.bytes.clone()
+        };
+        let mut next_check = match regrade {
+            Some(check) => match check.check(&applied.bytes, &saved_candidate_bytes) {
+                Ok(next) => next,
+                Err(msg) => {
+                    return fail(
+                        result,
+                        t_apply,
+                        OperationStatus::NativeValidationFailed,
+                        msg.into(),
+                        Some(after_child),
+                    )
+                }
+            },
+            None => None,
         };
         if needs_refill {
             if let Some(sel_names) = selected_names.as_ref() {
@@ -5140,6 +5210,26 @@ fn run_rust_apply_validate<'scope>(
             detail,
             child: Some(after_child),
         });
+        if regrade.is_none()
+            && has_copper_zones
+            && !has_teardrops
+            && parsed_input.layers.len() == 2
+            && !parsed_input.holes.is_empty()
+            && selected_names.is_none()
+            && outer_pads::migrating_route_order(&admitted.source_bytes, &saved_candidate_bytes)
+        {
+            next_check = Some(outer_pads::Regrade::NetOrder);
+        }
+        if next_check.is_some() {
+            // Use the last graded save unchanged. No early DRC, repair or
+            // new search is eligible for this independent validation pass.
+            regrade = next_check;
+            applied.bytes = saved_candidate_bytes;
+            request_refill = false;
+            check_migration = false;
+            attempt += 1;
+            continue;
+        }
         return finish(saved_candidate_bytes, before_ref, result);
     }
 }
@@ -5564,6 +5654,9 @@ fn execute_staged_phases(
             && admitted.dru_bytes.is_none()
             && admitted.footprint_table.is_none()
             && published_table.is_none();
+        let plan = refill_mode.plan(config.threads, admitted.footprint_table.is_none());
+        let measure =
+            refill_mode == RefillMode::Measure || plan == crate::PortfolioPlan::ReserveIslands;
         let outcome = phase_rust_route_with_hook(
             &request_bytes,
             &req_sha,
@@ -5571,7 +5664,8 @@ fn execute_staged_phases(
             NativeRouteStage {
                 observer: eligible.then_some(&start as crate::BaselineObserver<'_>),
                 dir: staging_dir,
-                measurement: (refill_mode == RefillMode::Measure).then_some((
+                plan,
+                measurement: measure.then_some((
                     admitted,
                     &config.python,
                     config.max_child_output_bytes,

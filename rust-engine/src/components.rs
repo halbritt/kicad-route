@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 mod contacts;
 mod shared;
+pub(crate) mod sweep;
 use contacts::{Contacts, Properties};
 pub(crate) use shared::Partitions;
 
