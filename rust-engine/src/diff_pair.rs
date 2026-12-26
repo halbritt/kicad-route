@@ -239,6 +239,31 @@ fn classify_pair_name(name: &str) -> Option<(String, PairConv, PairRole)> {
     None
 }
 
+/// Keep complementary signals out of single-ended post-refill cleanup.
+/// Matching names warrant preserving the accepted geometry even if the
+/// request did not ask for coupled routing or active length matching.
+pub(crate) fn protect_named_pairs(
+    engine: &Engine,
+    fixed: &mut BTreeSet<u32>,
+) -> Result<(), Failure> {
+    let nets = &engine.input.nets;
+    let work = engine.work();
+    work.search_storage(nets.len().saturating_mul(2).saturating_add(fixed.len()))?;
+    let cost = 2 + u64::from(nets.len().max(1).ilog2());
+    let mut names = BTreeSet::new();
+    for n in nets.iter().filter(|n| n.id != 0) {
+        work.charge_each(cost + n.name.len() as u64)?;
+        names.insert(n.name.as_str());
+    }
+    for n in nets.iter().filter(|n| n.id != 0) {
+        work.charge_each(2 * cost + n.name.len() as u64)?;
+        if match_dp_suffix(&n.name).is_some_and(|(other, _)| names.contains(other.as_str())) {
+            fixed.insert(n.id);
+        }
+    }
+    Ok(())
+}
+
 /// KiCad `DRC_ENGINE::MatchDpSuffix`: scans from the end skipping ASCII digits and `'_'`,
 /// then matches `'+'`/`'-'`/`'P'`/`'N'` and returns `(complement_net_name, dru_base_stem)`.
 fn match_dp_suffix(name: &str) -> Option<(String, String)> {

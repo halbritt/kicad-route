@@ -6601,15 +6601,13 @@ def test_route_native_nets_partial_connectivity_under_rust_bridge(native_board, 
     assert board.GetConnectivity().GetUnconnectedCount(False) == 0
 
 
-def test_measured_report_requires_the_same_publication_name(guarded_cli, tmp_path):
+def _plane_lanes(*, dual=False):
     from tests.e2e_rust_router.kicad_verify import BoardBuilder
 
-    run, _ = guarded_cli
-    engine = _built_rust_engine(run)
     b = BoardBuilder(copper_layers=2, seed=9246)
     b.set_rect_outline(0, 0, 30_000_000, 20_000_000)
     for i, (net, layers) in enumerate((('GND', [pcbnew.F_Cu, pcbnew.B_Cu]),
-                                        ('VDD', [pcbnew.F_Cu]))):
+                                        ('VDD', [pcbnew.F_Cu, pcbnew.B_Cu] if dual else [pcbnew.F_Cu]))):
         y = 5_000_000 + i * 10_000_000
         for j, x in enumerate((5_000_000, 25_000_000)):
             fp = b.add_footprint(f'J{i * 2 + j + 1}', (x, y))
@@ -6619,6 +6617,40 @@ def test_measured_report_requires_the_same_publication_name(guarded_cli, tmp_pat
             (1_000_000, -3_000_000), (29_000_000, -3_000_000),
             (29_000_000, 3_000_000), (1_000_000, 3_000_000))],
             pad_connection=pcbnew.ZONE_CONNECTION_FULL)
+    return b
+
+
+@pytest.mark.parametrize('dual', [False, True])
+def test_join_cleanup_uses_the_completed_measured_route(guarded_cli, tmp_path, dual):
+    run, _ = guarded_cli
+    b = _plane_lanes(dual=dual)
+    for i, at in enumerate(((4_000_000, 9_250_000), (25_000_000, 10_750_000))):
+        fp = b.add_footprint(f'P{i + 1}', at)
+        b.add_pad(fp, '1', 'SIGNAL', at)
+    source = b.save(tmp_path / 'source').pcb_path
+    original = source.read_bytes()
+    destination = tmp_path / source.name
+    res = run([str(_built_rust_engine(run)), 'route-native', str(source), str(destination),
+               '--threads', '2'], check=False)
+    op = json.loads(res.stdout)
+    assert res.returncode == 0 and op['publication']['published'], op
+    assert op['routing']['added_track_count'] >= 2
+    phases = [p['phase'] for p in op['phases']]
+    if dual:
+        assert 'measure_refilled_copper' not in phases
+        assert 'rust_shorten' not in phases
+    else:
+        assert op.get('winning_arm') is None
+        assert phases.index('measure_refilled_copper') < phases.index('native_apply_validate')
+        assert phases.index('native_apply_validate') < phases.index('rust_shorten')
+    assert source.read_bytes() == original
+    assert not run_native_drc(destination, refill_zones=True).unconnected_items
+
+
+def test_measured_report_requires_the_same_publication_name(guarded_cli, tmp_path):
+    run, _ = guarded_cli
+    engine = _built_rust_engine(run)
+    b = _plane_lanes()
     source = b.save(tmp_path / 'source').pcb_path
     original = source.read_bytes()
     for name in (source.name, 'renamed.kicad_pcb'):

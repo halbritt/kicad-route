@@ -254,6 +254,13 @@ route. When saved fill contours differ only by collinear vertices,
 the writer also checks that a further native refill reproduces the
 graded candidate exactly.
 
+Optional join cleanup on two layers requires a completed measured route.
+A board with both single-face and two-face planes can use a standalone
+measurement without a portfolio winner. It gets the same cleanup as
+`measured_islands`. The pass keeps both members of complementary net
+names fixed, even when the request did not specify differential routing.
+This preserves their accepted paths without certifying impedance or skew.
+
 On a measured two-layer route, removing a whole dangling segment can
 disconnect a branch along it. When KiCad finds no opens or new errors,
 Rust can trim the loose end back to an interior junction. It requires two

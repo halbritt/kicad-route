@@ -72,6 +72,7 @@ fn rewrite(e: &mut Engine, plan: &Output) -> Result<(Vec<Track>, Vec<Via>), Fail
             fixed.extend([pair.pos_net, pair.neg_net]);
         }
         let vias = if e.layer_count() == 2 {
+            diff_pair::protect_named_pairs(e, &mut fixed)?;
             landings::tighten(e, fixed, &original, &plan.added_vias)?
         } else {
             corners::after_refill(e, fixed)?;
@@ -179,6 +180,7 @@ fn same_internal_fill(
 
 pub(super) fn after_validation(
     writer: &apply::CopperWriter<'_>,
+    measured_route: bool,
     saved: Vec<u8>,
     plan: &mut Output,
     deadline: Instant,
@@ -186,9 +188,7 @@ pub(super) fn after_validation(
     validate: impl FnOnce(&mut Output, &[u8], Instant, &mut OperationResult) -> Result<Vec<u8>, Error>,
 ) -> Result<Vec<u8>, Error> {
     let q = writer.request().map_err(format_error_to_op_status)?;
-    if (q.layers.len() == 2 && result.winning_arm.as_deref() != Some("measured_islands"))
-        || !eligible(q, plan)
-    {
+    if (q.layers.len() == 2 && !measured_route) || !eligible(q, plan) {
         return Ok(saved);
     }
     check_cancel_or_deadline(deadline)?;
@@ -371,6 +371,43 @@ mod tests {
         assert_eq!(trial.added_tracks.len(), 2);
         assert_eq!(trial.request_sha256, first.request_sha256);
         assert_eq!(trial.expanded_states, first.expanded_states);
+    }
+
+    #[test]
+    fn measured_shortcuts_keep_complementary_signals_fixed() {
+        let (mut q, first) = board();
+        q.layers = vec!["F.Cu".into(), "B.Cu".into()];
+        let zone = &mut q.zones[0];
+        zone.layers.clone_from(&q.layers);
+        for (layer, face) in q.layers.iter().zip(&mut zone.layer_fills) {
+            face.layer.clone_from(layer);
+            face.polygons[0].outer = vec![[65, 65], [75, 65], [75, 75], [65, 75]];
+        }
+        let fill = measured(&q);
+        let mut positive = first.clone();
+        q.nets[0].name = "/bus/D+".into();
+        q.nets.push(crate::model::Net {
+            id: 3,
+            name: "/other/D-".into(),
+        });
+        assert!(propose(&q, &fill, &mut positive, limit())
+            .unwrap()
+            .is_some());
+
+        for (a, b) in [
+            ("/bus/D+", "/bus/D-"),
+            ("RX_N_2", "RX_P_2"),
+            ("CLKP", "CLKN"),
+        ] {
+            q.nets[0].name = a.into();
+            q.nets[2].name = b.into();
+            let mut plan = first.clone();
+            assert!(propose(&q, &fill, &mut plan, limit()).unwrap().is_none());
+            assert_eq!(plan.added_tracks, first.added_tracks);
+            assert_eq!(plan.added_vias, first.added_vias);
+            assert_eq!(plan.expanded_states, first.expanded_states);
+            assert!(plan.work_used > first.work_used);
+        }
     }
 
     #[test]

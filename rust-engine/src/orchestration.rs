@@ -2577,6 +2577,7 @@ impl NativeRouteStage<'_> {
         );
         let failure = match attempt {
             Ok(Some(Measured::Connected(output))) => {
+                evidence.measured_route = true;
                 return Ok(crate::PortfolioOutcome {
                     output,
                     threads_used: if previous.is_some() { threads } else { 1 },
@@ -3405,6 +3406,9 @@ struct SavedBeforeDrc {
 struct ValidationEvidence {
     reference: Option<SavedBeforeDrc>,
     checked: Option<early_drc::Checked>,
+    // A standalone measurement has no portfolio winner. This describes
+    // the accepted plan, independently of whether its DRC can be reused.
+    measured_route: bool,
     apply_started: Option<Instant>,
 }
 
@@ -5638,6 +5642,7 @@ fn execute_staged_phases(
         let mut evidence = ValidationEvidence {
             reference: saved_before_drc,
             checked: None,
+            measured_route: false,
             apply_started: None,
         };
         // Phase 4: rust_route
@@ -5818,6 +5823,7 @@ fn execute_phase5_and_publish<'scope>(
         )?;
         shorten::after_validation(
             &writer,
+            evidence.measured_route,
             saved,
             route_output,
             deadline,
