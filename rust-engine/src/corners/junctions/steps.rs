@@ -49,7 +49,8 @@ pub(super) fn shorten(
     fixed: &BTreeSet<u32>,
     via_nets: &BTreeSet<u32>,
     faces: &Boundaries,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
+    let mut changed = false;
     let stop = e.work.used() + e.work.remaining() / 4;
     for (&net, pins) in pads {
         if e.work.used() >= stop {
@@ -75,12 +76,12 @@ pub(super) fn shorten(
             .transaction(|tx| apply(tx.engine, net, edit))
             .map_err(Failure::from);
         match result {
-            Ok(()) => (),
+            Ok(()) => changed = true,
             Err(err) if err.status == Status::Unroutable => (),
             Err(err) => return Err(err),
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn other(ids: &[usize], i: usize) -> Option<usize> {

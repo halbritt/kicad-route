@@ -376,8 +376,7 @@ fn an_interior_tap_or_new_sharp_angle_keeps_the_original_tracks() {
     }
 }
 
-#[test]
-fn interlayer_pours_keep_the_first_pass_channels_for_stitching() {
+fn interlayer_input() -> Input {
     let mut board = input();
     board.layers = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
         .map(str::to_owned)
@@ -393,6 +392,12 @@ fn interlayer_pours_keep_the_first_pass_channels_for_stitching() {
         }))
         .unwrap(),
     );
+    board
+}
+
+#[test]
+fn interlayer_pours_keep_the_first_pass_channels_for_stitching() {
+    let board = interlayer_input();
     let mut e = Engine::new(board).unwrap();
     assert!(e.has_multilayer_refill);
     e.operation(|tx| {
@@ -409,6 +414,98 @@ fn interlayer_pours_keep_the_first_pass_channels_for_stitching() {
         Ok(())
     })
     .unwrap();
+}
+
+fn adjacent_joins(depth: usize, journal: usize) -> Engine {
+    let mut board = interlayer_input();
+    board.limits.max_depth = depth;
+    board.limits.max_journal_entries = journal;
+    board.pads[0].at = [15, 10];
+    let mut e = Engine::new(board).unwrap();
+    e.operation(|tx| {
+        tx.engine.insert_edges(
+            1,
+            vec![
+                track([15, 10], [20, 10]),
+                track([20, 10], [20, 50]),
+                track([20, 50], C),
+                track(D, C),
+            ],
+        )
+    })
+    .unwrap();
+    e
+}
+
+#[test]
+fn shared_leg_allows_a_second_shortcut_after_refill() {
+    let mut e = adjacent_joins(8, 50);
+    e.operation(|tx| {
+        let e = &mut *tx.engine;
+        let before = tracks(e);
+        super::super::tighten(e, BTreeSet::new())?;
+        assert_eq!(tracks(e), before);
+        super::super::after_refill(e, BTreeSet::new())?;
+        let after = tracks(e);
+        assert_eq!(after.len(), 4);
+        assert!(after.iter().any(|t| far(t, [15, 10]) == Some([20, 15])));
+        assert!(
+            after.iter().any(|t| far(t, [20, 20]) == Some(C)),
+            "{after:?}"
+        );
+        assert!(after.iter().any(|t| far(t, C) == Some(D)));
+        assert_eq!(e.components(1)?.len(), 1);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn second_sweep_exhaustion_restores_the_limit_and_first_edits() {
+    let mut e = adjacent_joins(8, 50);
+    e.operation(|tx| {
+        let e = &mut *tx.engine;
+        let pads = BTreeMap::from([(1, vec![0, 1, 2])]);
+        let empty = BTreeSet::new();
+        let edges = Boundaries::build(e)?;
+        let original = tracks(e);
+        assert!(sweep(e, &pads, &empty, &empty, Some(&edges))?);
+        let first = tracks(e);
+        assert_ne!(first, original);
+        let start = e.work_used();
+        let limit = start + 256;
+        let full = e.limits().max_work;
+        e.work.set_max_work(limit);
+        revisit(e, &pads, &empty, &empty, &edges)?;
+        assert_eq!(e.limits().max_work, limit);
+        assert!(e.work_used() > start && e.work_used() <= start + 32);
+        assert_eq!(tracks(e), first);
+        e.work.set_max_work(full);
+        revisit(e, &pads, &empty, &empty, &edges)?;
+        assert_eq!(e.limits().max_work, full);
+        assert_ne!(tracks(e), first);
+        assert_eq!(e.components(1)?.len(), 1);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn secondary_edits_keep_the_first_sweep_under_transaction_limits() {
+    for (depth, journal) in [(2, 50), (8, 6)] {
+        let mut e = adjacent_joins(depth, journal);
+        e.operation(|tx| {
+            let e = &mut *tx.engine;
+            super::super::after_refill(e, BTreeSet::new())?;
+            let kept = tracks(e);
+            assert_eq!(kept.len(), 4);
+            assert!(kept.iter().any(|t| far(t, [15, 10]) == Some([20, 15])));
+            assert!(kept.iter().any(|t| far(t, [20, 50]) == Some(C)));
+            assert_eq!(e.components(1)?.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 #[test]

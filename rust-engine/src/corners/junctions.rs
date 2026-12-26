@@ -31,6 +31,56 @@ pub(super) fn shorten(
     // Partial cuts are optional. Stop probing while most work is
     // still available for subsequent cleanup and verification.
     let boundaries = deferred.then(|| Boundaries::build(engine)).transpose()?;
+    let changed = sweep(engine, pads, fixed, via_nets, boundaries.as_ref())?;
+    if let Some(edges) = boundaries.as_ref().filter(|_| changed) {
+        revisit(engine, pads, fixed, via_nets, edges)?;
+    }
+    Ok(())
+}
+
+// A bend can share a leg with one already cut. Rebuild the candidate
+// joins once from the edited tracks, keeping the same plane boundaries.
+// A short optional work slice must not erase the first set of edits.
+fn revisit(
+    engine: &mut Engine,
+    pads: &BTreeMap<u32, Vec<usize>>,
+    fixed: &BTreeSet<u32>,
+    via_nets: &BTreeSet<u32>,
+    edges: &Boundaries,
+) -> Result<(), Failure> {
+    let limit = engine.limits().max_work;
+    let allowance = engine.work.remaining() / 8;
+    if allowance == 0 {
+        return Ok(());
+    }
+    engine.work.set_max_work(engine.work.used() + allowance);
+    let result = engine.transaction(|tx| sweep(tx.engine, pads, fixed, via_nets, Some(edges)));
+    engine.work.set_max_work(limit);
+    match result.map_err(Failure::from) {
+        Ok(_) => Ok(()),
+        // The second transaction has rolled back. It needs an extra
+        // frame and journal space beyond the first sweep. Neither is
+        // required to keep that sweep. Always propagate cancellation.
+        Err(err)
+            if matches!(
+                err.status,
+                Status::WorkExhausted | Status::JournalExhausted | Status::NestingExhausted
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn sweep(
+    engine: &mut Engine,
+    pads: &BTreeMap<u32, Vec<usize>>,
+    fixed: &BTreeSet<u32>,
+    via_nets: &BTreeSet<u32>,
+    boundaries: Option<&Boundaries>,
+) -> Result<bool, Failure> {
+    let mut changed = false;
     let stop = engine.work.used() + engine.work.remaining() / 8;
     for (&net, pins) in pads {
         if net == 0
@@ -41,22 +91,22 @@ pub(super) fn shorten(
             continue;
         }
         engine.work.charge(1)?;
-        let Some(edit) = plan(engine, net, pins, stop, boundaries.as_ref())? else {
+        let Some(edit) = plan(engine, net, pins, stop, boundaries)? else {
             continue;
         };
         let attempt = engine.transaction(|tx| apply(tx.engine, net, edit));
-        if let Err(err) = attempt.map_err(Failure::from) {
-            if err.status != Status::Unroutable {
-                return Err(err);
-            }
+        match attempt.map_err(Failure::from) {
+            Ok(()) => changed = true,
+            Err(err) if err.status == Status::Unroutable => (),
+            Err(err) => return Err(err),
         }
     }
     // A diagonal across two bends can change an outer pour. Only try
     // this with the reference checks of the multilayer post-refill pass.
-    if let Some(edges) = &boundaries {
-        steps::shorten(engine, pads, fixed, via_nets, edges)?;
+    if let Some(edges) = boundaries {
+        changed |= steps::shorten(engine, pads, fixed, via_nets, edges)?;
     }
-    Ok(())
+    Ok(changed)
 }
 
 struct Edit {

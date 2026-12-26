@@ -45,6 +45,13 @@ the diagonal against the adjacent inner pour boundaries. Any tap, pad or
 via touching the changed region blocks the cut. KiCad refills and checks
 the candidate again before publication.
 
+Two bends can share a segment, so a first cut can leave a second
+opportunity. After a successful multilayer edit the router checks the
+updated joins once more against the same inner plane boundaries. This
+second sweep can spend at most one eighth of the remaining work. Running
+out of that allowance, journal space or transaction depth rolls back the
+second sweep. The first edits still need to pass native validation.
+
 If a full shortcut fails everywhere on a net with generated vias, the router
 can trim one right angle while keeping both approaches. It starts at the
 corner with the most room and halves the cut if needed. The new link and
