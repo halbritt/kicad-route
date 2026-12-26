@@ -1,4 +1,6 @@
 mod bank_seed;
+#[cfg(test)]
+mod inventory_tests;
 mod sample_tree;
 pub(crate) mod sampled_connections;
 pub(crate) mod sampling;
@@ -50,6 +52,39 @@ use contact_bound::TargetBounds;
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
+
+// Both two-layer fill estimators must account for existing layer changes
+// before choosing a new stitch. BoardModel has moved the input vias into
+// CopperStore by this point. Keep the per-net index for generated vias.
+fn existing_plane_contacts(
+    engine: &Engine,
+    net: u32,
+) -> Result<impl Iterator<Item = Point> + '_, Failure> {
+    engine
+        .work
+        .charge(engine.copper.input_vias().len() as u64)?;
+    Ok(engine
+        .copper
+        .input_vias()
+        .iter()
+        .filter(move |v| v.net == net)
+        .map(|v| v.at)
+        .chain(
+            engine
+                .copper
+                .net_generated_vias(net)
+                .into_iter()
+                .map(|v| v.at),
+        )
+        .chain(
+            engine
+                .input
+                .pads
+                .iter()
+                .filter(move |p| p.net == net && p.drill.is_some() && p.layers.len() > 1)
+                .map(|p| p.copper_center()),
+        ))
+}
 
 fn add_search_cost(left: u64, right: u64) -> Result<u64, Failure> {
     left.checked_add(right).ok_or_else(|| {

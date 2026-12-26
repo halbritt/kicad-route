@@ -177,28 +177,7 @@ pub(super) fn stitch(
                 }
             }
         }
-        let existing = engine
-            .input
-            .vias
-            .iter()
-            .filter(|v| v.net == net)
-            .map(|v| v.at)
-            .chain(
-                engine
-                    .copper
-                    .net_generated_vias(net)
-                    .into_iter()
-                    .map(|v| v.at),
-            )
-            .chain(
-                engine
-                    .input
-                    .pads
-                    .iter()
-                    .filter(|p| p.net == net && p.drill.is_some() && p.layers.len() > 1)
-                    .map(|p| p.copper_center()),
-            );
-        for p in existing {
+        for p in super::super::existing_plane_contacts(engine, net)? {
             let x = ix(p[0] + pitch / 2, 0);
             let y = ix(p[1] + pitch / 2, 1);
             let i = y * nx + x;
@@ -302,4 +281,9 @@ pub(super) fn stitch(
         }
     }
     Ok(())
+}
+
+#[test]
+fn existing_stitch_prevents_a_second_via_across_the_same_filled_regions() {
+    crate::search::inventory_tests::check_stitch(stitch);
 }

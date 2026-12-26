@@ -471,13 +471,13 @@ pub(crate) fn seed(
     let layer_count = e.layer_count();
     let two_layer = layer_count == 2;
     if e.measured_repair.is_some()
-        || (!two_layer && (!e.input.tracks.is_empty() || !e.input.vias.is_empty()))
+        || (!two_layer && (!e.copper.input().is_empty() || !e.copper.input_vias().is_empty()))
     {
         return Ok(());
     }
     // Existing two-layer copper belongs to the input trees. The multilayer
     // second pass uses the first pass's tracks to identify a plane repair.
-    let repair = !two_layer && e.copper.tracks().next().is_some();
+    let repair = !two_layer && e.copper.generated().next().is_some();
 
     let mut points = BTreeMap::<u32, Vec<Point>>::new();
     let mut ids = BTreeSet::new();

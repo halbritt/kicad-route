@@ -359,3 +359,48 @@ fn sampled_joins_stop_at_gaps_between_panels() {
         .generated()
         .all(|t| t.start[1] >= 2_500_000 && t.end[1] >= 2_500_000));
 }
+
+#[test]
+fn imported_grid_copper_cannot_trigger_a_multilayer_repair_pass() {
+    let mut board = layout();
+    board.tracks.push(crate::model::Track {
+        id: "00000000-0000-4000-8000-000000000009".into(),
+        net: 1,
+        start: [900_000, 3_500_000],
+        end: [5_100_000, 3_500_000],
+        width_nm: 100_000,
+        locked: true,
+        layer: "F.Cu".into(),
+    });
+    let mut e = Engine::new(board).unwrap();
+    let mut count = 50;
+    e.transaction(|tx| seed(tx.engine, &[unit(1), unit(2)], &mut count, 10_000))
+        .unwrap();
+    assert_eq!(count, 50);
+    assert_eq!(e.components(2).unwrap().len(), 2);
+    assert_eq!(e.copper.input().len(), 1);
+    assert_eq!(e.copper.generated().count(), 0);
+}
+
+#[test]
+fn imported_grid_via_precludes_the_multilayer_seed() {
+    let mut board = layout();
+    board.vias.push(crate::model::Via {
+        id: "00000000-0000-4000-8000-000000000009".into(),
+        net: 1,
+        at: [3_100_000, 2_600_000],
+        diameter_nm: 300_000,
+        drill_nm: 150_000,
+        start_layer: "F.Cu".into(),
+        end_layer: "B.Cu".into(),
+        kind: crate::model::ViaKind::Through,
+        locked: true,
+    });
+    let mut e = Engine::new(board).unwrap();
+    let mut count = 0;
+    e.transaction(|tx| seed(tx.engine, &[unit(1), unit(2)], &mut count, 10_000))
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(e.copper.input_vias().len(), 1);
+    assert_eq!(e.copper.generated().count(), 0);
+}

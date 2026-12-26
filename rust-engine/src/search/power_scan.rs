@@ -204,7 +204,10 @@ fn field(
             crate::geometry::track_near_pad(q, q, width, clr, p, true)
         })?;
     }
-    for t in e.input.tracks.iter().chain(e.copper.generated()) {
+    // Imported and provisional copper need the same half-step margin.
+    e.work
+        .charge((e.copper.input().len() + e.copper.input_vias().len()) as u64)?;
+    for t in e.copper.tracks() {
         if t.net != net && t.layer == lname {
             capsule(
                 &mut g,
@@ -217,7 +220,7 @@ fn field(
             )?;
         }
     }
-    for v in e.input.vias.iter().chain(e.copper.generated_vias()) {
+    for v in e.copper.vias() {
         if v.net != net && Copper::Via(v).layer_mask(e.all_layers_slice()) & (1 << l) != 0 {
             capsule(
                 &mut g,
@@ -679,4 +682,54 @@ pub(crate) fn solve(e: &mut Engine, net: u32, exp: &mut u64, limit: u64) -> Resu
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Via, ViaKind};
+
+    use crate::search::inventory_tests::input;
+
+    fn check_guard(e: &Engine, layer: usize, radius: i64) {
+        // Three samples 250 um apart. The middle one is legal but less
+        // than half a sample outside the exact clearance envelope.
+        let start = [10_000_000 + radius - 150_000, 10_000_000];
+        let g = field(e, 1, layer, start, 250_000, 3, 1).unwrap();
+        assert!(e
+            .legal_edge_on(1, layer, g.point(1, 0), g.point(1, 0))
+            .unwrap());
+        assert_eq!(g.free, vec![false, false, true]);
+    }
+
+    #[test]
+    fn imported_trace_keeps_the_grid_guard_on_its_own_face() {
+        let e = Engine::new(input()).unwrap();
+        assert_eq!(e.copper.input().len(), 1);
+        check_guard(&e, 0, 1_250_000);
+        let g = field(&e, 1, 1, [11_100_000, 10_000_000], 250_000, 3, 1).unwrap();
+        assert_eq!(g.free, vec![true; 3]);
+    }
+
+    #[test]
+    fn imported_through_via_keeps_the_grid_guard_on_both_faces() {
+        let mut q = input();
+        let track = q.tracks.remove(0);
+        q.vias.push(Via {
+            id: track.id,
+            at: [10_000_000, 10_000_000],
+            net: track.net,
+            locked: true,
+            diameter_nm: 500_000,
+            drill_nm: 250_000,
+            start_layer: "F.Cu".into(),
+            end_layer: "B.Cu".into(),
+            kind: ViaKind::Through,
+        });
+        let e = Engine::new(q).unwrap();
+        assert_eq!(e.copper.input_vias().len(), 1);
+        for layer in 0..2 {
+            check_guard(&e, layer, 1_375_000);
+        }
+    }
 }
