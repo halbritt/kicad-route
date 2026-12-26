@@ -89,6 +89,58 @@ def test_accept_and_iterate_on_incumbent(lab, monkeypatch):
     assert list((Path(cfg["build_cache"]) / "rsi-scratch").iterdir()) == []
 
 
+@pytest.mark.parametrize(("before", "after", "blocked"), [
+    ("unroutable", "budget_exhausted", True),
+    ("unroutable", "unroutable", False),
+    ("work_exhausted", "budget_exhausted", False),
+])
+def test_protected_history_rechecks_only_public_parent_boards(tmp_path, before, after, blocked):
+    from lab import rsi_eval
+
+    def score(status):
+        return {"input_identity": {"revision": 1}, "status": status, "complete": False, "passes": False,
+                "frontier": {"opens": 2, "introduced_errors": 0, "geometry_ok": True,
+                             "vias": 0, "track_length_mm": 1.5}}
+
+    run = rsi.run_dir(tmp_path, 1)
+    run.mkdir(parents=True)
+    row = {"iteration": 1, "parent": "base", "inputs": "inputs", "policy": "policy", "served": True,
+           "development": ["public"], "status": "rejected", "feedback": rsi.PROTECTED_GAIN,
+           "veto": "private details", "reason": "private board", "full_decision": "private grade"}
+    rsi.write(run / "result.json", row)
+    candidate = {"public": score(after), "private": {"status": "private outcome"}}
+    rsi.write(run / "candidate.json", {"metrics": candidate})
+    compare = Mock(wraps=rsi_eval.compare)
+    parent = {"public": score(before)}
+    item, = rsi.for_proposer(tmp_path, 2, parent, inputs="inputs", parent="base", policy="policy",
+                             compare=compare)
+    compare.assert_called_once_with(parent, {"public": score(after)}, [{"name": "public", "role": "development"}],
+                                    require_gain=False, research=True)
+    assert "private" not in json.dumps(item)
+    if blocked:
+        assert "public: completion/status regressed (unroutable to budget_exhausted)" in item["feedback"]
+    else:
+        assert item["feedback"] == rsi.PROTECTED_GAIN
+    assert rsi.read(run / "result.json") == row
+    assert rsi.read(run / "candidate.json") == {"metrics": candidate}
+
+
+def test_protected_history_cannot_mix_different_development_sets(tmp_path):
+    run = rsi.run_dir(tmp_path, 1)
+    run.mkdir(parents=True)
+    row = {"iteration": 1, "parent": "base", "inputs": "i", "policy": "p", "served": True,
+           "development": ["public"], "status": "rejected", "feedback": rsi.PROTECTED_GAIN}
+    rsi.write(run / "result.json", row)
+    rsi.write(run / "candidate.json", {"metrics": {"public": {}, "private": {"status": "private"}}})
+    compare = Mock()
+    item, = rsi.for_proposer(tmp_path, 2, {"public": {}, "new": {}}, inputs="i", parent="base",
+                             policy="p", compare=compare)
+    assert item["feedback"] == rsi.PROTECTED_GAIN
+    assert rsi.for_proposer(tmp_path, 2, {"new": {}}, inputs="i", parent="base", policy="p",
+                            compare=compare) == []
+    compare.assert_not_called()
+
+
 def test_no_proposal_and_rule_change(lab):
     cfg, evaluator, proposer = lab
     assert rsi.once(*lab, baseline_only=True)["status"] == "baseline"

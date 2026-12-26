@@ -234,6 +234,12 @@ parent. Every fourth cycle starts fresh from the incumbent. Only the existing
 full-board comparison can advance the campaign's incumbent. The report lists
 probe measurements separately from complete-board outcomes.
 
+When full-board protection blocks a research gain, the next proposal on
+the same parent can include an independent explanation. The controller
+repeats the protection check using only the saved development results.
+If those boards pass, the history keeps the generic rejection. It never
+copies a full-panel reason into the proposal or changes an earlier result.
+
 To use a reviewed native KiCad bridge with a campaign seeded from an older
 engine, set `native_bridge` to the absolute path of `tools/rust_engine_kicad.py`.
 The evaluator pins its bytes for the run, mounts that file read-only, and

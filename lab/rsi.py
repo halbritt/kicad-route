@@ -436,14 +436,17 @@ def phase(row, name):
         row.setdefault("seconds", {})[name] = time.monotonic() - start
 
 
-def for_proposer(root, iteration, names, *, inputs, parent, policy):
+PROTECTED_GAIN = "Development gain blocked by full-board protection."
+
+
+def for_proposer(root, iteration, development_parent, *, inputs, parent, policy, compare):
     history = []
     for row in past(root, iteration):
         if (row.get("inputs") != inputs or row.get("policy") != policy or not row.get("served")
                 or row.get("supplied") or (row.get("parent") != parent and not (
                     row.get("status") in ("accepted", "research") and row.get("candidate") == parent))):
             continue
-        if not set(row.get("development", [])).issubset(names):
+        if not set(row.get("development", [])).issubset(development_parent):
             continue
         if "feedback" not in row:
             continue
@@ -451,7 +454,18 @@ def for_proposer(root, iteration, names, *, inputs, parent, policy):
         item["feedback"] = row["feedback"]
         measured = run_dir(root, row["iteration"]) / "candidate.json"
         if measured.exists():
-            item["development"] = development_summary(read(measured)["metrics"], row["development"])
+            metrics = read(measured)["metrics"]
+            item["development"] = development_summary(metrics, row["development"])
+            # A full-panel decision may name a holdout. Recheck only the
+            # development boards against the same proposal parent. Never
+            # parse the protected reason or infer which reference vetoed it.
+            if (item["feedback"] == PROTECTED_GAIN and row.get("parent") == parent
+                    and item["development"].keys() == development_parent.keys()):
+                visible = {name: metrics[name] for name in development_parent}
+                cases = [{"name": name, "role": "development"} for name in development_parent]
+                safe, reason = compare(development_parent, visible, cases, require_gain=False, research=True)
+                if not safe:
+                    item["feedback"] += f" Development-only check against the proposal parent found {reason}."
         history.append(item)
         if len(history) == 100:
             break
@@ -557,7 +571,9 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
                         development[name]["repair_comparison"] = item["paired"]
                         if item.get("last_attempt"):
                             development[name]["repair_attempt"] = item["last_attempt"]
-            history = for_proposer(root, number, set(development), inputs=inputs, parent=parent, policy=policy)
+            development_parent = {name: proposal_metrics[name] for name in row["development"]}
+            history = for_proposer(root, number, development_parent, inputs=inputs, parent=parent,
+                                   policy=policy, compare=evaluator.compare)
             last = next((r for r in served if r["parent"] == parent), {})
             if observe and last.get("observation"):
                 answer = last["observation"]
@@ -660,7 +676,7 @@ def cycle(root, state, config, evaluator, proposer, tree, baseline_only):
             for protected in (baseline, read(root / state["anchor"])["metrics"]):
                 safe, protection = evaluator.compare(protected, candidate, config["cases"], require_gain=False, research=True)
                 if not safe:
-                    row["feedback"] = "Development gain blocked by full-board protection."
+                    row["feedback"] = PROTECTED_GAIN
                     raise Rejected(f"research gain blocked by full-board protection: {protection}")
             # Keep the measured source reachable independently of the incumbent.
             git(store, "fetch", "--no-tags", tree, f'+{row["candidate"]}:refs/rsi/research')
