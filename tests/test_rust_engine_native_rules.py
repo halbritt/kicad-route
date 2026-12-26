@@ -44,6 +44,54 @@ def test_native_condition_patterns_route_at_the_applicable_width(
     assert added_widths == {width}
 
 
+@pytest.mark.parametrize(('attribute', 'label'), [
+    (pcbnew.PAD_ATTRIB_PTH, 'Through-hole'),
+    (pcbnew.PAD_ATTRIB_NPTH, 'NPTH, mechanical'),
+])
+def test_native_drilled_pad_clearance_detours_around_hole(
+        unrouted_board, tmp_path, guarded_cli, attribute, label):
+    board = pcbnew.LoadBoard(str(unrouted_board))
+    footprint = pcbnew.FOOTPRINT(board)
+    footprint.SetReference('H1')
+    footprint.SetPosition(pcbnew.VECTOR2I(10_000_000, 10_000_000))
+    board.Add(footprint)
+    pad = pcbnew.PAD(footprint)
+    plated = attribute == pcbnew.PAD_ATTRIB_PTH
+    pad.SetNumber('1' if plated else '')
+    pad.SetAttribute(attribute)
+    pad.SetLayerSet(pcbnew.PAD.PTHMask() if plated else pcbnew.PAD.UnplatedHoleMask())
+    pad.SetShape(pcbnew.PAD_SHAPE_CIRCLE)
+    diameter = 1_000_000 if plated else 600_000
+    pad.SetSize(pcbnew.VECTOR2I(diameter, diameter))
+    pad.SetDrillSize(pcbnew.VECTOR2I(600_000, 600_000))
+    pad.SetPosition(footprint.GetPosition())
+    pad.SetNetCode(0)
+    footprint.Add(pad)
+    assert pcbnew.SaveBoard(str(unrouted_board), board, True)
+    text = f"""(version 1)
+(rule gap
+  (condition "A.Type == 'Pad' && A.Pad_Type == '{label}' && B.Type == 'Track'")
+  (constraint hole_clearance (min 2.5mm)))
+"""
+    unrouted_board.with_suffix('.kicad_dru').write_text(text)
+    output = tmp_path / 'routed.kicad_pcb'
+    run, _ = guarded_cli
+    proc = run([str(_built_rust_engine(run)), 'route-native', str(unrouted_board), str(output)], check=False)
+    operation = json.loads(proc.stdout)
+    assert proc.returncode == 0 and operation['status'] == 'complete', operation.get('reason')
+    assert output.with_suffix('.kicad_dru').read_text() == text
+    saved = pcbnew.LoadBoard(str(output))
+    saved.BuildConnectivity()
+    assert saved.GetConnectivity().GetUnconnectedCount(False) == 0
+    # Any path between these pads must cross the vertical line through the drill.
+    offsets = [abs(point.y - 10_000_000) - track.GetWidth() // 2
+               for track in saved.GetTracks() if not isinstance(track, pcbnew.PCB_VIA)
+               for point in (track.GetStart(), track.GetEnd())]
+    assert max(offsets) >= 300_000 + 2_500_000
+    report = bridge.native_violations(output, tmp_path / 'drc.json')
+    assert not any(v['type'] == 'hole_clearance' for v in report['violations'])
+
+
 def test_native_hole_size_sets_the_drill_on_each_generated_via(unrouted_board, tmp_path, guarded_cli):
     board = pcbnew.LoadBoard(str(unrouted_board))
     back = pcbnew.LSET()

@@ -327,7 +327,7 @@ fn corridor_conflicts_with_existing_copper(
         let clr = rules
             .pair_clearance(
                 pad.net,
-                DruItemKind::Pad,
+                DruItemKind::pad(pad),
                 zone.net,
                 DruItemKind::Zone,
                 layer_name,

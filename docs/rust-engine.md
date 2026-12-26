@@ -113,6 +113,14 @@ or removing comments. A multiline project variable in a comment can introduce
 a rule. The adapter therefore reports variables anywhere in this file as
 unsupported.
 
+Custom rules can compare `A.Pad_Type` or `B.Pad_Type` with the literal
+`'Through-hole'` or `'NPTH, mechanical'` using `==` or `!=` in either order.
+Both plated and non-plated holes in pads have `Type == 'Pad'`. Tracks and
+vias have no pad type, so both comparisons return false for them. The
+exported data cannot distinguish surface-mount pads from connector pads.
+The engine rejects comparisons with other pad types, wildcards, or another
+property. KiCad still compiles the original rules and checks the routed PCB.
+
 `tools/rust_engine_kicad.py` uses installed `pcbnew` only to decode native KiCad
 objects and encode Rust's explicit edit list. It does not select paths, victims,
 IDs, geometry or routing costs. Under `--bridge-mode auto` (the default on

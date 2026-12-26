@@ -166,7 +166,7 @@ impl PadBanks {
                         net,
                         DruItemKind::Track,
                         pad.net,
-                        DruItemKind::Pad,
+                        DruItemKind::pad(pad),
                         name,
                         pad.local_clearance_nm,
                     );

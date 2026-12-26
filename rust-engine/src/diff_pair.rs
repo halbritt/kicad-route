@@ -2952,7 +2952,7 @@ fn legal_edge_with_width(
                     net,
                     DruItemKind::Track,
                     pad.net,
-                    DruItemKind::Pad,
+                    DruItemKind::pad(pad),
                     layer_name,
                     pad.local_clearance_nm,
                 )
@@ -3160,7 +3160,7 @@ fn legal_edge_with_width(
                     DruItemKind::Track,
                     layer_slice,
                     entry_net,
-                    DruItemKind::Pad,
+                    DruItemKind::pad(pad),
                     p_layers,
                 )
             } else {

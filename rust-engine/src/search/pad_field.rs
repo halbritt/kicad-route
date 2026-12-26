@@ -87,7 +87,7 @@ fn edge_of_clearance(
             .effective_rules
             .pair_clearance_on_layer(
                 (net, DruItemKind::Via, layers),
-                (pad.net, DruItemKind::Pad, pad_layers),
+                (pad.net, DruItemKind::pad(pad), pad_layers),
                 &layers[layer],
                 pad.local_clearance_nm,
             )
@@ -97,7 +97,7 @@ fn edge_of_clearance(
             DruItemKind::Via,
             layers,
             pad.net,
-            DruItemKind::Pad,
+            DruItemKind::pad(pad),
             pad_layers,
         );
         (diameter + 2 * copper_gap).max(drill + 2 * hole_gap)

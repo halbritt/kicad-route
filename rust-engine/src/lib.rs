@@ -1922,7 +1922,7 @@ impl Engine {
                         net,
                         DruItemKind::Track,
                         pad.net,
-                        DruItemKind::Pad,
+                        DruItemKind::pad(pad),
                         layer_name,
                         pad.local_clearance_nm,
                     )
@@ -2140,7 +2140,7 @@ impl Engine {
                             DruItemKind::Track,
                             layer_slice,
                             entry_net,
-                            DruItemKind::Pad,
+                            DruItemKind::pad(pad),
                             p_layers,
                         )
                     } else {
@@ -2972,7 +2972,7 @@ impl Engine {
                         .effective_rules
                         .pair_clearance_on_layer(
                             (net, DruItemKind::Via, span_layers),
-                            (pad.net, DruItemKind::Pad, &[]),
+                            (pad.net, DruItemKind::pad(pad), &[]),
                             layer_name,
                             pad.local_clearance_nm,
                         )
@@ -2983,7 +2983,7 @@ impl Engine {
                         DruItemKind::Via,
                         span_layers,
                         pad.net,
-                        DruItemKind::Pad,
+                        DruItemKind::pad(pad),
                         p_layers,
                     );
                     if check_core(diam, pad_clr)? || (hole_clr > 0 && check_core(drill, hole_clr)?)
@@ -3178,7 +3178,7 @@ impl Engine {
                         (p.net, p.at, p.drill.as_ref().unwrap(), Some(p))
                     };
                     let (hole_kind, hole_layers) = match maybe_pad {
-                        Some(p) => (DruItemKind::Pad, self.pad_layers(p)),
+                        Some(p) => (DruItemKind::pad(p), self.pad_layers(p)),
                         None => (DruItemKind::Hole, self.layer_names.as_slice()),
                     };
                     // Physical drills (both non-plated/plated Hole and PTH Pad.drill) traverse all layers.

@@ -92,7 +92,7 @@ impl Mesh<'_> {
                     self.net,
                     DruItemKind::Track,
                     p.net,
-                    DruItemKind::Pad,
+                    DruItemKind::pad(p),
                     name,
                     p.local_clearance_nm,
                 );

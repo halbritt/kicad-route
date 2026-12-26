@@ -1697,6 +1697,7 @@ pub enum DruProp {
     NetName,
     Net,
     Type,
+    PadType,
     Layer,
 }
 
@@ -1724,6 +1725,37 @@ pub enum DruExpr {
 }
 
 impl DruExpr {
+    // The native export distinguishes plated holes and mechanical pads.
+    // Undrilled pads can include SMD and connector pads. Neither is one
+    // of the drilled types, but we cannot distinguish the two here.
+    fn check_pad_types(&self) -> Result<(), Failure> {
+        match self {
+            Self::Not(a) => a.check_pad_types(),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.check_pad_types()?;
+                b.check_pad_types()
+            }
+            Self::Eq(a, b) | Self::Ne(a, b) => {
+                let literal = match (a, b) {
+                    (DruValueExpr::Prop(_, DruProp::PadType), other)
+                    | (other, DruValueExpr::Prop(_, DruProp::PadType)) => other,
+                    _ => return Ok(()),
+                };
+                if matches!(literal, DruValueExpr::StrLit(s)
+                    if s.eq_ignore_ascii_case("Through-hole")
+                        || s.eq_ignore_ascii_case("NPTH, mechanical"))
+                {
+                    return Ok(());
+                }
+                Err(Failure::new(
+                    Status::Unsupported,
+                    "Pad_Type requires a literal Through-hole or NPTH, mechanical",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     // Both sides must exclude tracks and vias, even if KiCad exchanges
     // A and B. An OR must establish the exclusion on *every* branch.
     fn requires_fixed_item(&self, side: Side, aliases: &BTreeMap<String, String>) -> bool {
@@ -2461,6 +2493,8 @@ impl<'a> ExprParser<'a> {
                     "B.NetName" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::NetName))),
                     "A.Type" => Ok(Ok(DruValueExpr::Prop(Side::A, DruProp::Type))),
                     "B.Type" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::Type))),
+                    "A.Pad_Type" => Ok(Ok(DruValueExpr::Prop(Side::A, DruProp::PadType))),
+                    "B.Pad_Type" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::PadType))),
                     "A.Layer" => Ok(Ok(DruValueExpr::Prop(Side::A, DruProp::Layer))),
                     "B.Layer" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::Layer))),
                     _ => Err(Failure::new(
@@ -2496,6 +2530,7 @@ fn parse_dru_condition(s: &str) -> Result<DruExpr, Failure> {
             "unexpected trailing tokens in .kicad_dru condition",
         ));
     }
+    expr.check_pad_types()?;
     Ok(expr)
 }
 
@@ -3071,17 +3106,31 @@ pub enum DruItemKind {
     Track,
     Via,
     Pad,
+    ThroughHolePad,
+    MechanicalPad,
     Hole,
     Graphic,
     Zone,
 }
 
 impl DruItemKind {
+    pub(crate) fn pad(pad: &crate::model::Pad) -> Self {
+        if pad.drill.is_some() {
+            Self::ThroughHolePad
+        } else {
+            Self::Pad
+        }
+    }
+
+    fn is_pad(self) -> bool {
+        matches!(self, Self::Pad | Self::ThroughHolePad | Self::MechanicalPad)
+    }
+
     fn as_kicad_str(self) -> &'static str {
         match self {
             Self::Track => "Track",
             Self::Via => "Via",
-            Self::Pad => "Pad",
+            Self::Pad | Self::ThroughHolePad | Self::MechanicalPad => "Pad",
             Self::Hole => "Hole",
             Self::Graphic => "Graphic",
             Self::Zone => "Zone",
@@ -3165,6 +3214,11 @@ fn eval_value_eq(
                     .any(matches),
                 DruProp::NetName | DruProp::Net => matches(it.net_name),
                 DruProp::Type => matches(it.kind.as_kicad_str()),
+                DruProp::PadType => match it.kind {
+                    DruItemKind::ThroughHolePad => matches("Through-hole"),
+                    DruItemKind::MechanicalPad => matches("NPTH, mechanical"),
+                    _ => false,
+                },
                 DruProp::Layer => unreachable!(),
             }
         }
@@ -3175,7 +3229,8 @@ fn eval_value_eq(
                         i1.net_class == i2.net_class && i1.class_members == i2.class_members
                     }
                     DruProp::NetName => dru_string_eq(i1.net_name, i2.net_name),
-                    DruProp::Type => i1.kind == i2.kind,
+                    DruProp::Type => i1.kind.as_kicad_str() == i2.kind.as_kicad_str(),
+                    DruProp::PadType => false, // property pairs are rejected on admission
                     DruProp::Net | DruProp::Layer => unreachable!(),
                 },
                 _ => false,
@@ -3208,16 +3263,18 @@ pub fn eval_dru_expr_for_context(
                 || eval_dru_expr_for_context(y, a, b, in_diff_pair_stem, fromto_tokens)
         }
         DruExpr::Eq(l, r) | DruExpr::Ne(l, r) => {
-            // KiCad masks the inherited Layer property on vias. Both comparison
-            // operators return false for undefined values; boolean ! still negates.
-            let undefined_layer = [l, r].iter().any(|v| match v {
+            // Undefined properties make both comparison operators false.
+            // Boolean ! still negates the comparison.
+            let undefined = [l, r].iter().any(|v| match v {
+                DruValueExpr::Prop(Side::A, DruProp::PadType) => !a.kind.is_pad(),
+                DruValueExpr::Prop(Side::B, DruProp::PadType) => b.is_none_or(|i| !i.kind.is_pad()),
                 DruValueExpr::Prop(Side::A, DruProp::Layer) => a.kind == DruItemKind::Via,
                 DruValueExpr::Prop(Side::B, DruProp::Layer) => {
                     b.is_some_and(|i| i.kind == DruItemKind::Via)
                 }
                 _ => false,
             });
-            !undefined_layer && (eval_value_eq(l, r, a, b) == matches!(expr, DruExpr::Eq(_, _)))
+            !undefined && (eval_value_eq(l, r, a, b) == matches!(expr, DruExpr::Eq(_, _)))
         }
         DruExpr::SameNet => b.is_some_and(|ib| a.net_id == ib.net_id),
         DruExpr::ExistsOnLayer { side, layer } => {
@@ -3513,6 +3570,9 @@ impl EffectiveRules {
             }
         }
         for rule in &self.dru_rules {
+            if let Some(condition) = &rule.condition {
+                condition.check_pad_types()?;
+            }
             let valid_dim = |v: i64| (0..=2 * MAX_NM).contains(&v);
             match rule.constraint {
                 DruConstraint::Clearance { min_nm }
@@ -3766,6 +3826,13 @@ impl EffectiveRules {
         layers: &'a [String],
     ) -> DruItem<'a> {
         let nr = self.net(net_id);
+        // Both native exporters store non-plated mechanical pads as
+        // unnetted holes. Other standalone drills have no pad attribute.
+        let kind = if kind == DruItemKind::Hole && net_id == 0 {
+            DruItemKind::MechanicalPad
+        } else {
+            kind
+        };
         DruItem {
             net_id: nr.net_id,
             net_name: &nr.net_name,
@@ -5333,6 +5400,120 @@ mod tests {
                 (rule "witness" {selector} (constraint {constraint}))"#)
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn drilled_pad_rules_parse_without_guessing_undrilled_attributes() {
+        let rule = |condition: &str| {
+            let text = format!(
+                r#"(version 1)(rule "gap" (condition "{condition}") (constraint hole_clearance (min 0.75mm)))"#
+            );
+            parse_kicad_dru(text.as_bytes())
+        };
+        for condition in [
+            "A.Pad_Type == 'Through-hole' && B.Type == 'Track'",
+            "B.Pad_Type != 'NPTH, mechanical'",
+            "'through-HOLE' == A.Pad_Type",
+        ] {
+            assert_eq!(rule(condition).unwrap().len(), 1);
+        }
+        for condition in [
+            "A.Pad_Type == 'SMD'",
+            "A.Pad_Type != 'Connector'",
+            "A.Pad_Type == 'NPTH*'",
+            "A.Pad_Type == B.Pad_Type",
+            "A.Pad_Type == B.Type",
+            "A.Type == 'Via' || !(B.Pad_Type == 'unknown')",
+        ] {
+            assert_eq!(
+                rule(condition).unwrap_err().status,
+                Status::Unsupported,
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn drilled_pad_clearance_observes_item_order_layer_and_hole_kind() {
+        use DruItemKind::{Hole, Pad, ThroughHolePad, Track, Via};
+        let mut q = layer_probe_input(serde_json::json!({}), "", "hole_clearance (min 0.1mm)");
+        q.custom_rules=Some(r#"(version 1)
+            (rule "through" (condition "B.Type == 'Pad' && B.Pad_Type == 'through-HOLE' && A.Type == 'Track'")
+                (constraint hole_clearance (min 0.75mm)))
+            (rule "mount" (condition "A.Type == 'Pad' && 'NPTH, mechanical' == A.Pad_Type && B.Type == 'Track'")
+                (constraint hole_clearance (min 0.6mm)))
+            (rule "inner" (layer inner) (severity warning)
+                (condition "A.Pad_Type == 'Through-hole' && A.Net != B.Net")
+                (constraint hole_clearance (min 0.85mm)))
+            (rule "drill" (condition "A.Pad_Type == 'Through-hole' && B.Pad_Type == 'Through-hole'")
+                (constraint hole_to_hole (min 1.2mm)))"#.into());
+        let e = resolve_effective_rules(&mut q).unwrap();
+        let front = &q.layers[..1];
+        let inner = &q.layers[1..2];
+        let all = &q.layers;
+        for (id, kind, outer_gap, inner_gap) in [
+            (1, ThroughHolePad, 750_000, 850_000),
+            (0, Hole, 600_000, 600_000),
+        ] {
+            for (layers, expected) in [(front, outer_gap), (inner, inner_gap)] {
+                assert_eq!(
+                    e.pair_hole_clearance(id, kind, all, 2, Track, layers),
+                    expected
+                );
+                assert_eq!(
+                    e.pair_hole_clearance(2, Track, layers, id, kind, all),
+                    expected
+                );
+            }
+        }
+        for kind in [Pad, Via, Hole] {
+            assert!(e.pair_hole_clearance(1, kind, all, 2, Track, front) < 600_000);
+        }
+        assert_eq!(
+            e.pair_hole_to_hole(1, ThroughHolePad, all, 2, ThroughHolePad, all),
+            1_200_000
+        );
+        assert!(e.pair_hole_to_hole(1, ThroughHolePad, all, 0, Hole, all) < 1_200_000);
+    }
+
+    #[test]
+    fn drilled_pad_inequality_requires_a_defined_attribute() {
+        use DruItemKind::{Hole, Pad, ThroughHolePad, Track, Via};
+        let mut q = layer_probe_input(
+            serde_json::json!({}),
+            r#"(condition "A.Pad_Type != 'Through-hole'")"#,
+            "hole_clearance (min 0.75mm)",
+        );
+        let mut e = resolve_effective_rules(&mut q).unwrap();
+        let cond = e.dru_rules[0].condition.as_ref().unwrap();
+        for (kind, applies) in [
+            (ThroughHolePad, false),
+            (Hole, true),
+            (Pad, true),
+            (Via, false),
+            (Track, false),
+        ] {
+            let item = e.make_item(0, kind, &q.layers);
+            assert_eq!(eval_dru_expr(cond, &item, None), applies, "{kind:?}");
+        }
+        let p = e.make_item(1, ThroughHolePad, &q.layers);
+        let n = e.make_item(0, Hole, &q.layers);
+        assert!(eval_dru_expr(
+            &parse_dru_condition("A.Type == B.Type").unwrap(),
+            &p,
+            Some(&n)
+        ));
+        assert!(!eval_dru_expr(
+            &parse_dru_condition("A.Type == 'Hole'").unwrap(),
+            &n,
+            None
+        ));
+        // Direct effective-rule input must obey the same restrictions.
+        e.dru_rules[0].condition = Some(DruExpr::Eq(
+            DruValueExpr::Prop(Side::A, DruProp::PadType),
+            DruValueExpr::StrLit("SMD".into()),
+        ));
+        assert_eq!(e.validate().unwrap_err().status, Status::Unsupported);
     }
 
     fn check_layer_clearances(aliases: &serde_json::Value, selector: &str, expected: [i64; 3]) {
