@@ -5490,6 +5490,16 @@ fn execute_staged_phases(
     }
 
     let input_has_zones = refill_mode != RefillMode::NoZones;
+    // The Rust snapshot reader cannot reconstruct KiCad's chamfer
+    // polygons. Keep search in Rust, and use pcbnew for both snapshots.
+    // Intermediate refill trials also depend on the Rust snapshot reader.
+    let native_chamfers = run_python_export
+        && admitted.bridge_is_stock
+        && export::has_chamfered_pads(&admitted.source_bytes);
+    let use_rust_apply = use_rust_bridge && !native_chamfers;
+    if native_chamfers && input_has_zones {
+        refill_mode = RefillMode::Validate;
+    }
     let req_sha = sha256_hex(&request_bytes);
     result.request.request_sha256 = Some(req_sha.clone());
     result.request.request_bytes = Some(request_bytes.len() as u64);
@@ -5499,7 +5509,7 @@ fn execute_staged_phases(
         // The saved export reference is immutable. Computing its pour
         // contacts does not require a route or a candidate yet. If search
         // exits without a publishable plan, drop cancels the worker.
-        let prepared = if use_rust_bridge && input_has_zones && config.threads >= 2 {
+        let prepared = if use_rust_apply && input_has_zones && config.threads >= 2 {
             saved_before_drc.as_ref().and_then(|saved| {
                 // Wait for the plan if the saved board may admit an exact
                 // comparison of the fills without importing pcbnew.
@@ -5548,7 +5558,7 @@ fn execute_staged_phases(
                 )
             });
         };
-        let eligible = use_rust_bridge
+        let eligible = use_rust_apply
             && config.threads >= 2
             && refill_mode != RefillMode::Measure
             && admitted.dru_bytes.is_none()
@@ -5597,6 +5607,9 @@ fn execute_staged_phases(
             }
         }
         let (mut route_output, staged_plan, alternates) = outcome?;
+        if use_rust_bridge && native_chamfers {
+            result.apply_fallback_reason = Some("chamfered_pad".to_owned());
+        }
         execute_phase5_and_publish(
             scope,
             prepared,
@@ -5613,7 +5626,7 @@ fn execute_staged_phases(
             &footprint_options,
             published_table,
             input_has_zones,
-            use_rust_bridge,
+            use_rust_apply,
             &mut evidence,
             &mut route_output,
             &alternates,

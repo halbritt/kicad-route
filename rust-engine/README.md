@@ -566,6 +566,23 @@ NPTH openings with supported dimensions are represented explicitly when they
 extend beyond the hole. Undrilled single-sided connector pads use the same
 copper geometry as surface-mount pads.
 
+Custom rules can use `A.isPlated()` and `B.isPlated()` to distinguish vias
+and plated through-hole pads from mechanical holes, surface pads and tracks.
+A `hole_size` condition that requires a pad on every branch can also compare
+`A.Fabrication_Property` with a literal string. KiCad checks those fixed holes
+using the original rule file. The router rejects fabrication-property
+conditions that could affect generated copper.
+
+For a chamfered surface pad, the native bridge reads KiCad's collision
+polygon with the project's approximation tolerance. It checks the identity,
+corner selection and chamfer ratio against the board file and requires a
+single closed convex copper contour of at most 64 vertices. Rust uses those
+vertices directly for clearance and connectivity. In automatic mode the
+bridge also uses KiCad to check the saved board and skips intermediate
+refill trials that require Rust to reconstruct the polygon. Forcing
+`--bridge-mode rust` refuses these boards. Chamfered through-hole pads and
+nonuniform pad stacks remain unsupported.
+
 The engine represents a copper or solder-mask arc by its start point, a point on
 the sweep and its end point. For clearance it widens the chord strokes by a
 bound on their deviation from the circle. For connectivity it narrows them by

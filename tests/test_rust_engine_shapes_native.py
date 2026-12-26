@@ -791,7 +791,7 @@ def test_native_near_rounded_corner_clearance_rejects_false_complete_plan(
     assert not output.exists()
 
 
-def test_chamfered_roundrect_is_rejected_in_memory_and_on_disk(native_board):
+def test_chamfered_roundrect_rejects_incomplete_native_shapes(native_board):
     board = pcbnew.LoadBoard(str(native_board))
     pad = next(iter(board.GetPads()))
     rounded(pad, pcbnew.PAD_SHAPE_ROUNDRECT)
@@ -800,9 +800,104 @@ def test_chamfered_roundrect_is_rejected_in_memory_and_on_disk(native_board):
     with pytest.raises(bridge.UnsupportedBoard, match="chamfered"):
         bridge.pad_shape(pad)
     pad.SetShape(pcbnew.PAD_SHAPE_CHAMFERED_RECT)
-    save(native_board, board)
+    pad.SetChamferRectRatio(0)
     with pytest.raises(bridge.UnsupportedBoard, match="chamfered"):
-        bridge.export_board(native_board, RULES, 100000)
+        bridge.pad_shape(pad)
+
+
+@pytest.mark.parametrize("corners, angle, ratio", [(1, 270, .5), (6, 37, .22), (15, 0, .5)])
+def test_chamfer_vertices_match_native_zero_clearance_polygon(native_board, corners, angle, ratio):
+    board = pcbnew.LoadBoard(str(native_board))
+    pad = next(iter(board.GetPads()))
+    rounded(pad, pcbnew.PAD_SHAPE_CHAMFERED_RECT, angle=angle)
+    pad.SetChamferPositions(corners)
+    pad.SetRoundRectRadiusRatio(.1)
+    pad.SetChamferRectRatio(ratio)
+    save(native_board, board)
+    copper = pcbnew.SHAPE_POLY_SET()
+    pad.TransformShapeToPolygon(copper, pcbnew.F_Cu, 0, pad.GetMaxError(), pcbnew.ERROR_INSIDE)
+    assert copper.OutlineCount() == 1 and not copper.HoleCount(0)
+    loop = copper.COutline(0)
+    vertices = [bridge.point(loop.CPoint(i)) for i in range(loop.PointCount())]
+    data = bridge.export_board(native_board, RULES, 100000)
+    shape = next(p["shape"] for p in data["pads"] if p["id"] == pad.m_Uuid.AsString())
+    assert shape["kind"] == "convex_polygon" and shape["radius_nm"] == 0
+
+    def edges(poly):
+        return {frozenset((tuple(a), tuple(b))) for a, b in zip(poly, poly[1:] + poly[:1])}
+
+    assert len(vertices) == len(shape["vertices"])
+    assert edges(vertices) == edges(shape["vertices"])
+
+
+@pytest.mark.parametrize("bad", [
+    "(chamfer top_left) (chamfer_ratio -0.1)",
+    "(chamfer bottom_right) (chamfer_ratio 0.5000000000000001)",
+    "(chamfer top_left top_left) (chamfer_ratio 0.2)",
+    "(chamfer invalid) (chamfer_ratio 0.25)",
+    "(chamfer top_left) (chamfer_ratio 0.2) (chamfer_ratio 0.3)",
+    "(chamfer_ratio 0.2)",
+])
+def test_chamfer_declarations_fail_before_native_normalization(bad):
+    raw = f'(pad "1" smd roundrect (size 2 1) (uuid "{uuid.uuid4()}") {bad})'
+    with pytest.raises((ValueError, bridge.UnsupportedBoard), match="chamfered"):
+        bridge.validate_native_pad_scalars(raw.encode())
+
+
+@pytest.mark.parametrize("pour,label,chamfer", [
+    (False, False, True), (True, False, True),
+    (True, True, True), (False, True, False),
+])
+def test_native_chamfered_route_preserves_pad_edges(native_board, tmp_path, pour, label, chamfer):
+    board = pcbnew.LoadBoard(str(native_board))
+    pad = next(iter(board.GetPads()))
+    rounded(pad, pcbnew.PAD_SHAPE_CHAMFERED_RECT if chamfer else pcbnew.PAD_SHAPE_ROUNDRECT, angle=90)
+    pad.SetRoundRectRadiusRatio(.1)
+    if chamfer:
+        pad.SetChamferPositions(3)
+        pad.SetChamferRectRatio(.25)
+    if pour:
+        zone = pcbnew.ZONE(board)
+        zone.SetLayer(pcbnew.F_Cu)
+        zone.SetNetCode(next(iter(board.GetTracks())).GetNetCode())
+        _add_rect_outline(zone.Outline(), 8000000, 5000000, 12000000, 15000000)
+        board.Add(zone)
+    save(native_board, board)
+    if label:
+        # Text can trigger export fallback first. Only the pad should
+        # determine whether Rust can check the saved copper.
+        start, end = native_board.read_text().rsplit(")", 1)
+        native_board.write_text(start + '(gr_text "chamfer" (at 10 2 0) (layer "F.Cu") '
+                                '(uuid "10000000-0000-4000-8000-000000000123") '
+                                '(effects (font (size 1 1) (thickness 0.15)))))' + end)
+    before = bridge.export_board(native_board, RULES, 100000)
+    output = tmp_path / "out.kicad_pcb"
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps(RULES))
+    command = ["cargo", "run", "--locked", "--offline", "--manifest-path",
+               str(ROOT / "rust-engine/Cargo.toml"), "--", "route-native", str(native_board),
+               str(output), "--rules", str(rules), "--threads", "2"]
+    refused = subprocess.run(command + ["--bridge-mode", "rust"],
+                             capture_output=True, text=True, timeout=60)
+    assert refused.returncode and json.loads(refused.stdout)["status"] == "unsupported"
+    assert not output.exists()
+    done = subprocess.run(command + ["--operation-result", str(tmp_path / "operation.json")],
+                          capture_output=True, text=True, timeout=60)
+    result = json.loads(done.stdout)
+    assert done.returncode == 0 and result["status"] == "complete", result.get("reason")
+    assert result["export_fallback_reason"] == ("copper_or_mask_text" if label else "unsupported_native_feature")
+    assert result["export_backend"] == "python"
+    assert result["apply_backend"] == ("python" if chamfer else "rust")
+    assert result.get("apply_fallback_reason") == ("chamfered_pad" if chamfer else None)
+    after = bridge.export_board(output, RULES, 100000)
+    assert after["pads"] == before["pads"]
+    assert after.get("graphics") == before.get("graphics")
+    assert all(track in after["tracks"] for track in before["tracks"])
+    if pour:
+        assert after["zones"][0]["layer_fills"][0]["polygons"]
+    report = bridge.native_violations(output, tmp_path / "chamfered.json")
+    assert not report["unconnected_items"]
+    assert not any(v["severity"] == "error" for v in report["violations"])
 
 
 @pytest.mark.parametrize(

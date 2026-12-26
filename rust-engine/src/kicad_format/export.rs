@@ -198,6 +198,22 @@ pub fn validate_native_pad_scalars(body: &[u8]) -> Result<(), FormatError> {
                     ));
                 }
                 if frame.in_pad_descendant && matches!(head, "chamfer" | "chamfer_ratio") {
+                    // KiCad tests a polygon built using the board's maximum
+                    // approximation error. Ask for the actual effective
+                    // contour before treating this as a rounded rectangle.
+                    if frame.in_pad_direct
+                        && stack.last().is_some_and(|pad| {
+                            matches!(
+                                pad.values.get(1).map(AsRef::as_ref),
+                                Some("smd" | "connect")
+                            ) && pad.values.get(2).map(AsRef::as_ref) == Some("roundrect")
+                        })
+                    {
+                        return Err(FormatError::fallback(
+                            FallbackReason::UnsupportedNativeFeature,
+                            "chamfered pad requires KiCad's effective polygon",
+                        ));
+                    }
                     return Err(FormatError::unsupported(
                         "chamfered pads are not represented",
                     ));
@@ -3757,6 +3773,26 @@ pub fn detect_board_has_copper_zones(board_bytes: &[u8]) -> Result<bool, FormatE
 pub(crate) fn has_copper_zones(root: &SexprNode<'_>) -> bool {
     root.find_children("zone")
         .any(|z| z.find_child("keepout").is_none() && !is_teardrop_zone(z))
+}
+
+/// Called only after a successful pcbnew export. The export fallback may
+/// have been triggered by an unrelated feature before we reached the pads.
+pub(crate) fn has_chamfered_pads(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    text.contains("chamfer")
+        && parse_single_root(text, false).is_ok_and(|root| {
+            root.children()
+                .iter()
+                .filter(|fp| matches!(fp.head(), Some("footprint" | "module")))
+                .any(|fp| {
+                    fp.find_children("pad").any(|pad| {
+                        pad.find_child("chamfer").is_some()
+                            || pad.find_child("chamfer_ratio").is_some()
+                    })
+                })
+        })
 }
 
 fn extract_footprint_jumper_groups(fp: &SexprNode<'_>, fp_pads: &[Pad]) -> Vec<(u32, Vec<String>)> {

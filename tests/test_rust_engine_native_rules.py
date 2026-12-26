@@ -44,12 +44,14 @@ def test_native_condition_patterns_route_at_the_applicable_width(
     assert added_widths == {width}
 
 
-@pytest.mark.parametrize(('attribute', 'label'), [
-    (pcbnew.PAD_ATTRIB_PTH, 'Through-hole'),
-    (pcbnew.PAD_ATTRIB_NPTH, 'NPTH, mechanical'),
+@pytest.mark.parametrize(('attribute', 'condition'), [
+    (pcbnew.PAD_ATTRIB_PTH, "A.Type == 'Pad' && A.Pad_Type == 'Through-hole' && B.Type == 'Track'"),
+    (pcbnew.PAD_ATTRIB_NPTH, "A.Type == 'Pad' && A.Pad_Type == 'NPTH, mechanical' && B.Type == 'Track'"),
+    (pcbnew.PAD_ATTRIB_PTH, "A.isPlated() && B.Type == 'Track' && A.Net != B.Net"),
+    (pcbnew.PAD_ATTRIB_NPTH, "!B.isPlated() && A.Type == 'Track' && A.Net != B.Net"),
 ])
 def test_native_drilled_pad_clearance_detours_around_hole(
-        unrouted_board, tmp_path, guarded_cli, attribute, label):
+        unrouted_board, tmp_path, guarded_cli, attribute, condition):
     board = pcbnew.LoadBoard(str(unrouted_board))
     footprint = pcbnew.FOOTPRINT(board)
     footprint.SetReference('H1')
@@ -70,7 +72,7 @@ def test_native_drilled_pad_clearance_detours_around_hole(
     assert pcbnew.SaveBoard(str(unrouted_board), board, True)
     text = f"""(version 1)
 (rule gap
-  (condition "A.Type == 'Pad' && A.Pad_Type == '{label}' && B.Type == 'Track'")
+  (condition "{condition}")
   (constraint hole_clearance (min 2.5mm)))
 """
     unrouted_board.with_suffix('.kicad_dru').write_text(text)
@@ -92,16 +94,22 @@ def test_native_drilled_pad_clearance_detours_around_hole(
     assert not any(v['type'] == 'hole_clearance' for v in report['violations'])
 
 
-def test_native_hole_size_sets_the_drill_on_each_generated_via(unrouted_board, tmp_path, guarded_cli):
+@pytest.mark.parametrize('condition', ["A.Type == 'via'", "A.isPlated()"])
+def test_native_hole_size_sets_the_drill_on_each_generated_via(
+        unrouted_board, tmp_path, guarded_cli, condition):
     board = pcbnew.LoadBoard(str(unrouted_board))
     back = pcbnew.LSET()
     back.AddLayer(pcbnew.B_Cu)
     next(pad for pad in board.GetPads() if pad.GetParentFootprint().GetReference() == 'J2').SetLayerSet(back)
     assert pcbnew.SaveBoard(str(unrouted_board), board, True)
     rules = unrouted_board.with_suffix('.kicad_dru')
-    rules.write_text("""(version 1)
-(rule drill (condition "A.Type == 'via'") (constraint hole_size (min 0.45mm)))
-""")
+    text = f"""(version 1)
+(rule drill (condition "{condition}") (constraint hole_size (min 0.45mm)))
+(rule mechanical (condition "!A.isPlated()") (constraint hole_size (min 0.8mm)))
+(rule edge (condition "A.Type == 'Pad' && A.Fabrication_Property == 'Castellated pad'")
+      (constraint hole_size (min 1.1mm)))
+"""
+    rules.write_text(text)
     output = tmp_path / 'routed.kicad_pcb'
     run, _ = guarded_cli
     proc = run([str(_built_rust_engine(run)), 'route-native', str(unrouted_board), str(output)], check=False)
@@ -109,6 +117,9 @@ def test_native_hole_size_sets_the_drill_on_each_generated_via(unrouted_board, t
     assert proc.returncode == 0 and operation['status'] == 'complete', operation.get('reason')
     saved = pcbnew.LoadBoard(str(output))
     assert {v.GetDrillValue() for v in saved.GetTracks() if isinstance(v, pcbnew.PCB_VIA)} == {450000}
+    assert rules.read_text() == output.with_suffix('.kicad_dru').read_text() == text
+    report = bridge.native_violations(output, tmp_path / 'drill-check.json')
+    assert not any(v['type'] == 'drill_out_of_range' for v in report['violations'])
 
 
 @pytest.mark.parametrize(('extra', 'reason'), [
@@ -193,8 +204,10 @@ def test_static_artwork_never_masks_copper_rule(unrouted_board, tmp_path, guarde
      '(constraint silk_clearance (min 0.2mm)))', 'silk_clearance'),
     ('(rule unknown (constraint text_height (min 1mm)) '
      '(constraint via_drill (min 0.12mm)))', 'via_drill'),
-    ('(rule unmodeled (condition "A.isPlated()") (constraint hole_size (min 0.5mm)))',
+    ("(rule unmodeled (condition \"A.isPlated('bad')\") (constraint hole_size (min 0.5mm)))",
      'isPlated'),
+    ("(rule mixed (condition \"A.Type == 'Via' || A.Fabrication_Property == 'Castellated pad'\") "
+     "(constraint hole_size (min 0.5mm)))", 'Fabrication_Property'),
 ])
 def test_unhandled_rule_after_text_is_still_refused(unrouted_board, tmp_path, guarded_cli, rule, reason):
     run, _ = guarded_cli

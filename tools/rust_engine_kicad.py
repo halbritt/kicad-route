@@ -814,6 +814,25 @@ def _custom_convex_polygon(piece, label):
     return {'kind': 'convex_polygon', 'vertices': vertices, 'radius_nm': 0}, edges
 
 
+def _chamfered_pad(pad, copper):
+    """Read the same simple polygon KiCad uses in PAD::buildEffectiveShapes."""
+    if pad.GetAttribute() not in (pcbnew.PAD_ATTRIB_SMD, pcbnew.PAD_ATTRIB_CONN) or len(copper) != 1:
+        raise UnsupportedBoard('chamfered pads must be single-sided surface pads')
+    if not (0 < pad.GetChamferPositions() <= 15 and 0 < pad.GetChamferRectRatio() <= 0.5
+            and 0 <= pad.GetRoundRectRadiusRatio() <= 0.5):
+        raise UnsupportedBoard('chamfered pad needs explicit corners and valid ratios')
+    raw = pad.GetEffectiveShape(copper[0])
+    if raw and raw.Type() == pcbnew.SH_COMPOUND:
+        compound = pcbnew.Cast_to_SHAPE_COMPOUND(raw)
+        pieces = list(compound.GetSubshapes()) if compound else []
+    else:
+        pieces = [raw] if raw else []
+    if len(pieces) != 1 or pieces[0].Type() != pcbnew.SH_SIMPLE:
+        raise UnsupportedBoard('chamfered pad needs one simple native polygon')
+    shape, _ = _custom_convex_polygon(pieces[0], 'chamfered pad')
+    return shape
+
+
 def _custom_pad_shape(pad, layer):
     label = f'custom pad {pad.GetParentFootprint().GetReference()}.{pad.GetNumber()}'
     # This is the split-outline check in KiCad's PAD::doCheckPad. Its polygon
@@ -933,7 +952,7 @@ def pad_shape(pad, cu_layers=None):
     if kind == pcbnew.PAD_SHAPE_CUSTOM:
         return _custom_pad_shape(pad, copper[0] if copper else pcbnew.F_Cu)
     if kind == pcbnew.PAD_SHAPE_CHAMFERED_RECT:
-        raise UnsupportedBoard('chamfered pads are not represented')
+        return _chamfered_pad(pad, copper)
     if kind not in (pcbnew.PAD_SHAPE_CIRCLE, pcbnew.PAD_SHAPE_RECT,
                     pcbnew.PAD_SHAPE_OVAL, pcbnew.PAD_SHAPE_ROUNDRECT,
                     pcbnew.PAD_SHAPE_TRAPEZOID):
@@ -1101,7 +1120,30 @@ def _check_source_arc(head, fields):
         return ident, arc
 
 
-def validate_native_pad_scalars(body: bytes):
+def _source_chamfer(pad, fields):
+    """KiCad stores a chamfer as two extra fields on a roundrect."""
+    corners = {'top_left': 1, 'top_right': 2, 'bottom_left': 4, 'bottom_right': 8}
+    if len(pad) < 3 or pad[1] not in ('smd', 'connect') or pad[2] != 'roundrect':
+        raise UnsupportedBoard('chamfered pad needs a surface roundrect')
+    names = fields.get('chamfer', [])
+    ratios = fields.get('chamfer_ratio', [])
+    ids = fields.get('uuid', []) + fields.get('tstamp', [])
+    if (len(ids) != 1 or len(names) != 1 or not names[0] or len(ratios) != 1
+            or len(ratios[0]) != 1 or len(ids[0]) != 1
+            or not set(names[0]) <= corners.keys() or len(set(names[0])) != len(names[0])):
+        raise UnsupportedBoard('chamfered pad needs one identity, ratio and set of distinct corners')
+    value = ratios[0][0]
+    try:
+        ratio = Decimal(value)
+    except InvalidOperation as error:
+        raise ValueError('invalid chamfered pad ratio') from error
+    if '_' in value or not ratio.is_finite() or not 0 < ratio <= Decimal('.5') or not float(ratio):
+        raise ValueError('chamfered pad ratio must be positive and at most one half')
+    pad_id = str(uuid.UUID(ids[0][0].strip('"')))
+    return pad_id, sum(corners[name] for name in names[0]), float(ratio)
+
+
+def validate_native_pad_scalars(body: bytes, *, chamfers=None):
     """Check pad scalars and arc points before pcbnew normalizes the model.
 
     This small S-expression token walk validates source scalars only. Native
@@ -1120,11 +1162,11 @@ def validate_native_pad_scalars(body: bytes):
             in_pad_descendant = bool(stack and (stack[-1][0] == 'pad' or stack[-1][2]))
             in_pad_direct = bool(stack and stack[-1][0] == 'pad')
             in_drill_direct = bool(stack and stack[-1][0] == 'drill')
-            stack.append([None, [], in_pad_descendant, in_pad_direct, False, in_drill_direct])
+            stack.append([None, [], in_pad_descendant, in_pad_direct, False, in_drill_direct, None])
         elif token == ')':
             if not stack:
                 raise ValueError('unbalanced native board expression')
-            head, values, in_pad_descendant, in_pad_direct, saw_size, in_drill_direct = stack.pop()
+            head, values, in_pad_descendant, in_pad_direct, saw_size, in_drill_direct, fields = stack.pop()
             if head in _ARC_POINTS and stack and stack[-1][0] in _ARC_LABELS:
                 if len(values) != 2:
                     raise ValueError('arc point requires two coordinates')
@@ -1171,8 +1213,16 @@ def validate_native_pad_scalars(body: bytes):
                 continue
             if in_pad_descendant and head == 'padstack':
                 raise UnsupportedBoard('custom pad stacks are not represented')
-            if in_pad_descendant and head in ('chamfer', 'chamfer_ratio'):
-                raise UnsupportedBoard('chamfered pads are not represented')
+            if in_pad_descendant and head in ('chamfer', 'chamfer_ratio') and not in_pad_direct:
+                raise UnsupportedBoard('nested chamfered pad fields are not represented')
+            if in_pad_direct and head in ('chamfer', 'chamfer_ratio', 'uuid', 'tstamp'):
+                if stack[-1][6] is None:
+                    stack[-1][6] = {}
+                stack[-1][6].setdefault(head, []).append(values)
+            if head == 'pad' and fields and ('chamfer' in fields or 'chamfer_ratio' in fields):
+                record = _source_chamfer(values, fields)
+                if chamfers is not None:
+                    chamfers.append(record)
             if head == 'pad' and not saw_size:
                 raise ValueError('pad dimensions must be declared explicitly')
             if not in_pad_direct or head not in ('size', 'roundrect_rratio'):
@@ -1204,7 +1254,8 @@ def validate_native_pad_scalars(body: bytes):
                 stack[-1][1].append(token)
             elif stack[-1][0] == 'pad':
                 stack[-1][1].append(token)
-            elif stack[-1][3] and stack[-1][0] in ('size', 'roundrect_rratio', 'drill'):
+            elif stack[-1][3] and stack[-1][0] in (
+                    'size', 'roundrect_rratio', 'drill', 'chamfer', 'chamfer_ratio', 'uuid', 'tstamp'):
                 stack[-1][1].append(token)
             elif stack[-1][5] and stack[-1][0] == 'offset':
                 stack[-1][1].append(token)
@@ -1722,10 +1773,16 @@ def load_supported(path: Path, *, project_path: Path | None = None):
 
 def _load_native_geometry(path, *, project_path=None):
     resolve_sidecars(path, project_path=project_path)
-    copper_arcs = validate_native_pad_scalars(read_bounded(path))
+    chamfers = []
+    copper_arcs = validate_native_pad_scalars(read_bounded(path), chamfers=chamfers)
     board = pcbnew.LoadBoard(str(path))
     if board is None:
         raise ValueError(f'KiCad could not load {path}')
+    if chamfers:
+        actual = [(item_id(p), p.GetChamferPositions(), p.GetChamferRectRatio())
+                  for p in board.GetPads() if p.GetShape() == pcbnew.PAD_SHAPE_CHAMFERED_RECT]
+        if len({r[0] for r in chamfers}) != len(chamfers) or sorted(actual) != sorted(chamfers):
+            raise UnsupportedBoard('chamfered pad identity, ratio or corners changed during load')
     cu_layers, _ = _cu_stack(board)
     cu_set = set(cu_layers)
     has_variants = len(board.GetVariantNamesForUI()) > 1  # includes the default variant

@@ -1698,6 +1698,7 @@ pub enum DruProp {
     Net,
     Type,
     PadType,
+    FabricationProperty,
     Layer,
 }
 
@@ -1718,6 +1719,7 @@ pub enum DruExpr {
     Eq(DruValueExpr, DruValueExpr),
     Ne(DruValueExpr, DruValueExpr),
     SameNet,
+    IsPlated { side: Side },
     ExistsOnLayer { side: Side, layer: LayerSelector },
     HasNetClass { side: Side, class_name: String },
     InDiffPair { side: Side, pattern: String },
@@ -1830,28 +1832,60 @@ impl DruExpr {
         Ok(())
     }
 
-    // Restrict mask-membership evaluation to supported (tented) vias when the
-    // condition itself requires that item type, including in paired rules.
-    fn requires_via(&self, side: Side, when_true: bool) -> bool {
+    // An AND needs one proof of the required type. An OR needs both.
+    // Flip those obligations when negating the result.
+    fn requires_type(&self, side: Side, when_true: bool, kind: &str) -> bool {
         match self {
             Self::Eq(a, b) | Self::Ne(a, b) if matches!(self, Self::Eq(_, _)) == when_true => {
                 match (a, b) {
                     (DruValueExpr::Prop(s, DruProp::Type), DruValueExpr::StrLit(name))
                     | (DruValueExpr::StrLit(name), DruValueExpr::Prop(s, DruProp::Type)) => {
-                        *s == side && name.eq_ignore_ascii_case("Via")
+                        *s == side && name.eq_ignore_ascii_case(kind)
                     }
                     _ => false,
                 }
             }
-            Self::Not(x) => x.requires_via(side, !when_true),
+            Self::Not(x) => x.requires_type(side, !when_true, kind),
             Self::And(a, b) | Self::Or(a, b) => {
                 if matches!(self, Self::And(_, _)) == when_true {
-                    a.requires_via(side, when_true) || b.requires_via(side, when_true)
+                    a.requires_type(side, when_true, kind) || b.requires_type(side, when_true, kind)
                 } else {
-                    a.requires_via(side, when_true) && b.requires_via(side, when_true)
+                    a.requires_type(side, when_true, kind) && b.requires_type(side, when_true, kind)
                 }
             }
             _ => false,
+        }
+    }
+
+    // Fabrication properties belong to the footprint. Keep the literal
+    // expression for KiCad and admit it only on proven pad-only drill
+    // checks. A physical clearance that involves a generated track or
+    // via needs a model of that property and must still be refused.
+    fn check_fabrication(&self, pad_drill: bool) -> Result<(), Failure> {
+        match self {
+            Self::Not(x) => x.check_fabrication(pad_drill),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.check_fabrication(pad_drill)?;
+                b.check_fabrication(pad_drill)
+            }
+            Self::Eq(a, b) | Self::Ne(a, b) => {
+                let value = match (a, b) {
+                    (DruValueExpr::Prop(side, DruProp::FabricationProperty), other)
+                    | (other, DruValueExpr::Prop(side, DruProp::FabricationProperty)) => {
+                        (*side, other)
+                    }
+                    _ => return Ok(()),
+                };
+                if pad_drill && matches!(value, (Side::A, DruValueExpr::StrLit(s)) if !s.is_empty())
+                {
+                    return Ok(());
+                }
+                Err(Failure::new(
+                    Status::Unsupported,
+                    "Fabrication_Property needs a literal in a pad-only hole_size rule",
+                ))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -1916,7 +1950,8 @@ impl DruExpr {
                     || matches!(r, DruValueExpr::Prop(Side::B, _))
             }
             Self::SameNet => true,
-            Self::ExistsOnLayer { side, .. }
+            Self::IsPlated { side }
+            | Self::ExistsOnLayer { side, .. }
             | Self::HasNetClass { side, .. }
             | Self::InDiffPair { side, .. }
             | Self::FromTo { side, .. } => *side == Side::B,
@@ -1951,6 +1986,10 @@ pub enum DruConstraint {
         max_nm: Option<i64>,
     },
     ViaDrill {
+        min_nm: i64,
+        max_nm: Option<i64>,
+    },
+    PadDrill {
         min_nm: i64,
         max_nm: Option<i64>,
     },
@@ -1998,7 +2037,7 @@ pub enum DruConstraint {
 
 impl DruConstraint {
     fn native_grade_only(&self) -> bool {
-        self.text_dimension() || matches!(self, Self::SilkClearance { .. })
+        self.text_dimension() || matches!(self, Self::SilkClearance { .. } | Self::PadDrill { .. })
     }
 
     fn text_dimension(&self) -> bool {
@@ -2122,6 +2161,27 @@ pub struct DruRule {
     pub condition: Option<DruExpr>,
     pub constraint: DruConstraint,
     pub severity: DruSeverity,
+}
+
+impl DruRule {
+    fn check_drill_scope(&self) -> Result<(), Failure> {
+        let fixed = matches!(self.constraint, DruConstraint::PadDrill { .. });
+        if fixed
+            && !self
+                .condition
+                .as_ref()
+                .is_some_and(|c| !c.uses_b_or_ab() && c.requires_type(Side::A, true, "Pad"))
+        {
+            return Err(Failure::new(
+                Status::Unsupported,
+                "fixed hole_size rule must require a pad",
+            ));
+        }
+        if let Some(c) = &self.condition {
+            c.check_fabrication(fixed)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2428,6 +2488,12 @@ impl<'a> ExprParser<'a> {
                         ));
                     }
                     return match ident.as_str() {
+                        "A.isPlated" if fn_args.is_empty() => {
+                            Ok(Err(DruExpr::IsPlated { side: Side::A }))
+                        }
+                        "B.isPlated" if fn_args.is_empty() => {
+                            Ok(Err(DruExpr::IsPlated { side: Side::B }))
+                        }
                         "A.existsOnLayer" if fn_args.len() == 1 => {
                             Ok(Err(DruExpr::ExistsOnLayer {
                                 side: Side::A,
@@ -2495,6 +2561,10 @@ impl<'a> ExprParser<'a> {
                     "B.Type" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::Type))),
                     "A.Pad_Type" => Ok(Ok(DruValueExpr::Prop(Side::A, DruProp::PadType))),
                     "B.Pad_Type" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::PadType))),
+                    "A.Fabrication_Property" => Ok(Ok(DruValueExpr::Prop(
+                        Side::A,
+                        DruProp::FabricationProperty,
+                    ))),
                     "A.Layer" => Ok(Ok(DruValueExpr::Prop(Side::A, DruProp::Layer))),
                     "B.Layer" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::Layer))),
                     _ => Err(Failure::new(
@@ -3088,6 +3158,16 @@ fn parse_dru_rule(items: &[Sexpr], name: &str) -> Result<Vec<DruRule>, Failure> 
                 format!(".kicad_dru unary rule '{name}' cannot reference B or AB"),
             ));
         }
+        let constraint = match constraint {
+            DruConstraint::ViaDrill { min_nm, max_nm }
+                if condition
+                    .as_ref()
+                    .is_some_and(|c| c.requires_type(Side::A, true, "Pad")) =>
+            {
+                DruConstraint::PadDrill { min_nm, max_nm }
+            }
+            other => other,
+        };
         let rule = DruRule {
             name: name.to_owned(),
             layer: layer.clone(),
@@ -3095,6 +3175,7 @@ fn parse_dru_rule(items: &[Sexpr], name: &str) -> Result<Vec<DruRule>, Failure> 
             constraint,
             severity: severity.unwrap_or(DruSeverity::Error),
         };
+        rule.check_drill_scope()?;
         check_silk_scope(&rule, &BTreeMap::new())?;
         rules.push(rule);
     }
@@ -3219,6 +3300,7 @@ fn eval_value_eq(
                     DruItemKind::MechanicalPad => matches("NPTH, mechanical"),
                     _ => false,
                 },
+                DruProp::FabricationProperty => false, // native pad drill check only
                 DruProp::Layer => unreachable!(),
             }
         }
@@ -3230,7 +3312,7 @@ fn eval_value_eq(
                     }
                     DruProp::NetName => dru_string_eq(i1.net_name, i2.net_name),
                     DruProp::Type => i1.kind.as_kicad_str() == i2.kind.as_kicad_str(),
-                    DruProp::PadType => false, // property pairs are rejected on admission
+                    DruProp::PadType | DruProp::FabricationProperty => false,
                     DruProp::Net | DruProp::Layer => unreachable!(),
                 },
                 _ => false,
@@ -3266,6 +3348,7 @@ pub fn eval_dru_expr_for_context(
             // Undefined properties make both comparison operators false.
             // Boolean ! still negates the comparison.
             let undefined = [l, r].iter().any(|v| match v {
+                DruValueExpr::Prop(_, DruProp::FabricationProperty) => true,
                 DruValueExpr::Prop(Side::A, DruProp::PadType) => !a.kind.is_pad(),
                 DruValueExpr::Prop(Side::B, DruProp::PadType) => b.is_none_or(|i| !i.kind.is_pad()),
                 DruValueExpr::Prop(Side::A, DruProp::Layer) => a.kind == DruItemKind::Via,
@@ -3277,6 +3360,13 @@ pub fn eval_dru_expr_for_context(
             !undefined && (eval_value_eq(l, r, a, b) == matches!(expr, DruExpr::Eq(_, _)))
         }
         DruExpr::SameNet => b.is_some_and(|ib| a.net_id == ib.net_id),
+        DruExpr::IsPlated { side } => {
+            let item = match side {
+                Side::A => Some(a),
+                Side::B => b,
+            };
+            item.is_some_and(|it| matches!(it.kind, DruItemKind::Via | DruItemKind::ThroughHolePad))
+        }
         DruExpr::ExistsOnLayer { side, layer } => {
             let it = match side {
                 Side::A => Some(a),
@@ -3570,6 +3660,7 @@ impl EffectiveRules {
             }
         }
         for rule in &self.dru_rules {
+            rule.check_drill_scope()?;
             if let Some(condition) = &rule.condition {
                 condition.check_pad_types()?;
             }
@@ -3591,6 +3682,7 @@ impl EffectiveRules {
                 DruConstraint::TrackWidth { min_nm, max_nm }
                 | DruConstraint::TextHeight { min_nm, max_nm }
                 | DruConstraint::TextThickness { min_nm, max_nm }
+                | DruConstraint::PadDrill { min_nm, max_nm }
                 | DruConstraint::ViaDiameter { min_nm, max_nm }
                 | DruConstraint::ViaDrill { min_nm, max_nm } => {
                     if !valid_dim(min_nm) || max_nm.is_some_and(|mx| !valid_dim(mx) || min_nm > mx)
@@ -3651,7 +3743,7 @@ impl EffectiveRules {
                     }
                 }
             }
-            if rule.severity == DruSeverity::Ignore {
+            if rule.severity == DruSeverity::Ignore || rule.constraint.native_grade_only() {
                 continue;
             }
             match rule.constraint {
@@ -3682,6 +3774,7 @@ impl EffectiveRules {
                 DruConstraint::ViaCount { .. }
                 | DruConstraint::TextHeight { .. }
                 | DruConstraint::TextThickness { .. }
+                | DruConstraint::PadDrill { .. }
                 | DruConstraint::SilkClearance { .. }
                 | DruConstraint::Disallow { .. }
                 | DruConstraint::DiffPairGap { .. }
@@ -3755,7 +3848,7 @@ impl EffectiveRules {
             layers: std::slice::from_ref(&layer_owned),
         };
         for rule in &self.dru_rules {
-            if rule.severity == DruSeverity::Ignore {
+            if rule.severity == DruSeverity::Ignore || rule.constraint.native_grade_only() {
                 continue;
             }
             if let Some(l) = &rule.layer {
@@ -3891,7 +3984,7 @@ impl EffectiveRules {
                 if span_b.is_empty() { &layers } else { span_b },
             );
             for rule in &self.dru_rules {
-                if rule.severity == DruSeverity::Ignore {
+                if rule.severity == DruSeverity::Ignore || rule.constraint.native_grade_only() {
                     continue;
                 }
                 let DruConstraint::Clearance { min_nm } = rule.constraint else {
@@ -3938,7 +4031,7 @@ impl EffectiveRules {
             let ia = self.make_item(net_a, kind_a, layers_a);
             let ib = self.make_item(net_b, kind_b, layers_b);
             for rule in &self.dru_rules {
-                if rule.severity == DruSeverity::Ignore {
+                if rule.severity == DruSeverity::Ignore || rule.constraint.native_grade_only() {
                     continue;
                 }
                 let DruConstraint::HoleClearance { min_nm } = rule.constraint else {
@@ -3982,7 +4075,7 @@ impl EffectiveRules {
             let ia = self.make_item(net_a, kind_a, layers_a);
             let ib = self.make_item(net_b, kind_b, layers_b);
             for rule in &self.dru_rules {
-                if rule.severity == DruSeverity::Ignore {
+                if rule.severity == DruSeverity::Ignore || rule.constraint.native_grade_only() {
                     continue;
                 }
                 let DruConstraint::HoleToHole { min_nm } = rule.constraint else {
@@ -4018,7 +4111,7 @@ impl EffectiveRules {
         if !self.dru_rules.is_empty() {
             let item = self.make_item(net_id, kind, layers);
             for rule in &self.dru_rules {
-                if rule.severity == DruSeverity::Ignore {
+                if rule.severity == DruSeverity::Ignore || rule.constraint.native_grade_only() {
                     continue;
                 }
                 let DruConstraint::EdgeClearance { min_nm } = rule.constraint else {
@@ -4062,7 +4155,7 @@ impl EffectiveRules {
         if !self.dru_rules.is_empty() {
             let item = self.make_item(net_id, DruItemKind::Via, span_layers);
             for rule in &self.dru_rules {
-                if rule.severity == DruSeverity::Ignore {
+                if rule.severity == DruSeverity::Ignore || rule.constraint.native_grade_only() {
                     continue;
                 }
                 if let Some(l) = &rule.layer {
@@ -4151,7 +4244,7 @@ impl EffectiveRules {
         let layers = [layer.to_owned()];
         let item = self.make_item(net_id, DruItemKind::Track, &layers);
         for rule in &self.dru_rules {
-            if rule.severity == DruSeverity::Ignore {
+            if rule.severity == DruSeverity::Ignore || rule.constraint.native_grade_only() {
                 continue;
             }
             let DruConstraint::Disallow { track: true, .. } = rule.constraint else {
@@ -4179,7 +4272,7 @@ impl EffectiveRules {
         }
         let item = self.make_item(net_id, DruItemKind::Via, span_layers);
         for rule in &self.dru_rules {
-            if rule.severity == DruSeverity::Ignore {
+            if rule.severity == DruSeverity::Ignore || rule.constraint.native_grade_only() {
                 continue;
             }
             let DruConstraint::Disallow { via: true, .. } = rule.constraint else {
@@ -4411,7 +4504,7 @@ fn resolve_rule_layers(
                 && !rule
                     .condition
                     .as_ref()
-                    .is_some_and(|c| c.requires_via(Side::A, true))
+                    .is_some_and(|c| c.requires_type(Side::A, true, "Via"))
             {
                 layer.require_copper_membership(aliases)?;
             }
@@ -4430,8 +4523,8 @@ fn resolve_rule_layers(
                     }
             );
             let known_via = [
-                only_via || condition.requires_via(Side::A, true),
-                condition.requires_via(Side::B, true),
+                only_via || condition.requires_type(Side::A, true, "Via"),
+                condition.requires_type(Side::B, true, "Via"),
             ];
             condition.resolve_layers(layers, aliases, known_via)?;
         }
@@ -4730,6 +4823,7 @@ pub fn resolve_effective_rules(input: &mut Input) -> Result<EffectiveRules, Fail
         .iter()
         .filter(|rule| {
             rule.severity != DruSeverity::Ignore
+                && !rule.constraint.native_grade_only()
                 && rule.layer.is_none()
                 && !rule.condition.as_ref().is_some_and(DruExpr::uses_layer)
         })
@@ -4969,7 +5063,7 @@ pub fn resolve_effective_rules(input: &mut Input) -> Result<EffectiveRules, Fail
         }
     }
     for rule in &dru_rules {
-        if rule.severity == DruSeverity::Ignore {
+        if rule.severity == DruSeverity::Ignore || rule.constraint.native_grade_only() {
             continue;
         }
         match rule.constraint {
@@ -5357,7 +5451,7 @@ mod tests {
         let error = parse_kicad_dru(br#"(version 1)
             (rule mixed (condition "A.Type == 'Pad' && (B.Type == 'Text' || B.Type == 'Via')")
                 (constraint silk_clearance (min 0.25mm)))
-            (rule plated (condition "A.isPlated()") (constraint hole_size (min 0.2mm)))
+            (rule plated (condition "A.isPlated('unexpected')") (constraint hole_size (min 0.2mm)))
             (rule duplicate (constraint text_height (min 1mm)) (constraint text_height (min 2mm)))"#)
             .unwrap_err();
         assert_eq!(error.status, Status::Unsupported);
@@ -5431,6 +5525,156 @@ mod tests {
                 "{condition}"
             );
         }
+    }
+
+    #[test]
+    fn plating_is_true_only_for_plated_holes_and_vias_in_either_position() {
+        use DruItemKind::*;
+        let item = |kind| DruItem {
+            net_id: 1,
+            net_name: "signal",
+            net_class: "Default",
+            class_members: &[],
+            kind,
+            layers: &[],
+        };
+        let front = parse_dru_condition("A.isPlated()").unwrap();
+        let other = parse_dru_condition("B.isPlated()").unwrap();
+        let opposite = parse_dru_condition("!A.isPlated() && B.isPlated()").unwrap();
+        for kind in [
+            Via,
+            ThroughHolePad,
+            MechanicalPad,
+            Pad,
+            Hole,
+            Track,
+            Graphic,
+            Zone,
+        ] {
+            let plated = matches!(kind, Via | ThroughHolePad);
+            assert_eq!(eval_dru_expr(&front, &item(kind), None), plated);
+            assert_eq!(
+                eval_dru_expr(&other, &item(Track), Some(&item(kind))),
+                plated
+            );
+            assert_eq!(
+                eval_dru_expr(&opposite, &item(kind), Some(&item(Via))),
+                !plated
+            );
+        }
+        assert!(!eval_dru_expr(&other, &item(Via), None));
+        for bad in [
+            "A.isPlated",
+            "isPlated()",
+            "A.isPlated('yes')",
+            "C.isPlated()",
+        ] {
+            assert!(parse_dru_condition(bad).is_err(), "{bad}");
+        }
+        assert!(parse_kicad_dru(
+            br#"(version 1)
+            (rule test (condition "B.isPlated()") (constraint hole_size (min 0.3mm)))"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn plated_geometry_respects_both_hole_clearances_and_fixed_drill_scope() {
+        use DruItemKind::{Hole, ThroughHolePad, Track, Via};
+        let mut q = layer_probe_input(serde_json::json!({}), "", "hole_clearance (min 0.1mm)");
+        q.custom_rules = Some(r#"(version 1)
+            (rule plated (condition "A.isPlated() && B.Type == 'Track' && A.Net != B.Net")
+                (constraint hole_clearance (min 0.91mm)))
+            (rule unplated (condition "!B.isPlated() && A.Type == 'Track' && A.Net != B.Net")
+                (constraint hole_clearance (min 0.73mm)))
+            (rule spacing (condition "A.isPlated() && B.isPlated() && A.Net != B.Net")
+                (constraint clearance (min 0.82mm)))
+            (rule drill (condition "A.isPlated()") (constraint hole_size (min 0.63mm)))
+            (rule mechanical (condition "!A.isPlated()") (constraint hole_size (min 1.15mm)))
+            (rule ring (condition "A.isPlated()") (constraint annular_width (min 0.28mm)))
+            (rule castellated (condition "A.Type == 'Pad' && A.Fabrication_Property == 'Castellated pad'")
+                (constraint hole_size (min 1.8mm)))"#.into());
+        let e = resolve_effective_rules(&mut q).unwrap();
+        e.validate().unwrap();
+        let all = &q.layers;
+        for (net, kind, clearance) in [
+            (1, ThroughHolePad, 910_000),
+            (1, Via, 910_000),
+            (0, Hole, 730_000),
+        ] {
+            assert_eq!(
+                e.pair_hole_clearance(net, kind, all, 2, Track, all),
+                clearance
+            );
+            assert_eq!(
+                e.pair_hole_clearance(2, Track, all, net, kind, all),
+                clearance
+            );
+        }
+        assert_eq!(
+            e.pair_clearance(1, Via, 2, ThroughHolePad, "F.Cu", None),
+            820_000
+        );
+        assert!(e.pair_clearance(1, Track, 2, ThroughHolePad, "F.Cu", None) < 820_000);
+        let (diam, drill) = e.via_dims_for(1, false, all).unwrap();
+        assert_eq!(drill, 630_000);
+        assert!(diam >= drill + 560_000);
+        let fixed = e.dru_rules.last().unwrap();
+        assert!(matches!(
+            fixed.constraint,
+            DruConstraint::PadDrill {
+                min_nm: 1_800_000,
+                ..
+            }
+        ));
+        assert!(fixed.constraint.native_grade_only());
+        let mut broken = e.clone();
+        broken.dru_rules.last_mut().unwrap().condition = None;
+        assert!(broken.validate().is_err());
+        let mut broken = e.clone();
+        broken.dru_rules.last_mut().unwrap().constraint = DruConstraint::ViaDrill {
+            min_nm: 300_000,
+            max_nm: None,
+        };
+        assert!(broken.validate().is_err());
+    }
+
+    #[test]
+    fn pad_fabrication_checks_never_admit_a_branch_that_can_affect_routing() {
+        let prop = "A.Fabrication_Property == 'Castellated pad'";
+        let pad = "A.Type == 'Pad'";
+        let hole = "hole_size";
+        for (condition, kind) in [
+            (prop.to_owned(), hole),
+            (format!("{pad} || {prop}"), hole),
+            (format!("({pad} || A.isPlated()) && {prop}"), hole),
+            (format!("!({pad} && {prop})"), hole),
+            (format!("A.Type == 'P*' && {prop}"), hole),
+            (format!("{pad} && {prop}"), "clearance"),
+            (format!("{pad} && {prop}"), "hole_clearance"),
+            (format!("{pad} && A.Fabrication_Property == ''"), hole),
+        ] {
+            let raw = format!(
+                r#"(version 1) (rule probe (condition "{condition}") (constraint {kind} (min 0.65mm)))"#
+            );
+            let err = parse_kicad_dru(raw.as_bytes()).unwrap_err();
+            assert_eq!(err.status, Status::Unsupported, "{raw}");
+            assert!(
+                err.reason.contains("Fabrication_Property"),
+                "{}",
+                err.reason
+            );
+        }
+        let mixed = parse_kicad_dru(
+            br#"(version 1)
+            (rule probe (condition "A.Type == 'Pad' && A.Fabrication_Property == A.Type")
+                (constraint hole_size (min 0.65mm)))"#,
+        )
+        .unwrap_err();
+        assert_eq!(mixed.status, Status::Unsupported);
+        assert!(mixed
+            .reason
+            .contains("comparison between different KiCad item properties"));
     }
 
     #[test]

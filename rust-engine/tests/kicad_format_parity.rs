@@ -1383,6 +1383,21 @@ fn streaming_parser_preserves_token_errors_and_escaped_pad_values() {
 
 #[test]
 fn validate_native_pad_scalars_and_fallback_triggers() {
+    assert!(matches!(
+        validate_native_pad_scalars(
+            br#"(kicad_pcb (footprint "FP" (pad "1" smd roundrect (size 2 1)
+                (roundrect_rratio 0.1) (chamfer_ratio 0.25) (chamfer top_left))))"#
+        ),
+        Err(FormatError::Fallback(FallbackReason::UnsupportedNativeFeature, reason))
+            if reason.contains("chamfered pad")
+    ));
+    assert!(matches!(
+        validate_native_pad_scalars(
+            br#"(kicad_pcb (footprint "FP" (pad "1" thru_hole roundrect (size 2 1)
+                (drill 0.5) (chamfer_ratio 0.25) (chamfer top_right))))"#
+        ),
+        Err(FormatError::Unsupported(_))
+    ));
     assert!(validate_native_pad_scalars(
         br#"(kicad_pcb (property "note" "(pad x (size 0 1) (roundrect_rratio 9))"))"#
     )
