@@ -3,6 +3,7 @@ mod dangling;
 mod early_drc;
 mod exit_search;
 mod legacy_fields;
+mod lettering;
 #[cfg(target_os = "linux")]
 mod lifetime;
 mod measured_refill;
@@ -6119,6 +6120,12 @@ fn execute_phase5_and_publish<'scope>(
         return Err(err);
     }
     let t_pub = Instant::now();
+    // Both backends must preserve the original outlines, even when KiCad
+    // has already normalized the board used for the initial DRC.
+    if let Err(msg) = lettering::verify(&admitted.source_bytes, &candidate_bytes) {
+        push_failed_phase(result, "final_publish", t_pub.elapsed(), msg.clone(), None);
+        return Err((OperationStatus::NativeValidationFailed, msg));
+    }
     let dest_name = match config.output.file_name() {
         Some(name) => name,
         None => {

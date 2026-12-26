@@ -292,6 +292,14 @@ proposal retains explicit setup options and KiCad's migrated plot layer
 mapping. A separate native refill must reproduce the entire graded file
 byte for byte and pass the DRC and connectivity checks before publication.
 
+When a font is missing, KiCad can substitute a different glyph shape on
+the first load. Even two identical refills can then agree on changed
+lettering. Before publishing, both backends compare each original
+`render_cache` and layer with the saved board by item UUID. A missing,
+ambiguous or changed outline blocks publication. Equivalent decimal
+coordinates are accepted without rounding. This check covers stored
+outlines only. It cannot verify text that lacks a source outline.
+
 If the source has a KiCad project or custom rule file, the router publishes
 each one beside the PCB under the output basename. For example,
 `routed.kicad_pcb` uses `routed.kicad_pro` and `routed.kicad_dru`.
