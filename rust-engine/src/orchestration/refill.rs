@@ -9,6 +9,8 @@ pub(super) struct RefilledCopper {
     pub(super) teardrops: Vec<CopperGraphic>,
     pub(super) introduced_violations: usize,
     #[serde(skip)]
+    pub(super) islands: Option<super::stitch::Islands>,
+    #[serde(skip)]
     pub(super) native_detail: Option<String>,
     #[serde(default)]
     pub(super) thermal_contacts: std::collections::BTreeSet<(String, String)>,
@@ -83,6 +85,13 @@ pub(super) fn repair(
     repair_with_threads(input, copper, first, control, 1)
 }
 
+fn reject_routing(first: &mut Output, status: Status) {
+    first.status = status;
+    first.added_tracks.clear();
+    first.added_vias.clear();
+    first.removed_track_ids.clear();
+}
+
 pub(super) fn repair_with_threads(
     mut input: Input,
     mut copper: RefilledCopper,
@@ -90,7 +99,15 @@ pub(super) fn repair_with_threads(
     control: crate::budget::RouteControl,
     threads: usize,
 ) -> Result<(), (OperationStatus, String)> {
-    if copper.introduced_violations > 0 {
+    let consistent = match &copper.islands {
+        Some(flags) => {
+            !flags.is_empty()
+                && flags.len() == copper.introduced_violations
+                && copper.thermal_contacts.is_empty()
+        }
+        None => copper.introduced_violations == 0,
+    };
+    if !consistent {
         return Err((
             OperationStatus::NativeValidationFailed,
             format!(
@@ -122,6 +139,30 @@ pub(super) fn repair_with_threads(
         crate::InputCopper::append_draft(&mut input, &first.added_tracks, &first.added_vias);
     input.max_expansions = input.max_expansions.saturating_sub(first.expanded_states);
     input.limits.max_work = input.limits.max_work.saturating_sub(first.work_used);
+    if let Some(flags) = copper.islands.as_ref() {
+        let mut tried = 0;
+        let mut spent = 0;
+        let added = super::stitch::propose(&input, flags, control, &mut tried, &mut spent);
+        first.expanded_states += tried;
+        first.work_used += spent;
+        input.max_expansions = input.max_expansions.saturating_sub(tried);
+        input.limits.max_work = input.limits.max_work.saturating_sub(spent);
+        let Some(vias) = added.map_err(|failure| {
+            reject_routing(first, failure.status);
+            (map_routing_status(failure.status), failure.reason)
+        })?
+        else {
+            return Err((
+                OperationStatus::NativeValidationFailed,
+                format!(
+                    "no legal stitch for {}",
+                    copper.native_detail.as_deref().unwrap_or("isolated fill")
+                ),
+            ));
+        };
+        input.vias.extend_from_slice(&vias);
+        first.added_vias.extend(vias);
+    }
     let remainder = if input.max_expansions == 0 {
         Err((
             Status::BudgetExhausted,
@@ -158,11 +199,8 @@ pub(super) fn repair_with_threads(
     };
     first.expanded_states += extra.expanded_states;
     first.work_used += extra.work_used;
-    first.status = extra.status;
     if extra.status != Status::Complete {
-        first.added_tracks.clear();
-        first.added_vias.clear();
-        first.removed_track_ids.clear();
+        reject_routing(first, extra.status);
         return Err((
             map_routing_status(extra.status),
             extra
@@ -176,6 +214,7 @@ pub(super) fn repair_with_threads(
             "zone repair attempted to remove fixed copper".into(),
         ));
     }
+    first.status = extra.status;
     first.added_tracks.extend(extra.added_tracks);
     first.added_vias.extend(extra.added_vias);
     Ok(())
@@ -230,6 +269,7 @@ mod tests {
                 zones: BTreeMap::new(),
                 teardrops: vec![],
                 introduced_violations: 0,
+                islands: None,
                 native_detail: None,
                 thermal_contacts: Default::default(),
             };

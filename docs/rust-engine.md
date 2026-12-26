@@ -346,6 +346,18 @@ to Rust. Rust can join the islands once using the original operation's
 remaining work and expansion budgets. Its previous tracks and vias are fixed
 during this search. It reapplies the combined routing edits to the original
 board and repeats connectivity, DRC and pour checks before publication.
+
+When all new violations are `isolated_copper` warnings, Rust can try a
+through via to reconnect each isolated polygon. This requires a full-board
+route, a saved island flag for every warning on its zone and a unique match
+to the measured polygon. The via must fit inside that polygon and inside
+unflagged fill of the same net on another layer. The engine checks the
+ordinary via rules, including clearances to earlier proposed vias. It
+charges each search against the remaining budget. The candidate must still
+pass a fresh native refill and all publication checks. A missing or
+ambiguous match, or an island without a legal via site, rules out this
+repair. The original board stays unchanged.
+
 When `--threads` is 2 or more and distinct completed portfolio arms exist, Rust
 also checks whether an alternate arm with fewer vias or shorter track length
 than the refill-repaired primary (or any completed alternate when primary repair

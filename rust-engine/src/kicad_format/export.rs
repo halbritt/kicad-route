@@ -6307,3 +6307,76 @@ pub fn verify_added_copper_sizes(
     }
     Ok(())
 }
+
+/// Match explicit island flags to the checked, centered KiCad polygons.
+/// One DRC location can represent several islands. Never choose by location.
+pub(crate) fn isolated_fills(
+    bytes: &[u8],
+    shift: Point,
+    fills: &BTreeMap<String, Vec<ZoneLayerFill>>,
+    expected: &BTreeMap<String, usize>,
+) -> Option<std::collections::BTreeSet<(String, String, usize)>> {
+    let root = parse_single_root(std::str::from_utf8(bytes).ok()?, false).ok()?;
+    let mut result = std::collections::BTreeSet::new();
+    let mut counts = BTreeMap::<String, usize>::new();
+    // Index by borrowed coordinates. Scanning a whole layer for each
+    // marker can otherwise be quadratic in the number of disconnected fills.
+    let mut index = BTreeMap::new();
+    for id in expected.keys() {
+        for layer in fills.get(id)? {
+            let mut rings = BTreeMap::new();
+            for (i, p) in layer.polygons.iter().enumerate() {
+                if p.holes.is_empty() {
+                    rings
+                        .entry(p.outer.as_slice())
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(i));
+                }
+            }
+            if index
+                .insert((id.as_str(), layer.layer.as_str()), rings)
+                .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    for z in root.find_children("zone") {
+        for f in z.find_children("filled_polygon") {
+            let mut markers = f.find_children("island");
+            let Some(marker) = markers.next() else {
+                continue;
+            };
+            if markers.next().is_some() || marker.children().len() != 1 {
+                return None;
+            }
+            match marker.children().first()?.as_str()? {
+                "yes" => {}
+                "no" => continue,
+                _ => return None,
+            }
+            let id = parse_uuid_node(z)?;
+            let layer = node_layer_name(f)?;
+            let rings = index.get(&(id.as_str(), layer))?;
+            let mut points = Vec::new();
+            for xy in f.find_child("pts")?.find_children("xy") {
+                let mut p = parse_xy_pair(xy).ok()?;
+                for i in 0..2 {
+                    p[i] = p[i].checked_add(shift[i])?;
+                }
+                points.push(p);
+            }
+            let ring = simplify_ring(&points);
+            let i = (*rings.get(ring.as_slice())?)?;
+            if !result.insert((id.clone(), layer.to_owned(), i)) {
+                return None;
+            }
+            let n = counts.entry(id.clone()).or_default();
+            *n += 1;
+            if *n > *expected.get(&id)? {
+                return None;
+            }
+        }
+    }
+    (!result.is_empty() && &counts == expected).then_some(result)
+}

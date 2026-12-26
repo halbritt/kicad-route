@@ -8,8 +8,7 @@ from tests.test_rust_engine_native import (
 )
 
 
-def test_fill_isolated_by_foreign_track(native_board, tmp_path, guarded_cli):
-    run, _ = guarded_cli
+def _plane_cut(native_board):
     board = pcbnew.LoadBoard(str(native_board))
     board.SetCopperLayerCount(4)
     anchor, = board.GetTracks()
@@ -33,6 +32,12 @@ def test_fill_isolated_by_foreign_track(native_board, tmp_path, guarded_cli):
     zone.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_NEVER)
     _add_rect_outline(zone.Outline(), 8_000_000, 4_000_000, 12_000_000, 17_000_000)
     board.Add(zone)
+    return board, zone
+
+
+def test_fill_isolated_by_foreign_track(native_board, tmp_path, guarded_cli):
+    run, _ = guarded_cli
+    board, zone = _plane_cut(native_board)
     assert pcbnew.SaveBoard(str(native_board), board)
     original = native_board.read_bytes()
 
@@ -72,6 +77,48 @@ def test_fill_isolated_by_foreign_track(native_board, tmp_path, guarded_cli):
     assert not op['publication']['published'] and not output.exists()
     assert native_board.read_bytes() == original
     assert 'isolated_copper' in op['reason'] and zone.m_Uuid.AsString() in op['reason']
+
+
+def test_isolated_fill_can_reconnect_through_back_plane(native_board, tmp_path, guarded_cli):
+    run, _ = guarded_cli
+    board, zone = _plane_cut(native_board)
+    back = pcbnew.ZONE(board)
+    back.SetLayer(pcbnew.B_Cu)
+    back.SetNet(zone.GetNet())
+    _add_rect_outline(back.Outline(), 8_000_000, 4_000_000, 12_000_000, 17_000_000)
+    board.Add(back)
+    anchor = pcbnew.PCB_VIA(board)
+    anchor.SetPosition(pcbnew.VECTOR2I(10_000_000, 14_000_000))
+    anchor.SetWidth(600_000)
+    anchor.SetDrill(300_000)
+    anchor.SetNet(zone.GetNet())
+    anchor.SetLocked(True)
+    board.Add(anchor)
+    assert pcbnew.SaveBoard(str(native_board), board)
+    original = native_board.read_bytes()
+
+    output = tmp_path / 'routed.kicad_pcb'
+    proc = run([str(_built_rust_engine(run)), 'route-native', str(native_board),
+                str(output), '--protect', 'existing', '--threads', '1'], check=False)
+    op = json.loads(proc.stdout)
+    assert proc.returncode == 0 and op['status'] == 'complete', op
+    assert op['publication']['published'] and native_board.read_bytes() == original
+    assert any(p['phase'] == 'rust_refill_repair' and p['status'] == 'ok' for p in op['phases'])
+    assert op['routing']['added_via_count'] == 1
+    final = pcbnew.LoadBoard(str(output))
+    vias = {v.m_Uuid.AsString(): v for v in final.GetTracks() if isinstance(v, pcbnew.PCB_VIA)}
+    fixed = vias.pop(anchor.m_Uuid.AsString())
+    assert fixed.IsLocked() and fixed.GetPosition() == anchor.GetPosition()
+    stitch, = vias.values()
+    assert stitch.GetNetname() == fixed.GetNetname() == zone.GetNetname()
+    assert stitch.GetY() < 10_000_000
+    report = tmp_path / 'fresh.json'
+    run(['kicad-cli', 'pcb', 'drc', '--severity-all', '--all-track-errors',
+         '--format', 'json', '--output', str(report), '--refill-zones', str(output)])
+    fresh = json.loads(report.read_text())
+    assert not fresh['unconnected_items']
+    assert not [v for v in fresh['violations']
+                if v['severity'] == 'error' or v['type'] == 'isolated_copper']
 
 
 def test_shadow_predictor_against_true_cut_and_clear_corridor(native_board, tmp_path, guarded_cli):

@@ -41,3 +41,19 @@ retained zero opens, zero new errors and unchanged footprint/pad geometry.
 The six-layer unroutable control remained unroutable. All seven cases retained
 their original request hashes, expansion counts and work charges. The runs used
 KiCad 10.0.8, Cargo 1.99.1 and the repository's locked dependencies.
+
+## Reconnecting an isolated pour
+
+The paired regression in `tests/test_rust_engine_refill.py` keeps the
+original refusal case and adds a back-layer zone with a locked anchor via
+on the same net. The foreign track still cuts the front pour. Now the
+engine can join the isolated region to the supported back plane with one
+through via. The test verifies the retained anchor, the new via's net,
+the source bytes and an independent KiCad refill with no errors, isolated
+copper or opens.
+
+A DRC marker can identify a zone without uniquely identifying the cut.
+Rust uses the saved polygon flags and checks the count per zone, including
+repeated findings. It rejects mixed violations and ambiguous matches.
+Only the draft changes during the repair. KiCad checks the whole combined
+output under the original rules before publication.

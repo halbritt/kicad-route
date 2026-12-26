@@ -3703,6 +3703,7 @@ struct PourFactsReport {
 
 mod pour;
 mod stable_pour;
+mod stitch;
 
 #[allow(clippy::too_many_arguments)]
 fn run_pour_facts_check(
@@ -3791,6 +3792,7 @@ fn build_refilled_copper(
 ) -> Result<Option<refill::RefilledCopper>, (OperationStatus, String)> {
     let mut thermals: Vec<serde_json::Value> = Vec::new();
     let mut nonthermal_count = 0usize;
+    let mut isolated = BTreeMap::<String, usize>::new();
     for (key, count) in introduced {
         let parsed: serde_json::Value = serde_json::from_str(key).map_err(|e| {
             (
@@ -3802,9 +3804,16 @@ fn build_refilled_copper(
             thermals.push(parsed);
         } else {
             nonthermal_count += *count;
+            if let Some(id) = stitch::warning_zone(&parsed) {
+                *isolated.entry(id.to_owned()).or_default() += *count;
+            }
         }
     }
-    if opens.is_empty() && (thermals.is_empty() || nonthermal_count > 0) {
+    let isolated = (!isolated.is_empty()
+        && thermals.is_empty()
+        && isolated.values().sum::<usize>() == nonthermal_count)
+        .then_some(isolated);
+    if opens.is_empty() && isolated.is_none() && (thermals.is_empty() || nonthermal_count > 0) {
         return Ok(None);
     }
     let data = export::extract_route_refill(saved_board_bytes, shift, input, plan)
@@ -3837,7 +3846,11 @@ fn build_refilled_copper(
             }
         }
     }
+    let islands = isolated.and_then(|expected| {
+        export::isolated_fills(saved_board_bytes, shift, &data.zones, &expected)
+    });
     Ok(Some(refill::RefilledCopper {
+        islands,
         zones: data.zones,
         teardrops: data.teardrops,
         introduced_violations: nonthermal_count,
