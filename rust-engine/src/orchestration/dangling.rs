@@ -147,7 +147,14 @@ fn unconstrained_route(input: &Input, plan: &Output) -> bool {
 // Use only generated, surviving copper as evidence. A dangling end can
 // extend past an interior junction. Dropping the whole segment would split
 // the two remaining runs. The next native refill still checks the result.
-fn shorten_to_junction(branch: &mut Track, peers: &[Track], marked: &BTreeSet<&str>) -> bool {
+fn shorten_to_junction(
+    branch: &mut Track,
+    plan: &Output,
+    marked: &BTreeSet<&str>,
+    work: &mut u64,
+    limit: u64,
+) -> bool {
+    let peers = &plan.added_tracks;
     let touches = |a: &Track, b: &Track| {
         segments_near(
             a.start,
@@ -164,9 +171,20 @@ fn shorten_to_junction(branch: &mut Track, peers: &[Track], marked: &BTreeSet<&s
             && !marked.contains(t.id.as_str())
             && touches(t, branch)
     });
-    let (Some(a), Some(b), None) = (contacts.next(), contacts.next(), contacts.next()) else {
+    let Some(a) = contacts.next() else {
         return false;
     };
+    let Some(b) = contacts.next() else {
+        let scan = plan.added_vias.len() as u64;
+        if scan > limit.saturating_sub(*work) {
+            return false;
+        }
+        *work += scan;
+        return shorten_to_via(branch, a, &plan.added_vias, marked);
+    };
+    if contacts.next().is_some() {
+        return false;
+    }
     if touches(a, b) {
         return false;
     }
@@ -199,6 +217,67 @@ fn shorten_to_junction(branch: &mut Track, peers: &[Track], marked: &BTreeSet<&s
     true
 }
 
+// A via can be the second live contact. A trace ending against the side
+// of this branch need not reach its exact centerline. Stop at the nearest
+// point on the original run, keeping only copper already in the plan.
+fn shorten_to_via(branch: &mut Track, peer: &Track, vias: &[Via], marked: &BTreeSet<&str>) -> bool {
+    use crate::geometry::{track_connects_via, via_anchored_on_track};
+    let mut candidates = vias.iter().filter(|v| {
+        v.net == branch.net && !marked.contains(v.id.as_str()) && track_connects_via(branch, v)
+    });
+    let (Some(via), None) = (candidates.next(), candidates.next()) else {
+        return false;
+    };
+    if (branch.layer != via.start_layer && branch.layer != via.end_layer)
+        || track_connects_via(peer, via)
+    {
+        return false;
+    }
+    let anchor = via.at;
+    let reverse = anchor == branch.end;
+    if !reverse && anchor != branch.start {
+        return false;
+    }
+    let end = if reverse { branch.start } else { branch.end };
+    let d = [end[0] - anchor[0], end[1] - anchor[1]];
+    if d[0] != 0 && d[1] != 0 && d[0].abs() != d[1].abs() {
+        return false;
+    }
+    let u = d.map(i64::signum);
+    let norm = u[0] * u[0] + u[1] * u[1];
+    let span = d[0].abs().max(d[1].abs());
+    if span < 2 {
+        return false;
+    }
+    let diameter = i128::from(branch.width_nm.min(peer.width_nm));
+    let mut ends = [peer.start, peer.end]
+        .into_iter()
+        .filter(|&p| point_near_segment(p, anchor, end, diameter, true));
+    let (Some(p), None) = (ends.next(), ends.next()) else {
+        return false;
+    };
+    let at = (p[0] - anchor[0]) * u[0] + (p[1] - anchor[1]) * u[1];
+    let step = (at + norm / 2).div_euclid(norm);
+    if !(1..span).contains(&step) {
+        return false;
+    }
+    let q = [anchor[0] + step * u[0], anchor[1] + step * u[1]];
+    if !point_near_segment(p, q, q, diameter, true) {
+        return false;
+    }
+    let mut trimmed = branch.clone();
+    if reverse {
+        trimmed.start = q
+    } else {
+        trimmed.end = q
+    }
+    if !via_anchored_on_track(via, &trimmed) || !tracks_land_together(&trimmed, peer) {
+        return false;
+    }
+    *branch = trimmed;
+    true
+}
+
 /// Keep the original plan as the contact snapshot throughout the pass.
 /// Never rely on a track that the same report marked for removal.
 pub(super) fn clean_measured(
@@ -221,7 +300,7 @@ pub(super) fn clean_measured(
             return false;
         }
         *work += scan;
-        shorten_to_junction(t, &plan.added_tracks, marked)
+        shorten_to_junction(t, plan, marked, work, input.limits.max_work)
     });
     changed
 }
@@ -503,27 +582,136 @@ mod tests {
         }
     }
 
+    fn via_tail() -> (Input, Output) {
+        let (mut input, mut plan) = loose_tail();
+        input.layers = vec!["F.Cu".into(), "B.Cu".into()];
+        plan.added_tracks.remove(0);
+        let (_, _, mut via, _) = detached_fixture();
+        via.id = "00000000-0000-0000-0000-000000000004".into();
+        via.at = plan.added_tracks[0].start;
+        plan.added_vias.push(via);
+        plan.added_tracks[1].start[1] = 35_000;
+        (input, plan)
+    }
+
+    #[test]
+    fn cuts_only_the_overhang_past_a_landing_from_a_via() {
+        for (end, landing, projection) in [
+            ([4_000_000, 0], [2_000_000, 35_000], [2_000_000, 0]),
+            ([0, -4_000_000], [35_000, -2_000_000], [0, -2_000_000]),
+            (
+                [-4_000_000, 4_000_000],
+                [-2_000_000, 2_000_001],
+                [-2_000_001, 2_000_001],
+            ),
+        ] {
+            for reverse in [false, true] {
+                let (mut input, mut plan) = via_tail();
+                input.limits.max_work = 23;
+                let [branch, peer] = plan.added_tracks.as_mut_slice() else {
+                    unreachable!()
+                };
+                branch.end = end;
+                if reverse {
+                    std::mem::swap(&mut branch.start, &mut branch.end)
+                }
+                peer.start = landing;
+                peer.end = [landing[0] + 1_000_000, landing[1] + 1_000_000];
+                let mut work = 20;
+                let mut tracks = plan.added_tracks.clone();
+                assert!(clean_measured(
+                    &input,
+                    &plan,
+                    &BTreeSet::from([ID]),
+                    &mut tracks,
+                    &mut work
+                ));
+                let mut expected = plan.added_tracks.clone();
+                if reverse {
+                    expected[0].start = projection
+                } else {
+                    expected[0].end = projection
+                }
+                assert_eq!(tracks, expected);
+                assert_eq!(work, 23);
+                assert_ne!(tracks, plan.added_tracks);
+            }
+        }
+    }
+
+    #[test]
+    fn via_tail_requires_one_surviving_anchor_and_an_interior_landing() {
+        let (_, plan) = via_tail();
+        let reject = |p: &Output, marked: BTreeSet<&str>| {
+            let mut t = p.added_tracks[0].clone();
+            assert!(!shorten_to_junction(&mut t, p, &marked, &mut 0, u64::MAX));
+            assert_eq!(t, p.added_tracks[0]);
+        };
+        reject(&plan, BTreeSet::from([ID, plan.added_vias[0].id.as_str()]));
+        for change in [
+            (|p: &mut Output| p.added_vias[0].net += 1) as fn(&mut Output),
+            |p| p.added_vias[0].at[0] += 1,
+            |p| p.added_vias[0].start_layer = "In1.Cu".into(),
+            |p| p.added_tracks[1].start[1] = 50_001,
+            |p| p.added_tracks[1].start[0] = 4_000_000,
+            |p| p.added_tracks[1].start[0] = 100_000,
+            |p| p.added_tracks[1].end[1] = 0,
+            |p| p.added_tracks[1].start[1] = -400_000,
+            |p| p.added_tracks[0].end[1] = 3,
+            |p| {
+                let mut second = p.added_vias[0].clone();
+                second.id = "00000000-0000-0000-0000-000000000005".into();
+                second.at[0] = 3_000_000;
+                p.added_vias.push(second);
+            },
+        ] {
+            let mut p = plan.clone();
+            change(&mut p);
+            reject(&p, BTreeSet::from([ID]));
+        }
+    }
+
+    #[test]
+    fn via_scan_stays_inside_the_remaining_work_budget() {
+        let (mut input, plan) = via_tail();
+        input.limits.max_work = 22;
+        let mut tracks = plan.added_tracks.clone();
+        let mut work = 20;
+        assert!(clean_measured(
+            &input,
+            &plan,
+            &BTreeSet::from([ID]),
+            &mut tracks,
+            &mut work
+        ));
+        assert_eq!(work, 22);
+        assert_eq!(tracks, plan.added_tracks[1..]);
+    }
+
     #[test]
     fn respects_integer_rounding_at_an_oblique_junction() {
         let (_, mut plan) = loose_tail();
-        let tracks = &mut plan.added_tracks;
-        tracks[1].end = [4_000_000, 1_000_001];
-        tracks[2].start = [2_000_000, 500_001];
-        let mut branch = tracks[1].clone();
+        plan.added_tracks[1].end = [4_000_000, 1_000_001];
+        plan.added_tracks[2].start = [2_000_000, 500_001];
+        let mut branch = plan.added_tracks[1].clone();
         assert!(shorten_to_junction(
             &mut branch,
-            tracks,
-            &BTreeSet::from([ID])
+            &plan,
+            &BTreeSet::from([ID]),
+            &mut 0,
+            u64::MAX
         ));
-        assert_eq!(branch.end, tracks[2].start);
-        tracks[2].start[1] += 1;
-        let mut untouched = tracks[1].clone();
+        assert_eq!(branch.end, plan.added_tracks[2].start);
+        plan.added_tracks[2].start[1] += 1;
+        let mut untouched = plan.added_tracks[1].clone();
         assert!(!shorten_to_junction(
             &mut untouched,
-            tracks,
-            &BTreeSet::from([ID])
+            &plan,
+            &BTreeSet::from([ID]),
+            &mut 0,
+            u64::MAX
         ));
-        assert_eq!(untouched, tracks[1]);
+        assert_eq!(untouched, plan.added_tracks[1]);
     }
 
     #[test]
@@ -531,8 +719,18 @@ mod tests {
         let (_, plan) = loose_tail();
         let refuse = |v: Vec<Track>| {
             let mut t = v[1].clone();
-            assert!(!shorten_to_junction(&mut t, &v, &BTreeSet::from([ID])));
-            assert_eq!(t, v[1]);
+            let sample = Output {
+                added_tracks: v,
+                ..plan.clone()
+            };
+            assert!(!shorten_to_junction(
+                &mut t,
+                &sample,
+                &BTreeSet::from([ID]),
+                &mut 0,
+                u64::MAX
+            ));
+            assert_eq!(t, sample.added_tracks[1]);
         };
         let mut peers = plan.added_tracks.clone();
         peers[2].start[1] = -500_000;
