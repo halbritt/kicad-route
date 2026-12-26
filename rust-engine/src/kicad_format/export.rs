@@ -681,6 +681,63 @@ fn check_single_text_node(
     Ok(())
 }
 
+// KiCad resolves the board title block before project variables and
+// cached properties. Unset fields render as the empty string. The native
+// exporter still has to render the exact glyphs, including mirroring.
+fn fixed_title_fields(root: &SexprNode<'_>) -> BTreeSet<&'static str> {
+    const FIELDS: [&str; 13] = [
+        "${TITLE}",
+        "${REVISION}",
+        "${COMPANY}",
+        "${ISSUE_DATE}",
+        "${COMMENT1}",
+        "${COMMENT2}",
+        "${COMMENT3}",
+        "${COMMENT4}",
+        "${COMMENT5}",
+        "${COMMENT6}",
+        "${COMMENT7}",
+        "${COMMENT8}",
+        "${COMMENT9}",
+    ];
+    let mut fixed = BTreeSet::from(FIELDS);
+    let mut titles = root.find_children("title_block");
+    let Some(title) = titles.next() else {
+        return fixed;
+    };
+    if titles.next().is_some() {
+        return BTreeSet::new();
+    }
+    let mut seen = [false; FIELDS.len()];
+    for field in title.children() {
+        let args = field.children();
+        let key = match field.head() {
+            Some("title") => 0,
+            Some("rev") => 1,
+            Some("company") => 2,
+            Some("date") => 3,
+            Some("comment") if args.len() == 2 => {
+                let Some([n @ b'1'..=b'9']) = args[0].as_str().map(str::as_bytes) else {
+                    return BTreeSet::new();
+                };
+                4 + usize::from(*n - b'1')
+            }
+            _ => return BTreeSet::new(),
+        };
+        if (key < 4 && args.len() != 1) || seen[key] {
+            return BTreeSet::new();
+        }
+        seen[key] = true;
+        let Some(value) = args.last().and_then(SexprNode::as_str) else {
+            return BTreeSet::new();
+        };
+        if value == "CURRENT_DATE" || value.contains("${") || value.contains("@{") {
+            fixed.remove(FIELDS[key]);
+        }
+    }
+    fixed
+}
+
 pub(crate) fn check_pcb_text_variables(
     root: &SexprNode<'_>,
     pro_vars: Option<&BTreeMap<String, String>>,
@@ -693,11 +750,24 @@ pub(crate) fn check_pcb_text_variables(
             .chain(root.find_children("module"))
             .any(|fp| fp.find_child("variant").is_some());
 
+    let titles = std::cell::OnceCell::new();
     for child in root.children() {
         let tag = child.head().unwrap_or("");
         match tag {
             "gr_text" | "gr_text_box" => {
                 if let Some(layer) = node_layer_name(child) {
+                    if tag == "gr_text"
+                        && !has_variants
+                        && (is_copper_layer_name(layer) || is_mask_layer_name(layer))
+                        && node_text_value(child, tag).is_some_and(|text| {
+                            text.starts_with("${")
+                                && titles
+                                    .get_or_init(|| fixed_title_fields(root))
+                                    .contains(text)
+                        })
+                    {
+                        continue;
+                    }
                     check_single_text_node(child, tag, layer, has_variants, None, pro_vars)?;
                 }
             }

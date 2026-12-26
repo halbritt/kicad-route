@@ -1652,6 +1652,21 @@ def _extract_npth_mask_apertures(pad, settings):
     return out
 
 
+def _board_title_value(board, text):
+    fields = board.GetTitleBlock()
+    readers = {
+        '${TITLE}': fields.GetTitle,
+        '${REVISION}': fields.GetRevision,
+        '${ISSUE_DATE}': fields.GetDate,
+        '${COMPANY}': fields.GetCompany,
+    }
+    if text in readers:
+        return readers[text]()
+    if match := re.fullmatch(r'\$\{COMMENT([1-9])\}', text):
+        return fields.GetComment(int(match[1]) - 1)
+    return None
+
+
 def _check_text_context(item, has_variants):
     if not isinstance(item, pcbnew.EDA_TEXT) or not item.HasTextVars():
         return
@@ -1680,6 +1695,10 @@ def _check_text_context(item, has_variants):
     if type(item) is pcbnew.PCB_TEXT:
         if text == '${LAYER}':
             value = item.GetLayerName()
+        elif footprint is None and not has_variants:
+            value = _board_title_value(item.GetBoard(), text)
+            if value is not None and (value == 'CURRENT_DATE' or '@{' in value):
+                value = None
         elif footprint is not None and not has_variants:
             if text == '${REFERENCE}':
                 value = footprint.GetReference()

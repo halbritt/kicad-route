@@ -135,6 +135,70 @@ def test_native_export_and_apply_refuse_contextual_artwork(
     assert not destination.exists()
 
 
+@pytest.mark.parametrize('mode', ['auto', 'python'])
+@pytest.mark.parametrize('revision', ['', 'RevB', '${FILENAME}', '${REVISION}', 'CURRENT_DATE'])
+def test_public_route_title_block_preserves_artwork(tmp_path, guarded_cli, revision, mode):
+    run, _ = guarded_cli
+    source = _make_rect_board(tmp_path / 'original.kicad_pcb', 0, 0, 30_000_000, 20_000_000)
+    board = pcbnew.LoadBoard(str(source))
+    title = board.GetTitleBlock()
+    title.SetRevision(revision)
+    title.SetComment(8, 'B')
+    board.SetTitleBlock(title)
+    copper = add_text(board, pcbnew.F_Cu, '${REVISION}', 2, 2)
+    mask = add_text(board, pcbnew.B_Mask, '${COMMENT9}', 15, 6)
+    next(d for d in board.GetDrawings() if d.m_Uuid.AsString() == mask).SetMirrored(True)
+    assert pcbnew.SaveBoard(str(source), board)
+    project = json.loads((ROOT / 'fixtures/route_demo/route_demo.kicad_pro').read_bytes())
+    project['text_variables'] = {'REVISION': '${PROJECTNAME}', 'COMMENT9': 'Conflicting'}
+    source.with_suffix('.kicad_pro').write_text(json.dumps(project))
+    original = source.read_bytes()
+    operation = tmp_path / 'operation.json'
+    output = tmp_path / 'renamed.kicad_pcb'
+    result = run([str(_built_rust_engine(run)), 'route-native', str(source), str(output),
+                  '--bridge-mode', mode, '--operation-result', str(operation)], check=False)
+    report = json.loads(operation.read_bytes())
+    assert source.read_bytes() == original
+    if revision not in ('', 'RevB'):
+        assert (result.returncode, report['status']) == (2, 'unsupported')
+        assert not output.exists() and not output.with_suffix('.kicad_pro').exists()
+        assert any(copper in p.get('detail', '') and '${REVISION}' in p['detail']
+                   for p in report['phases'] if p['phase'] == 'native_export')
+        return
+    assert (result.returncode, report['status']) == (0, 'complete'), result.stderr
+    assert output.with_suffix('.kicad_pro').read_bytes() == source.with_suffix('.kicad_pro').read_bytes()
+
+    def artwork(path):
+        saved = pcbnew.LoadBoard(str(path))
+        texts = {d.m_Uuid.AsString(): d for d in saved.GetDrawings()}
+        shapes = {}
+        for key, token, expected in ((copper, '${REVISION}', revision), (mask, '${COMMENT9}', 'B')):
+            item = texts[key]
+            assert (item.GetText(), item.GetShownText(False)) == (token, expected)
+            shapes[key] = bridge._extract_text_shapes(
+                item, layer=item.GetLayer(), base_id=key, context_label='title block')
+            assert bool(shapes[key]) == bool(expected)
+        return shapes
+
+    assert artwork(output) == artwork(source)
+    after = run_native_drc(output, sidecar_source=source, refill_zones=True)
+    assert not after.unconnected_items and not after.violations
+
+
+@pytest.mark.parametrize('value', ['${PROJECTNAME}', 'R${ALIAS}', '@{1+1}', 'CURRENT_DATE', 'RevB'])
+def test_title_block_rejects_dynamic_or_variant_text(native_board, value):
+    board = pcbnew.LoadBoard(str(native_board))
+    title = board.GetTitleBlock()
+    title.SetRevision(value)
+    board.SetTitleBlock(title)
+    if value == 'RevB':
+        board.AddVariant('Prototype')
+    text_id = add_text(board, pcbnew.B_Mask, '${REVISION}', 2, 3)
+    assert pcbnew.SaveBoard(str(native_board), board)
+    with pytest.raises(bridge.UnsupportedBoard, match=text_id):
+        bridge.export_board(native_board, RULES, 100_000)
+
+
 def test_native_assembly_variant_can_override_a_literal_reference(native_board):
     board = pcbnew.LoadBoard(str(native_board))
     fp = next(iter(board.GetFootprints()))
@@ -200,8 +264,11 @@ def test_public_route_variable_in_native_rule_condition(tmp_path, guarded_cli, o
     assert {p.name: p.read_bytes() for p in source.parent.iterdir()} == source_files
     if operand.startswith('${'):
         assert (result.returncode, report['status']) == (2, 'unsupported')
-        detail = next(p['detail'] for p in report['phases'] if p['phase'] == 'native_export')
-        assert '.kicad_dru' in detail and operand in detail and not output.exists()
+        assert report['request']['dru_sha256'] == hashlib.sha256(rules.read_bytes()).hexdigest()
+        phase, = report['phases']
+        assert (phase['phase'], phase['status']) == ('pre_snapshot_admission', 'failed')
+        assert '.kicad_dru' in phase['detail'] and operand in phase['detail']
+        assert not report['publication']['commit_point_reached'] and not list(output_dir.iterdir())
     else:
         assert (result.returncode, report['status']) == (0, 'complete'), result.stderr
         saved = pcbnew.LoadBoard(str(output))

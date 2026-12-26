@@ -103,8 +103,14 @@ solder-mask strokes when a PCB is staged or reopened under a different name.
 For board and footprint text graphics on these layers the adapter accepts
 literal text and a standalone `${LAYER}` with a literal layer name. On a board
 without assembly variants, a footprint text graphic can also show its literal
-`${REFERENCE}` or `${VALUE}`. Other variable expressions in this
-artwork are reported as unsupported before routing or applying edits.
+`${REFERENCE}` or `${VALUE}`. A board text graphic on such a board can
+show a single title block field (`${TITLE}`, `${REVISION}`, `${COMPANY}`,
+`${ISSUE_DATE}`, or `${COMMENT1}` through `${COMMENT9}`). KiCad resolves
+these fields before project variables. An unset field renders as empty.
+The native adapter checks the rendered text against the literal field.
+Nested substitutions and the special value `CURRENT_DATE` are unsupported.
+The original variable stays on the PCB. Other variable expressions in
+this artwork are reported as unsupported before routing or applying edits.
 Silkscreen and fabrication text can use project variables, including the PCB
 filename and project name. The adapter refuses text whose rendering depends
 on the PCB's absolute path, which changes in private staging.

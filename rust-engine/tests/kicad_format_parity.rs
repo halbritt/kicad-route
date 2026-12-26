@@ -2584,6 +2584,57 @@ fn gate2_centering_shift_curved_edge_cuts_and_bounds_mismatch() {
 }
 
 #[test]
+fn board_title_block_text_requires_literal_fields_and_native_strokes() {
+    use kicad_route_engine::kicad_format::export::precheck_board;
+
+    let check = |title: &str, token: &str| {
+        let source =
+            format!(r#"(kicad_pcb {title} (gr_text "{token}" (at 1 2) (layer "B.Mask")))"#);
+        let root = parse_single_root(&source, false).unwrap();
+        precheck_board(&root, ExportOptions::default())
+    };
+    let fixed = r#"(title_block (title "Device") (date "2025-09-01") (rev "B")
+                     (company "Company") (comment 1 "ok") (comment 9 "ok"))"#;
+    for field in [
+        "${TITLE}",
+        "${COMPANY}",
+        "${REVISION}",
+        "${ISSUE_DATE}",
+        "${COMMENT1}",
+        "${COMMENT5}",
+        "${COMMENT9}",
+    ] {
+        for title in [fixed, "", r#"(property "REVISION" "cached value")"#] {
+            assert!(matches!(
+                check(title, field),
+                Err(FormatError::Fallback(FallbackReason::CopperOrMaskText, _))
+            ));
+        }
+    }
+    for (title, token) in [
+        (fixed, "Rev ${REVISION}"),
+        (fixed, "${COMMENT0}"),
+        (fixed, "${COMMENT10}"),
+        (fixed, "${CURRENT_DATE}"),
+        (r#"(title_block (comment 9 "${FILEPATH}"))"#, "${COMMENT9}"),
+        (r#"(title_block (title "${TITLE}"))"#, "${TITLE}"),
+        (r#"(title_block (date "CURRENT_DATE"))"#, "${ISSUE_DATE}"),
+        (r#"(title_block (rev "R@{1+1}"))"#, "${REVISION}"),
+        (r#"(title_block (rev "A") (rev "B"))"#, "${REVISION}"),
+        (
+            r#"(title_block) (title_block (rev "${PROJECTNAME}"))"#,
+            "${REVISION}",
+        ),
+        (r#"(variants (variant "Prototype"))"#, "${REVISION}"),
+    ] {
+        assert!(
+            matches!(check(title, token), Err(FormatError::Unsupported(_))),
+            "{title} {token}"
+        );
+    }
+}
+
+#[test]
 fn gate2_text_variables_buried_vias_dp_mutual_module_and_pro_null_parity() {
     // 1. Text variables on silkscreen (${FILEPATH}) and hidden/visible copper/mask.
     let base_4l = r#"(kicad_pcb
