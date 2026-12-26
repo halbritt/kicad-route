@@ -189,7 +189,40 @@ enum StaticMaskOccupancy {
     Multi,
 }
 
+// A native repair rebuilds the model, so last pass's generated tracks
+// become immutable input too. Keep their origin outside the wire format.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputCopper {
+    Board,
+    RefilledDraft,
+}
+
+impl InputCopper {
+    fn append_draft(input: &mut Input, tracks: &[Track], vias: &[Via]) -> Self {
+        let origin = if input.tracks.is_empty() && input.vias.is_empty() && !tracks.is_empty() {
+            Self::RefilledDraft
+        } else {
+            Self::Board
+        };
+        input.tracks.extend_from_slice(tracks);
+        input.vias.extend_from_slice(vias);
+        origin
+    }
+
+    fn prepare(
+        self,
+        input: Input,
+        control: Option<budget::RouteControl>,
+        parallel: bool,
+    ) -> Result<Arc<BoardModel>, Failure> {
+        let mut model = BoardModel::new_with_control(input, control, parallel)?;
+        model.input_copper = self;
+        Ok(Arc::new(model))
+    }
+}
+
 pub struct BoardModel {
+    input_copper: InputCopper,
     measured_draft: bool,
     single_face_refill: bool,
     has_multilayer_refill: bool,
@@ -1305,6 +1338,7 @@ impl BoardModel {
         };
         let setup_work = work.used();
         Ok(Self {
+            input_copper: InputCopper::Board,
             measured_draft,
             single_face_refill,
             has_multilayer_refill,
@@ -4169,12 +4203,13 @@ fn run_with_thermal_contacts_outcome(
     contacts: &std::collections::BTreeSet<(String, String)>,
     threads: usize,
     observer: Option<BaselineObserver<'_>>,
+    input_copper: InputCopper,
 ) -> PortfolioOutcome {
     let threads = threads.max(1);
     let source = input.source_id.clone();
     if threads == 1 {
-        let mut engine = match Engine::new_with_control(input, control) {
-            Ok(e) => e,
+        let mut engine = match input_copper.prepare(input, control, false) {
+            Ok(model) => Engine::from_model(model, control, SolveStrategy::baseline(), false),
             Err(e) => {
                 return PortfolioOutcome {
                     output: Output::failure(source, e),
@@ -4212,8 +4247,8 @@ fn run_with_thermal_contacts_outcome(
     };
 
     pool.install(|| {
-        let model = match BoardModel::new_with_control(input, control, true) {
-            Ok(m) => Arc::new(m),
+        let model = match input_copper.prepare(input, control, true) {
+            Ok(m) => m,
             Err(e) => {
                 return PortfolioOutcome {
                     output: Output::failure(source, e),
@@ -4314,7 +4349,8 @@ pub fn run_with_thermal_contacts_and_threads(
     contacts: &std::collections::BTreeSet<(String, String)>,
     threads: usize,
 ) -> Output {
-    run_with_thermal_contacts_outcome(input, control, contacts, threads, None).output
+    run_with_thermal_contacts_outcome(input, control, contacts, threads, None, InputCopper::Board)
+        .output
 }
 
 pub fn run_json(bytes: &[u8]) -> Output {
@@ -4368,6 +4404,7 @@ fn solve_observed(
             &Default::default(),
             threads,
             observer,
+            InputCopper::Board,
         ),
         Err(error) => {
             let source = serde_json::from_slice::<serde_json::Value>(bytes)

@@ -360,10 +360,8 @@ fn sampled_joins_stop_at_gaps_between_panels() {
         .all(|t| t.start[1] >= 2_500_000 && t.end[1] >= 2_500_000));
 }
 
-#[test]
-fn imported_grid_copper_cannot_trigger_a_multilayer_repair_pass() {
-    let mut board = layout();
-    board.tracks.push(crate::model::Track {
+fn first_pass_track() -> crate::model::Track {
+    crate::model::Track {
         id: "00000000-0000-4000-8000-000000000009".into(),
         net: 1,
         start: [900_000, 3_500_000],
@@ -371,7 +369,38 @@ fn imported_grid_copper_cannot_trigger_a_multilayer_repair_pass() {
         width_nm: 100_000,
         locked: true,
         layer: "F.Cu".into(),
-    });
+    }
+}
+
+#[test]
+fn native_refill_reloads_the_first_pass_before_joining_split_planes() {
+    let mut track = first_pass_track();
+    track.locked = false;
+    for parallel in [false, true] {
+        let mut board = layout();
+        let origin =
+            crate::InputCopper::append_draft(&mut board, std::slice::from_ref(&track), &[]);
+        let model = origin.prepare(board, None, parallel).unwrap();
+        let mut e = Engine::from_model(model, None, crate::SolveStrategy::for_arm(5), parallel);
+        let mut count = 50;
+        assert_eq!(e.components(2).unwrap().len(), 2);
+        e.transaction(|tx| seed(tx.engine, &[unit(1), unit(2)], &mut count, 10_000))
+            .unwrap();
+        assert!((51..=10_000).contains(&count));
+        assert_eq!(e.components(2).unwrap().len(), 1);
+        assert_eq!(e.copper.input(), std::slice::from_ref(&track));
+        assert!(e.copper.generated().any(|t| t.net == 2));
+        assert!(e
+            .copper
+            .generated()
+            .all(|t| t.net == 2 && matches!(t.layer.as_str(), "In1.Cu" | "In2.Cu")));
+    }
+}
+
+#[test]
+fn imported_grid_copper_cannot_trigger_a_multilayer_repair_pass() {
+    let mut board = layout();
+    board.tracks.push(first_pass_track());
     let mut e = Engine::new(board).unwrap();
     let mut count = 50;
     e.transaction(|tx| seed(tx.engine, &[unit(1), unit(2)], &mut count, 10_000))
@@ -396,11 +425,17 @@ fn imported_grid_via_precludes_the_multilayer_seed() {
         kind: crate::model::ViaKind::Through,
         locked: true,
     });
-    let mut e = Engine::new(board).unwrap();
+    let mut e = Engine::new(board.clone()).unwrap();
     let mut count = 0;
     e.transaction(|tx| seed(tx.engine, &[unit(1), unit(2)], &mut count, 10_000))
         .unwrap();
     assert_eq!(count, 0);
     assert_eq!(e.copper.input_vias().len(), 1);
     assert_eq!(e.copper.generated().count(), 0);
+
+    // A native refill cannot erase the provenance of original vias.
+    let mut track = first_pass_track();
+    track.id = "00000000-0000-4000-8000-000000000011".into();
+    let origin = crate::InputCopper::append_draft(&mut board, &[track], &[]);
+    assert!(origin == crate::InputCopper::Board);
 }

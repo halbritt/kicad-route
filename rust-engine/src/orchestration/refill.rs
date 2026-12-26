@@ -118,8 +118,8 @@ pub(super) fn repair_with_threads(
         ));
     }
     input.graphics.extend(copper.teardrops);
-    input.tracks.extend_from_slice(&first.added_tracks);
-    input.vias.extend_from_slice(&first.added_vias);
+    let input_copper =
+        crate::InputCopper::append_draft(&mut input, &first.added_tracks, &first.added_vias);
     input.max_expansions = input.max_expansions.saturating_sub(first.expanded_states);
     input.limits.max_work = input.limits.max_work.saturating_sub(first.work_used);
     let remainder = if input.max_expansions == 0 {
@@ -134,12 +134,15 @@ pub(super) fn repair_with_threads(
     };
     let extra = match remainder {
         Ok(()) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::run_with_thermal_contacts_and_threads(
+            crate::run_with_thermal_contacts_outcome(
                 input,
                 Some(control),
                 &copper.thermal_contacts,
                 threads,
+                None,
+                input_copper,
             )
+            .output
         }))
         .map_err(|_| {
             (
