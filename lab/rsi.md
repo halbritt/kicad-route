@@ -312,6 +312,30 @@ options match. Reference runs use the board rules and stock defaults. Refresh
 references explicitly for a new upstream revision. They remain separate from
 the incumbent comparison used for promotions.
 
+### Audit copper artwork separately
+
+A route can pass DRC after a writer moves copper text to silkscreen. Run this
+additional check on saved copies of each engine's output and its exact input
+with the same KiCad installation. Keep each board with its original rules.
+
+```sh
+/usr/bin/python3 -B -m lab.copper_artwork "$original" "$routed" > artwork.json
+```
+
+The JSON includes input hashes, the KiCad build, object counts and differences
+by UUID. The audit checks drawings on copper in either board, including text,
+text boxes, shapes, footprint graphics and fields. It compares each full object
+after a native save of both boards and includes footprint placement and the
+text KiCad displays. Changing an existing UUID counts as removal and addition.
+Unrelated changes confined to non-copper artwork are outside this check.
+
+Exit 0 means the artwork matched. Exit 1 with a report identifies a difference.
+Exit 2 indicates an invalid comparison, including unstable drawing identities.
+Keep per-board evidence private on holdouts. Report any exclusions alongside
+the frozen scores. This independent audit leaves campaign grading untouched.
+Continue to check original tracks, arcs, vias, zones, connectivity and native
+refill and DRC separately.
+
 ## Inspect an accepted change
 
 The campaign owns a local bare Git repository at `state_dir/revisions.git`,
