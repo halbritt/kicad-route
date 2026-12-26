@@ -721,3 +721,106 @@ fn deferred_cut_never_creates_a_leg_shorter_than_its_width() {
     })
     .unwrap();
 }
+
+#[test]
+fn diagonal_jog_checks_taps_terminals_and_clearance() {
+    for guard in [
+        "clean",
+        "contact",
+        "pad",
+        "via",
+        "clearance",
+        "fixed",
+        "interior",
+        "unchanged",
+    ] {
+        let mut q = input();
+        q.layers = vec!["F.Cu".into(), "B.Cu".into()];
+        if guard != "pad" {
+            q.pads[1].at = [20, 10];
+        }
+        if guard == "clearance" {
+            let mut p = q.pads[1].clone();
+            p.at = [40, 20];
+            p.id = "20000000-0000-4000-8000-000000000005".into();
+            p.net = 2;
+            q.pads.push(p);
+        }
+        let boundary = matches!(guard, "interior" | "unchanged");
+        if boundary {
+            q.layers = vec![
+                "F.Cu".into(),
+                "In1.Cu".into(),
+                "In2.Cu".into(),
+                "B.Cu".into(),
+            ];
+            let outline = [[5, 5], [95, 5], [95, 95], [5, 95]];
+            let fill = if guard == "interior" {
+                [[38, 17], [42, 17], [42, 24], [38, 24]]
+            } else {
+                outline
+            };
+            q.zones.push(
+                serde_json::from_value(json!({
+            "id":"30000000-0000-4000-8000-000000000001","net":2,
+            "layers":["In1.Cu","In2.Cu"],"connection":"solid","refillable":true,"filled":true,
+            "outer":outline,"layer_fills":[{"layer":"In1.Cu","polygons":[{"outer":fill}]},
+            {"layer":"In2.Cu","polygons":[{"outer":outline}]}]}))
+                .unwrap(),
+            );
+        }
+        let mut e = Engine::new(q).unwrap();
+        e.operation(|tx| {
+            let e = &mut *tx.engine;
+            route(e)?;
+            if guard == "contact" {
+                e.insert_edges(1, vec![track([50, 22], [73, 22])])?;
+            }
+            if guard == "via" {
+                e.copper.insert_via(
+                    Via {
+                        id: String::new(),
+                        net: 1,
+                        at: B,
+                        diameter_nm: 6,
+                        drill_nm: 2,
+                        start_layer: "F.Cu".into(),
+                        end_layer: "B.Cu".into(),
+                        kind: ViaKind::Through,
+                        locked: false,
+                    },
+                    &e.work,
+                )?;
+            }
+            let before = tracks(e);
+            let cost = e.work_used();
+            let fixed = if guard == "fixed" {
+                BTreeSet::from([1])
+            } else {
+                BTreeSet::new()
+            };
+            let edges = Boundaries::build(e)?;
+            steps::shorten(
+                e,
+                &BTreeMap::from([(1, vec![0, 1, 2])]),
+                &fixed,
+                &BTreeSet::new(),
+                &edges,
+            )?;
+            assert!(e.work_used() > cost);
+            let after = tracks(e);
+            if matches!(guard, "clean" | "unchanged") {
+                assert_eq!(after.len(), 3);
+                assert!(
+                    after.iter().any(|t| far(t, [30, 10]) == Some([70, 50])),
+                    "{guard}"
+                );
+                assert_eq!(e.components(1)?.len(), 1);
+            } else {
+                assert_eq!(before, after, "{guard}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}

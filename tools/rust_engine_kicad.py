@@ -1807,9 +1807,6 @@ def _load_native_geometry(path, *, project_path=None):
         elif layer in (pcbnew.F_Mask, pcbnew.B_Mask):
             _check_graphic_drawing(drawing, context_label='board solder-mask', layer=layer)
     for footprint in board.GetFootprints():
-        fp_clr = footprint.GetLocalClearance()
-        if fp_clr is not None and fp_clr < 0:
-            raise UnsupportedBoard('negative footprint clearance overrides are not represented')
         for zone in footprint.Zones():
             if not zone.GetIsRuleArea():
                 raise UnsupportedBoard('footprint copper zones are not represented')
@@ -1844,9 +1841,6 @@ def _load_native_geometry(path, *, project_path=None):
             pad_shape(pad, cu_layers)
             if pad.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH):
                 _extract_drill_shape(pad, cu_layers)
-            pad_clr = pad.GetLocalClearance()
-            if pad_clr is not None and pad_clr < 0:
-                raise UnsupportedBoard('negative pad clearance overrides are not represented')
             if pad.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH and not footprint.AllowSolderMaskBridges():
                 _extract_npth_mask_apertures(pad, settings)
     for track in board.GetTracks():
@@ -2355,9 +2349,12 @@ def export_snapshot(path: Path, rules: dict | None = None, max_expansions: int =
             if pad_layers != ['F.Cu'] or len(layer_names) > 2:
                 entry['layers'] = pad_layers
             pad_clr = pad.GetLocalClearance()
-            eff_clr = int(pad_clr) if pad_clr is not None else (int(fp_clr) if fp_clr is not None else None)
+            # pcbnew resolves pre-9 zero values to inheritance at load.
+            # A negative local value cannot reduce ordinary clearances.
+            # Keep a positive parent floor and leave native diagnostics intact.
+            eff_clr = pad_clr if pad_clr is not None and pad_clr >= 0 else fp_clr
             if eff_clr is not None and eff_clr > 0:
-                entry['local_clearance_nm'] = eff_clr
+                entry['local_clearance_nm'] = int(eff_clr)
             if pad.GetAttribute() == pcbnew.PAD_ATTRIB_PTH:
                 entry['drill'] = _extract_drill_shape(pad, cu_layers)
             if has_copper_zones:

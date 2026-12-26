@@ -33,8 +33,17 @@ along the grid axes and diagonals between the same endpoints. The new path
 must clear nearby copper, retain pad and via contacts and preserve branch
 connections. The router checks the whole net before committing the change.
 This pass skips nets with existing copper, planes, protected groups and
-coupled routes. It also skips stacks with internal layers where a pour spans
-several layers and later stitching can need the original free channels.
+coupled routes. If the board has internal layers and a pour spans several
+layers, the router defers this step until after stitching and refill so the
+stitcher can use the original free channels.
+
+During that later pass, the router can also replace two consecutive right
+angles on an outer layer with one diagonal. The two approaches must run
+in the same direction. The router keeps at least one trace width of each
+approach and preserves the width, layer and vias. It checks both halves of
+the diagonal against the adjacent inner pour boundaries. Any tap, pad or
+via touching the changed region blocks the cut. KiCad refills and checks
+the candidate again before publication.
 
 If a full shortcut fails everywhere on a net with generated vias, the router
 can trim one right angle while keeping both approaches. It starts at the

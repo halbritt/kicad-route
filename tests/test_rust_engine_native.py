@@ -2404,6 +2404,44 @@ def test_route_native_undrilled_offsets_and_linked_copper_holes(native_board, gu
         assert pad['shape']['center_2x'] == [2 * pad['at'][0], 19_200_000]
 
 
+@pytest.mark.parametrize(('version', 'zero_floor'), [
+    (20240201, 1_400_000),
+    (20240202, None),
+    (20241229, None),
+])
+def test_route_native_local_clearance_inheritance(tmp_path, guarded_cli, version, zero_floor):
+    # Saving the input through pcbnew first would erase the pre-9 zero.
+    path = tmp_path / 'local.kicad_pcb'
+    pads = []
+    for i, (parent, child) in enumerate([(1.4, 0), (1.4, -0.1), (-0.1, -0.1)]):
+        pads.append(f"""
+        (footprint "P" (layer "F.Cu") (uuid "{uuid.uuid4()}")
+            (at {5 + i * 10} 10) (clearance {parent})
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")
+                (net 1 "S") (clearance {child}) (uuid "{uuid.uuid4()}")))""")
+    box = ['0 0', '30 0', '30 20', '0 20', '0 0']
+    edges = ''.join(f"""
+        (gr_line (start {a}) (end {b}) (stroke (width 0.05) (type solid))
+            (layer "Edge.Cuts") (uuid "{uuid.uuid4()}"))""" for a, b in zip(box, box[1:]))
+    path.write_text(f"""(kicad_pcb (version {version}) (generator "pcbnew")
+        (general (thickness 1.6))
+        (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+        (net 0 "") (net 1 "S") {''.join(pads)} {edges})""")
+    request = _assert_protected_bridge_parity(path, guarded_cli)
+    assert {p['at'][0]: p.get('local_clearance_nm') for p in request['pads']} == {
+        5_000_000: zero_floor, 15_000_000: 1_400_000, 25_000_000: None,
+    }
+
+    def settings(pcb):
+        board = pcbnew.LoadBoard(str(pcb))
+        return {p.m_Uuid.AsString(): (fp.GetLocalClearance(), p.GetLocalClearance())
+                for fp in board.GetFootprints() for p in fp.Pads()}
+
+    original = settings(path)
+    for mode in ('auto', 'python'):
+        assert settings(tmp_path / f'{mode}.kicad_pcb') == original
+
+
 def _assert_protected_bridge_parity(native_board, guarded_cli):
     source = native_board.read_bytes()
     rules = native_board.with_name('rules.json')

@@ -6,9 +6,16 @@ use std::sync::OnceLock;
 // Limit glyph expansion across the whole board, including repeated labels.
 pub(super) const MAX_STROKES: usize = 65_536;
 
-pub(super) fn supported_version(root: &SexprNode<'_>) -> bool {
-    root.find_child("version")
-        .is_some_and(|n| n.children().len() == 1 && n.children()[0].is_atom("20260206"))
+pub(super) fn supported_version(root: &SexprNode<'_>, footprint: bool) -> bool {
+    let Some(version) = root.find_child("version") else {
+        return false;
+    };
+    let [v] = version.children() else {
+        return false;
+    };
+    // KiCad 9 board labels share the simple stroke syntax. Do not
+    // extend the footprint transform to another format implicitly.
+    v.is_atom("20260206") || (!footprint && v.is_atom("20241229"))
 }
 
 struct Glyph {
@@ -384,6 +391,57 @@ mod tests {
         // Two perpendicular unit strokes separated by a pen lift.
         let rows = "\"RgRZgZ RgZgE\",\n".repeat(95);
         decode(&format!("/* // BASIC LATIN */\n{rows}")).unwrap()
+    }
+
+    #[test]
+    fn legacy_strokes_are_limited_to_board_labels() {
+        for (version, board, footprint) in [
+            ("20260206", true, true),
+            ("20241229", true, false),
+            ("20240201", false, false),
+            ("20241229 extra", false, false),
+            ("", false, false),
+        ] {
+            let text = format!("(kicad_pcb (version {version}))");
+            let root = parse_single_root(&text, false).unwrap();
+            assert_eq!(supported_version(&root, false), board, "{version}");
+            assert_eq!(supported_version(&root, true), footprint, "{version}");
+        }
+    }
+
+    #[test]
+    fn refilled_label_board_keeps_legacy_net_ids_and_numeric_names() {
+        // Only the original table and the type of drawing are needed
+        // from the legacy source. Exercise the normalized copper without
+        // requiring the external font in this test.
+        let source = parse_single_root(
+            r#"(kicad_pcb (version 20241229)
+                (net 1 "GND") (net 7 "1")
+                (gr_text "A" (at 1 1) (layer "F.Cu")))"#,
+            false,
+        )
+        .unwrap();
+        let saved = br#"(kicad_pcb (version 20260206) (generator "pcbnew")
+            (general (thickness 1.6))
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+            (net "GND") (net "1")
+            (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type solid))
+                (fill no) (layer "Edge.Cuts") (uuid "12000000-0000-4000-8000-000000000001"))
+            (segment (start 4 4) (end 6 4) (width 0.25) (layer "F.Cu") (net "1")
+                (uuid "12000000-0000-4000-8000-000000000002")))"#;
+        let result = export_with_original(
+            saved,
+            None,
+            None,
+            ExportOptions {
+                zones_refilled: true,
+                ..Default::default()
+            },
+            Some(&source),
+        )
+        .unwrap();
+        assert_eq!(result.input.tracks[0].net, 7);
+        assert!(result.input.nets.iter().any(|n| n.id == 7 && n.name == "1"));
     }
 
     #[test]

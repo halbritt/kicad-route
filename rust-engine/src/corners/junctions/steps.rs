@@ -1,0 +1,282 @@
+//! Split one 45-degree segment between the two sides of a short jog.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Cut {
+    enter: Point,
+    cross: Point,
+    exit: Point,
+}
+
+// A-B and C-D point the same way, perpendicular to B-C. Crossing at
+// distance s along B-C removes s at B and h-s at C. The added diagonal
+// has length sqrt(2)*h and replaces exactly 2*h of axial copper.
+fn cut([a, b, c, d]: [Point; 4], width: i64) -> Option<Cut> {
+    let along = match (b[0] == c[0], b[1] == c[1]) {
+        (true, false) => 0,
+        (false, true) => 1,
+        _ => return None,
+    };
+    let across = 1 - along;
+    if width <= 0 || a[across] != b[across] || c[across] != d[across] {
+        return None;
+    }
+    let h = (b[across] - c[across]).abs();
+    let first = b[along] - a[along];
+    let last = d[along] - c[along];
+    let dir = first.signum();
+    if h < width || dir != last.signum() || dir == 0 {
+        return None;
+    }
+    let lo = (h - (last.abs() - width)).max(1);
+    let hi = (first.abs() - width).min(h - 1);
+    if lo > hi {
+        return None;
+    }
+    let s = (h / 2).clamp(lo, hi);
+    let mut enter = b;
+    let mut cross = b;
+    let mut exit = c;
+    enter[along] -= dir * s;
+    cross[across] += (c[across] - b[across]).signum() * s;
+    exit[along] += dir * (h - s);
+    Some(Cut { enter, cross, exit })
+}
+
+pub(super) fn shorten(
+    e: &mut Engine,
+    pads: &BTreeMap<u32, Vec<usize>>,
+    fixed: &BTreeSet<u32>,
+    via_nets: &BTreeSet<u32>,
+    faces: &Boundaries,
+) -> Result<(), Failure> {
+    let stop = e.work.used() + e.work.remaining() / 4;
+    for (&net, pins) in pads {
+        if e.work.used() >= stop {
+            break;
+        }
+        e.work.charge_each(2)?;
+        if net == 0
+            || fixed.contains(&net)
+            || pins.len() < 2
+            || (pins.len() == 2 && !via_nets.contains(&net))
+            || e.effective_rules.whole_net_length_limit(net).is_some()
+            || e.input
+                .routing_options
+                .as_ref()
+                .is_some_and(|o| o.pair_impedance_ohm.is_some())
+        {
+            continue;
+        }
+        let Some(edit) = plan(e, net, pins, faces, stop)? else {
+            continue;
+        };
+        let result = e
+            .transaction(|tx| apply(tx.engine, net, edit))
+            .map_err(Failure::from);
+        match result {
+            Ok(()) => (),
+            Err(err) if err.status == Status::Unroutable => (),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn other(ids: &[usize], i: usize) -> Option<usize> {
+    match ids {
+        &[u, v] if u == i => Some(v),
+        &[u, v] if v == i => Some(u),
+        _ => None,
+    }
+}
+
+fn plan(
+    e: &Engine,
+    net: u32,
+    pins: &[usize],
+    faces: &Boundaries,
+    stop: u64,
+) -> Result<Option<Edit>, Failure> {
+    let source = e.copper.net_generated_tracks(net);
+    let n = source.len();
+    e.work.charge_each(n as u64)?;
+    if n < 3 {
+        return Ok(None);
+    }
+    let vias = e.copper.net_generated_vias(net);
+    let units = n as u64 * (8 + 4 * n.ilog2() as u64) + vias.len() as u64;
+    if e.work.used().saturating_add(units) >= stop {
+        return Ok(None);
+    }
+    e.work.charge_each(units)?;
+    e.work.search_storage(
+        n.saturating_mul(14)
+            .saturating_add(pins.len())
+            .saturating_add(vias.len()),
+    )?;
+    let mut touches = BTreeMap::<(usize, Point), Vec<usize>>::new();
+    let mut proposed: Vec<Track> = Vec::with_capacity(n);
+    for (i, &t) in source.iter().enumerate() {
+        let layer = e
+            .layer_index(&t.layer)
+            .expect("generated track on a board layer");
+        for p in [t.start, t.end] {
+            touches.entry((layer, p)).or_default().push(i);
+        }
+        proposed.push(t.clone());
+    }
+    let mut used = vec![false; n];
+    let mut edit = Edit {
+        old: Vec::new(),
+        new: Vec::new(),
+    };
+    'step: for (j, &mid) in source.iter().enumerate() {
+        if e.work.used() >= stop {
+            break;
+        }
+        if used[j] || mid.locked {
+            continue;
+        }
+        let layer = e
+            .layer_index(&mid.layer)
+            .expect("generated track on a board layer");
+        let (b, c) = (mid.start, mid.end);
+        let Some(i) = other(&touches[&(layer, b)], j) else {
+            continue;
+        };
+        let Some(k) = other(&touches[&(layer, c)], j) else {
+            continue;
+        };
+        if i == k || used[i] || used[k] {
+            continue;
+        }
+        let (u, v) = (source[i], source[k]);
+        let (a, d) = (far(u, b).unwrap(), far(v, c).unwrap());
+        let w = mid.width_nm;
+        e.work.charge_each(16)?;
+        if u.locked || v.locked || u.width_nm != w || v.width_nm != w {
+            continue;
+        }
+        let Some(Cut {
+            enter: x,
+            cross: p,
+            exit: y,
+        }) = cut([a, b, c, d], w)
+        else {
+            continue;
+        };
+        if w != e.effective_rules.track_width_for(net, &mid.layer)? {
+            continue;
+        }
+        if !e.legal_edge_on(net, layer, x, y)?
+            || !e.legal_edge_on(net, layer, a, x)?
+            || !e.legal_edge_on(net, layer, y, d)?
+        {
+            continue;
+        }
+        let segment = |start, end| Track {
+            start,
+            end,
+            ..mid.clone()
+        };
+        let diagonal = segment(x, y);
+        if !crate::corners::parallel::clear(e, layer, [u, v], &diagonal)? {
+            continue;
+        }
+        // Split the diagonal where it crosses the old center leg.
+        // Check each removed corner against its original reference.
+        if !faces.clear(e, layer, [x, b, p, p])? || !faces.clear(e, layer, [p, c, y, y])? {
+            continue;
+        }
+        // The unchanged portions extend to the original ends in their
+        // original directions. The whole removed region and its replacement
+        // must be free of taps, including contacts away from track centers.
+        let changes = [segment(x, b), mid.clone(), segment(c, y), diagonal];
+        let units = 6 * n as u64 + 4 * (pins.len() + vias.len()) as u64;
+        if e.work.used().saturating_add(units) >= stop {
+            break;
+        }
+        e.work.charge_each(units)?;
+        for (idx, t) in proposed.iter().enumerate() {
+            if [i, j, k].contains(&idx) {
+                continue;
+            }
+            if t.layer != mid.layer {
+                if overlaid(&changes[3], t) {
+                    continue 'step;
+                }
+            } else if changes.iter().any(|leg| geometry::tracks_connect(t, leg)) {
+                continue 'step;
+            }
+        }
+        for item in pins
+            .iter()
+            .map(|&z| Copper::Pad(&e.input.pads[z]))
+            .chain(vias.iter().map(|&v| Copper::Via(v)))
+        {
+            for leg in &changes {
+                if item.native_contact(Copper::Track(leg), &e.layer_names, &e.work)? {
+                    continue 'step;
+                }
+            }
+        }
+        for (idx, start, end) in [(i, a, x), (j, x, y), (k, y, d)] {
+            used[idx] = true;
+            proposed[idx].start = start;
+            proposed[idx].end = end;
+            edit.old.push(source[idx].clone());
+            edit.new.push(PathEdge::Track {
+                start,
+                end,
+                layer: layer as u8,
+            });
+        }
+    }
+    Ok((!edit.old.is_empty()).then_some(edit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagonal_jog_preserves_both_tangents_in_all_orientations() {
+        for axis in [0, 1] {
+            for dx in [-1, 1] {
+                for dy in [-1, 1] {
+                    let p = |x: i64, y: i64| {
+                        if axis == 0 {
+                            [x * dx, y * dy]
+                        } else {
+                            [y * dy, x * dx]
+                        }
+                    };
+                    let [a, b, c, d] = [p(0, 0), p(4, 0), p(4, 10), p(20, 10)];
+                    let got = cut([a, b, c, d], 2).unwrap();
+                    assert_eq!(
+                        got,
+                        Cut {
+                            enter: p(2, 0),
+                            cross: p(4, 2),
+                            exit: p(12, 10)
+                        }
+                    );
+                    let rev = cut([d, c, b, a], 2).unwrap();
+                    assert_eq!(
+                        rev,
+                        Cut {
+                            enter: got.exit,
+                            cross: got.cross,
+                            exit: got.enter
+                        }
+                    );
+                    assert!(cut([a, b, c, p(13, 10)], 2).is_none());
+                    assert!(cut([a, b, c, p(-10, 10)], 2).is_none());
+                    assert!(cut([a, b, p(5, 10), d], 2).is_none());
+                    assert!(cut([a, b, p(4, 1), p(20, 1)], 2).is_none());
+                }
+            }
+        }
+    }
+}

@@ -10,6 +10,8 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod steps;
+
 pub(super) fn shorten(
     engine: &mut Engine,
     pads: &BTreeMap<u32, Vec<usize>>,
@@ -48,6 +50,11 @@ pub(super) fn shorten(
                 return Err(err);
             }
         }
+    }
+    // A diagonal across two bends can change an outer pour. Only try
+    // this with the reference checks of the multilayer post-refill pass.
+    if let Some(edges) = &boundaries {
+        steps::shorten(engine, pads, fixed, via_nets, edges)?;
     }
     Ok(())
 }

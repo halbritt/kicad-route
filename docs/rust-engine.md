@@ -158,8 +158,11 @@ router does not bundle or download KiCad font data.
 
 On board format `20260206`, the exporter can render board labels
 (`gr_text`) and footprint labels (`fp_text user`) on copper or solder mask.
-It supports quarter turns, mirroring, multiple lines and horizontal and
-vertical alignment. The footprint must also be axis-aligned. Copper text
+On format `20241229`, it also supports board labels. When KiCad converts
+those files to names during refill, the exporter keeps the original net
+numbers and treats a numeric net name as a name. Both formats support
+quarter turns, mirroring, multiple lines and horizontal and vertical
+alignment. A label on a footprint requires an axis-aligned footprint. Copper text
 has no net. A mask label gets no extra expansion and inherits a net only
 from a footprint with one distinct nonzero pad net.
 
@@ -260,6 +263,13 @@ with no declared format version uses the Default netclass that KiCad loads from
 the board and project. Its track width, clearance and through-via dimensions
 must be resolved. Any board-wide minima and custom rules still apply. An
 explicit project format version must be in the supported range of 1 through 3.
+
+A positive local pad clearance adds a lower bound. When the pad inherits
+its setting, a positive footprint clearance supplies that bound. For files
+through version `20240201`, an explicit zero on a pad still means inheritance.
+In newer files zero overrides the footprint value. A negative pad value
+keeps any positive footprint bound. Local settings cannot reduce ordinary
+spacing. The board retains its original settings and native warnings.
 
 For a net assigned to several classes, Rust resolves each routing dimension
 from the first class that defines it. KiCad net settings through version 3 use

@@ -871,7 +871,8 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
 
     let mut checked_outline = false;
     let mut remaining_strokes = strokes::MAX_STROKES;
-    let stroke_format = strokes::supported_version(root);
+    let board_labels = strokes::supported_version(root, false);
+    let footprint_labels = strokes::supported_version(root, true);
     for child in root.children() {
         let tag = child.head().unwrap_or("");
         match tag {
@@ -893,7 +894,7 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                                 "knockout text graphics are not represented",
                             ));
                         }
-                        if stroke_format {
+                        if board_labels {
                             if let Some(remaining) = strokes::Label::parse(child)
                                 .and_then(|label| remaining_strokes.checked_sub(label.count))
                             {
@@ -990,7 +991,7 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                                             "knockout text graphics are not represented",
                                         ));
                                     }
-                                    if stroke_format {
+                                    if footprint_labels {
                                         if let Some(remaining) = strokes::Label::parse(fp_child)
                                             .and_then(|label| label.on_footprint(child))
                                             .and_then(|label| {
@@ -4064,21 +4065,37 @@ pub(crate) fn export_with_original(
 
     let (bounds, board_outline) = parse_board_bounds_and_outline(root, bds.max_error_nm)?;
     let mut net_table = NetTable::new(root)?;
-    // Curved outlines and graphic rectangles went through pcbnew, which keeps
-    // explicit source codes. KiCad 10 saves older boards with name-only net
-    // references. Recover the original codes without interpreting numeric
-    // names as codes, keeping the established line-outline export unchanged.
+    // The native bridge kept source net codes for curved outlines,
+    // rectangles and visible copper or mask labels. A KiCad 10 refill
+    // saves name-only references on legacy boards. Reuse source codes
+    // while interpreting even numeric references as literal names.
     if let Some(source) = original.filter(|s| {
         options.zones_refilled
             && !net_table.legacy_explicit_nets
-            && s.find_children("gr_rect")
+            && (s
+                .find_children("gr_rect")
                 .chain(s.find_children("gr_arc"))
                 .chain(s.find_children("gr_circle"))
                 .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
+                || s.find_children("gr_text").any(|n| {
+                    !node_is_hidden_text(n)
+                        && node_layer_name(n)
+                            .is_some_and(|l| is_copper_layer_name(l) || is_mask_layer_name(l))
+                }))
     }) {
         net_table = NetTable::new(source)?;
         net_table.legacy_explicit_nets = false;
     }
+
+    // KiCad treats an explicit zero as inheritance in pre-9 files.
+    // Use the tree providing the pads, which may already have been
+    // converted to the new file format by the native refill.
+    let zero_inherits = root
+        .find_child("version")
+        .and_then(|n| n.children().first())
+        .and_then(|n| n.as_str())
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_some_and(|version| version <= 20240201);
 
     // Detect copper zones up front (needed for custom pad convex-hull check & pad thermal fields).
     let mut has_copper_zones = false;
@@ -4149,11 +4166,6 @@ pub(crate) fn export_with_original(
             .and_then(|n| n.as_str())
             .map(|s| parse_mm_to_nm(s, false))
             .transpose()?;
-        if fp_clr.is_some_and(|c| c < 0) {
-            return Err(FormatError::unsupported(
-                "negative footprint clearance overrides are not represented",
-            ));
-        }
         let fp_mask_margin = fp
             .find_child("solder_mask_margin")
             .and_then(|n| n.children().first())
@@ -4362,11 +4374,6 @@ pub(crate) fn export_with_original(
                 .and_then(|n| n.as_str())
                 .map(|s| parse_mm_to_nm(s, false))
                 .transpose()?;
-            if pad_clr.is_some_and(|c| c < 0) {
-                return Err(FormatError::unsupported(
-                    "negative pad clearance overrides are not represented",
-                ));
-            }
 
             let pad_mask_margin = pad_node
                 .find_child("solder_mask_margin")
@@ -4438,7 +4445,13 @@ pub(crate) fn export_with_original(
                 }
             }
 
-            let eff_clr = pad_clr.or(fp_clr).filter(|&c| c > 0);
+            // Local clearances can only raise the search floor. On a
+            // negative pad setting retain any positive footprint floor.
+            // Keep the setting and any native padstack warning on the board.
+            let eff_clr = pad_clr
+                .filter(|&c| c > 0 || (c == 0 && !zero_inherits))
+                .or(fp_clr)
+                .filter(|&c| c > 0);
             let mut zone_connection = PadZoneConnection::Inherited;
             let mut thermal_gap_nm = None;
             let mut thermal_spoke_width_nm = None;
