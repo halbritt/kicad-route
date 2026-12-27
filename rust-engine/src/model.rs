@@ -760,9 +760,21 @@ pub struct Zone {
     pub layer_fills: Vec<ZoneLayerFill>,
 }
 
+/// Exactly two distinct physical pads joined by one fixed footprint graphic.
+/// This relation never supplies a same-net jumper or a movable conductor.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetTie {
+    pub footprint_id: String,
+    pub pad_ids: [String; 2],
+    pub graphic_id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComponentInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_tie: Option<NetTie>,
     pub ref_des: String,
     /// Groups of physical pad IDs connected within the footprint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1161,14 +1173,14 @@ impl Input {
         if let Some(settings) = &self.board_design_settings {
             settings.validate_dimensions()?;
         }
-        self.validate_and_index_jumpers(&crate::budget::WorkBudget::new(self.limits))
+        self.validate_and_index_components(&crate::budget::WorkBudget::new(self.limits))
             .map(drop)
     }
 
-    pub(crate) fn validate_and_index_jumpers(
+    pub(crate) fn validate_and_index_components(
         &self,
         compound_work: &crate::budget::WorkBudget,
-    ) -> Result<std::collections::BTreeMap<String, usize>, Failure> {
+    ) -> Result<crate::components::Indexes, Failure> {
         self.limits.validate()?;
         if let Some(options) = &self.routing_options {
             if options
@@ -1280,6 +1292,11 @@ impl Input {
             }
         }
         let mut ids = BTreeSet::new();
+        for tie in self.components.iter().filter_map(|c| c.net_tie.as_ref()) {
+            if !canonical_uuid(&tie.footprint_id) || !ids.insert(&tie.footprint_id) {
+                return Err(invalid("invalid or duplicate net tie footprint UUID"));
+            }
+        }
         let inside =
             |p: Point| (0..2).all(|i| p[i] >= self.bounds.min[i] && p[i] <= self.bounds.max[i]);
         let validate_drill = |drill: &DrillShape| -> Result<(), Failure> {
@@ -2011,6 +2028,9 @@ impl Input {
                 }
             }
         }
-        crate::components::jumper_groups(self, compound_work)
+        Ok(crate::components::Indexes {
+            net_ties: crate::net_tie::index(self, compound_work)?,
+            jumper_groups: crate::components::jumper_groups(self, compound_work)?,
+        })
     }
 }

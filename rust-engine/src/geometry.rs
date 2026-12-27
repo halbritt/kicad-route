@@ -4,16 +4,16 @@ use crate::model::{
     BoardOutline, CopperGraphic, DrillShape, GraphicShape, MaskAperture, Pad, PadGeometry, Point,
     RuleArea, Shape, Track, Via,
 };
-fn sub(a: Point, b: Point) -> [i128; 2] {
+pub(crate) fn sub(a: Point, b: Point) -> [i128; 2] {
     [
         i128::from(a[0]) - i128::from(b[0]),
         i128::from(a[1]) - i128::from(b[1]),
     ]
 }
-fn dot(a: [i128; 2], b: [i128; 2]) -> i128 {
+pub(crate) fn dot(a: [i128; 2], b: [i128; 2]) -> i128 {
     a[0] * b[0] + a[1] * b[1]
 }
-fn cross(a: [i128; 2], b: [i128; 2]) -> i128 {
+pub(crate) fn cross(a: [i128; 2], b: [i128; 2]) -> i128 {
     a[0] * b[1] - a[1] * b[0]
 }
 fn sq(v: i128) -> i128 {

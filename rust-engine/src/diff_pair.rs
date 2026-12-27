@@ -9618,6 +9618,7 @@ mod tests {
             .unwrap(),
         );
         cont.components.push(crate::model::ComponentInfo {
+            net_tie: None,
             jumper_pad_groups: Vec::new(),
             ref_des: "R9".into(),
             dnp: false,

@@ -1853,7 +1853,10 @@ def load_supported(path: Path, *, project_path: Path | None = None):
 def _load_native_geometry(path, *, project_path=None):
     resolve_sidecars(path, project_path=project_path)
     chamfers = []
-    copper_arcs = validate_native_pad_scalars(read_bounded(path), chamfers=chamfers)
+    source = read_bounded(path)
+    copper_arcs = validate_native_pad_scalars(source, chamfers=chamfers)
+    declared_ties = _source_tie_groups(source)
+    del source
     board = pcbnew.LoadBoard(str(path))
     if board is None:
         raise ValueError(f'KiCad could not load {path}')
@@ -1891,7 +1894,7 @@ def _load_native_geometry(path, *, project_path=None):
                 raise UnsupportedBoard('footprint copper zones are not represented')
             _validate_zone(zone, cu_set)
         if footprint.IsNetTie():
-            raise UnsupportedBoard('net-tie connectivity is not represented')
+            _check_declared_tie(footprint, declared_ties)
         for field in footprint.GetFields():
             if field.IsVisible():
                 _check_text_context(field, has_variants)
@@ -1934,6 +1937,8 @@ def _load_native_geometry(path, *, project_path=None):
             continue
         raise UnsupportedBoard('track or via references unsupported type or disabled layer')
     _board_bounds_and_outline(board)
+    if declared_ties:
+        raise UnsupportedBoard('declared net tie lost during native load')
     return board, _flattened_copper_arcs(board, copper_arcs)
 
 
@@ -2328,6 +2333,147 @@ def _zone_layer_fills(zone, cu_layers):
     return layer_fills
 
 
+def _source_tie_groups(body):
+    """Retain explicit membership before native loading can discard malformed data."""
+    if b'net_tie' not in body:
+        return {}
+    groups = {}
+
+    def children(node, key):
+        return [x[1:] for x in node if isinstance(x, list) and x[:1] == [key]]
+
+    for fp in _sexpr_root(body.decode('utf-8')) or ():
+        if not isinstance(fp, list) or fp[:1] not in (['footprint'], ['module']):
+            continue
+        decl = children(fp, 'net_tie_pad_groups')
+        if not decl and not any('net_tie' in a for a in children(fp, 'attr')):
+            continue
+        if (len(decl) != 1 or len(decl[0]) != 1 or not isinstance(decl[0][0], str)
+                or children(fp, 'jumper_pad_groups') or len(children(fp, 'pad')) != 2):
+            raise UnsupportedBoard('net tie requires one pair of pads without jumpers')
+        numbers = sorted(n.strip(' \t') for n in decl[0][0].split(','))
+        if (len(numbers) != 2 or numbers[0] == numbers[1] or any(
+                not s or not s.isascii() or not s.isprintable() or '\\' in s or ' ' in s
+                for s in numbers)):
+            raise UnsupportedBoard('net tie requires two distinct unescaped pad numbers')
+        uid = children(fp, 'uuid')
+        if (children(fp, 'tstamp') or len(uid) != 1 or len(uid[0]) != 1
+                or not isinstance(uid[0][0], str)
+                or uid[0][0] in groups):
+            raise UnsupportedBoard('net tie requires a stable footprint ID')
+        groups[uid[0][0]] = numbers
+    return groups
+
+
+def _footprint_net_tie(fp):
+    """Export the two members without ever joining their named nets."""
+    pads = sorted(fp.Pads(), key=item_id)
+    ids = [item_id(p) for p in pads]
+    graphics = [g for g in fp.GraphicalItems() if pcbnew.IsCopperLayer(g.GetLayer())]
+    if (not fp.GetReference().strip() or len(graphics) != 1 or len(pads) != 2
+            or fp.GetDuplicatePadNumbersAreJumpers() or pads[0].GetNumber() == pads[1].GetNumber()
+            or pads[0].GetNetname() == pads[1].GetNetname()
+            or any(not p.GetNumber() or not p.GetNetname() or p.GetNetCode() <= 0
+                   or p.GetAttribute() != pcbnew.PAD_ATTRIB_SMD
+                   or sorted(item_id(q) for q in fp.GetNetTiePads(p)) != ids for p in pads)):
+        raise UnsupportedBoard('net tie needs two separate named surface pads and one bridge')
+    g, = graphics
+    layer = g.GetLayer()
+    if (layer not in (pcbnew.F_Cu, pcbnew.B_Cu)
+            or any(list(p.GetLayerSet().CuStack()) != [layer] for p in pads)
+            or not isinstance(g, pcbnew.PCB_SHAPE) or g.GetShape() != pcbnew.SHAPE_T_POLY
+            or g.GetWidth() != 0 or not g.IsSolidFill() or g.GetNetCode() > 0):
+        raise UnsupportedBoard('net tie requires one unassigned, filled polygon on the member layer')
+    raw = g.GetPolyShape()
+    rings = _extract_graphic_poly_rings(g, context_label='net tie')
+    if (raw.OutlineCount() != 1 or raw.HoleCount(0) or raw.Outline(0).PointCount() != 4
+            or len(rings) != 1 or rings[0][1] or len(rings[0][0]) != 4):
+        raise UnsupportedBoard('net tie bridge must be a quadrilateral without holes')
+    pts = rings[0][0]
+
+    def side(i, pt):
+        a, b = pts[i], pts[(i+1) % 4]
+        return (b[0]-a[0]) * (pt[1]-a[1]) - (b[1]-a[1]) * (pt[0]-a[0])
+
+    turns = [side(i, pts[(i+2) % 4]) for i in range(4)]
+    if not (min(turns) > 0 or max(turns) < 0):
+        raise UnsupportedBoard('net tie bridge must be strictly convex')
+
+    # KiCad accepts missing foil when checking opens. Require a physical
+    # witness in the pad at each end independently of that report.
+    def witness(pad, i):
+        a, b = pts[i], pts[(i+1) % 4]
+        (x1, x2), (y1, y2) = [((v+w)//2, (v+w+1)//2) for v, w in zip(a, b)]
+        for x in (x1, x2):
+            for y in (y1, y2):
+                if (all(side(k, (x, y)) * turns[0] >= 0 for k in range(4))
+                        and all(pad.HitTest(pcbnew.VECTOR2I(x+dx, y+dy), 0)
+                                for dx in (-1, 0, 1) for dy in (-1, 0, 1))):
+                    return True
+        return False
+
+    ends = [[i for i in range(4) if witness(pad, i)] for pad in pads]
+    if any(len(x) != 1 for x in ends) or abs(ends[0][0]-ends[1][0]) != 2:
+        raise UnsupportedBoard('net tie bridge must overlap both pads at opposite ends')
+    return {'footprint_id': item_id(fp), 'pad_ids': ids, 'graphic_id': item_id(g)}
+
+
+def _check_declared_tie(fp, declared):
+    if declared.pop(item_id(fp), None) != sorted(p.GetNumber() for p in fp.Pads()):
+        raise UnsupportedBoard('net tie members changed during native load')
+    return _footprint_net_tie(fp)
+
+
+def _verify_fixed_net_ties(board, request, shift, *, saved_path=None):
+    """Recheck the exact physical pads and foil before writing or accepting a board."""
+    msg = 'fixed net tie group, member or bridge differs from request'
+    components = [c for c in request.get('components', ()) if c.get('net_tie') is not None]
+    footprints = [f for f in board.GetFootprints() if f.IsNetTie()]
+    if not footprints and not components:
+        return
+    groups = {c['ref_des']: c['net_tie'] for c in components}
+    if len(groups) != len(components) or len(footprints) != len(components):
+        raise NativeValidationError(msg)
+    by_pad = {p['id']: p for p in request['pads']}
+    by_graphic = {g['id']: g for g in request.get('graphics', ())}
+    names = _request_net_names(request)
+
+    def move(pt, scale=1):
+        for k in (0, 1):
+            pt[k] += shift[k] * scale
+
+    try:
+        declared = _source_tie_groups(read_bounded(saved_path)) if saved_path else {}
+        for f in footprints:
+            ref = f.GetReference()
+            tie = _check_declared_tie(f, declared) if saved_path else _footprint_net_tie(f)
+            if groups.pop(ref, None) != tie:
+                raise NativeValidationError(msg)
+            for pad in f.Pads():
+                p = by_pad.get(item_id(pad))
+                at = point(pad.GetPosition())
+                move(at)
+                shape = pad_shape(pad)
+                _visit_exported_shape_coords(shape, move, lambda q: move(q, 2))
+                if (not p or p.get('drill') is not None or p.get('footprint_ref') != ref
+                        or p.get('pad_number') != pad.GetNumber()
+                        or names.get(p['net']) != pad.GetNetname()
+                        or (p.get('layers') or [request['layer']]) !=
+                           [pcbnew.LayerName(z) for z in pad.GetLayerSet().CuStack()]
+                        or p['at'] != at or p['shape'] != shape):
+                    raise NativeValidationError(msg)
+            g, = [x for x in f.GraphicalItems() if pcbnew.IsCopperLayer(x.GetLayer())]
+            (uid, shape), = _extract_graphic_shapes(g, base_id=item_id(g), context_label='net tie')
+            _visit_exported_graphic_coords(shape, move)
+            if by_graphic.get(uid) != {'id': uid, 'net': 0, 'layer': pcbnew.LayerName(g.GetLayer()),
+                                       'shape': shape}:
+                raise NativeValidationError(msg)
+        if declared or groups:
+            raise NativeValidationError(msg)
+    except UnsupportedBoard as exc:
+        raise NativeValidationError(f'{msg}. {exc}') from exc
+
+
 def _footprint_jumpers(footprint, pads, formatter):
     """Return the declared same-net pad ID sets connected inside this footprint."""
     duplicate = footprint.GetDuplicatePadNumbersAreJumpers()
@@ -2476,6 +2622,7 @@ def export_snapshot(path: Path, rules: dict | None = None, max_expansions: int =
                 'pad_numbers': fp_pad_nums,
                 'net_ids': sorted(fp_net_ids),
                 **({'jumper_pad_groups': jumpers} if jumpers else {}),
+                **({'net_tie': _footprint_net_tie(footprint)} if footprint.IsNetTie() else {}),
             })
     pads.sort(key=lambda item: (item['net'], item['at'], item['id']))
     holes.sort(key=lambda item: (item['at'], item['id']))
@@ -3807,6 +3954,7 @@ def _load_copper_edits(source, req_doc, plan, additions, added_vias):
     native_codes = {net.GetNetname(): int(code) for code, net in board.GetNetsByNetcode().items() if code}
     if set(names.values()) != native_codes.keys():
         raise NativeValidationError('Rust net name differs between request and source board')
+    _verify_fixed_net_ties(board, req_doc, shift)
     selected = _selected_net_codes(names, req_doc.get('routing_options'))
     selected_names = None if selected is None else {names[code] for code in selected}
     _check_result_groups(plan, names, selected)
@@ -4045,6 +4193,7 @@ def apply_snapshot(source: Path, plan: dict, destination: Path, *, expected_requ
             drc_failure = f'candidate introduces native DRC violations: {kinds}'
         try:
             _verify_saved_copper_nets(saved, expected_nets)
+            _verify_fixed_net_ties(saved, req_doc, shift, saved_path=temporary)
         except NativeValidationError as exc:
             if introduced:
                 raise NativeValidationError(f'{exc}. {drc_failure}') from exc

@@ -467,6 +467,11 @@ impl<'a> Copper<'a> {
     }
 }
 
+pub(crate) struct Indexes {
+    pub(crate) jumper_groups: BTreeMap<String, usize>,
+    pub(crate) net_ties: crate::net_tie::Index,
+}
+
 /// Index the native footprint connections once. They affect electrical
 /// components only, never copper geometry or physical landing predicates.
 pub(crate) fn jumper_groups(

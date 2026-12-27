@@ -1122,6 +1122,26 @@ matching require a measurable path along each leg. If a requested leg
 contains an internal jumper, the router names that leg and refuses the
 operation.
 
+A net tie keeps two **different** named nets separate in the router. It
+records their existing physical connection inside one footprint. A version 1
+component can supply `net_tie` with the owning `footprint_id` UUID, two
+physical `pad_ids` and one `graphic_id`. The native readers accept one
+declared pair of distinct, numbered surface pads and a single unassigned
+copper polygon on their common front or back layer. A footprint mixing this
+form with jumper groups is unsupported.
+
+The pads must be separate. The router checks that the solid, strictly convex
+four-sided polygon overlaps the pads at opposite ends. It requires an
+integer point inside each pad on or inside the foil near the midpoint of the
+corresponding edge. Holes, strokes and ambiguous ends are unsupported.
+The bridge stays fixed. A trace on a member net can approach its end of the
+bridge only when the geometry proves the contact and nearest approach stay
+within that member's circular pad. Other pad shapes receive no such clearance
+exception. The bridge cannot carry a route between nets or act as a shortcut.
+Before publication, the native checks compare the group, parent, pad and
+graphic identities, pad numbers, named nets, layers and copper geometry
+against the original placement.
+
 Thin copper that the
 conservative contact model cannot join fails honestly rather than reporting
 complete. Native connectivity can merge contacts that this model separates or

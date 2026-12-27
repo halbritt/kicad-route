@@ -20,6 +20,9 @@ mod length_rules;
 pub mod model;
 pub mod negotiate;
 mod net_scope;
+mod net_tie;
+#[cfg(test)]
+mod net_tie_tests;
 pub mod orchestration;
 mod refill_search;
 pub mod rules;
@@ -249,6 +252,7 @@ pub struct BoardModel {
     has_multilayer_refill: bool,
     input: Input,
     jumper_groups: std::collections::BTreeMap<String, usize>,
+    net_ties: net_tie::Index,
     layer_names: Vec<String>,
     layer_policy: layer_policy::ResolvedLayerPolicy,
     effective_rules: rules::PreparedRules,
@@ -711,7 +715,10 @@ impl BoardModel {
         }
         let effective_rules = rules::resolve_effective_rules(&mut input)?;
         let work = budget::WorkBudget::with_control(input.limits, control);
-        let jumper_groups = input.validate_and_index_jumpers(&work)?;
+        let components::Indexes {
+            jumper_groups,
+            net_ties,
+        } = input.validate_and_index_components(&work)?;
         length_rules::admit(&input, &effective_rules, &work)?;
         // Older requests omit pad layers to select the request's routing layer.
         // Resolve it once for indexing, contact, clearance, and routing.
@@ -1371,6 +1378,7 @@ impl BoardModel {
             has_multilayer_refill,
             input,
             jumper_groups,
+            net_ties,
             layer_names,
             layer_policy,
             effective_rules: rules::PreparedRules::new(effective_rules),
@@ -2287,7 +2295,7 @@ impl Engine {
                         }
                     }
                 };
-                if hit {
+                if hit && !self.net_ties.allows(g_idx, net, a, b, width_nm) {
                     return Ok(ControlFlow::Break(()));
                 }
                 Ok(ControlFlow::Continue(()))

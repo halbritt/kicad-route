@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 mod fractured;
 mod rounded;
 mod strokes;
+pub(super) mod ties;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
@@ -2930,6 +2931,55 @@ fn parse_via_node(
     })
 }
 
+fn visit_shape(shape: &mut Shape, f1: &mut dyn FnMut(&mut Point), f2: &mut dyn FnMut(&mut Point)) {
+    match shape {
+        Shape::Union { shapes } => {
+            for s in shapes {
+                visit_shape(s, f1, f2);
+            }
+        }
+        Shape::BoxExact { center_2x, .. } => f2(center_2x),
+        Shape::Capsule {
+            start_nm, end_nm, ..
+        } => {
+            f1(start_nm);
+            f1(end_nm);
+        }
+        Shape::ConvexPolygon { vertices, .. } => {
+            for pt in vertices {
+                f1(pt);
+            }
+        }
+        Shape::Circle { .. } | Shape::Rect { .. } | Shape::RoundRect { .. } => {}
+    }
+}
+fn visit_graphic(shape: &mut GraphicShape, f1: &mut dyn FnMut(&mut Point)) {
+    match shape {
+        GraphicShape::Segment { start, end, .. } => {
+            f1(start);
+            f1(end);
+        }
+        GraphicShape::Arc {
+            start, mid, end, ..
+        } => {
+            f1(start);
+            f1(mid);
+            f1(end);
+        }
+        GraphicShape::Circle { center, .. } => f1(center),
+        GraphicShape::Polygon { outer, holes, .. } => {
+            for pt in outer {
+                f1(pt);
+            }
+            for h in holes {
+                for pt in h {
+                    f1(pt);
+                }
+            }
+        }
+    }
+}
+
 fn center_exported_coordinates_if_needed(input: &mut Input) -> Result<[i64; 2], FormatError> {
     struct Bounds2x {
         min_2x: [i128; 2],
@@ -3008,32 +3058,6 @@ fn center_exported_coordinates_if_needed(input: &mut Input) -> Result<[i64; 2], 
         any: false,
     };
 
-    fn visit_shape(
-        shape: &mut Shape,
-        f1: &mut dyn FnMut(&mut Point),
-        f2: &mut dyn FnMut(&mut Point),
-    ) {
-        match shape {
-            Shape::Union { shapes } => {
-                for s in shapes {
-                    visit_shape(s, f1, f2);
-                }
-            }
-            Shape::BoxExact { center_2x, .. } => f2(center_2x),
-            Shape::Capsule {
-                start_nm, end_nm, ..
-            } => {
-                f1(start_nm);
-                f1(end_nm);
-            }
-            Shape::ConvexPolygon { vertices, .. } => {
-                for pt in vertices {
-                    f1(pt);
-                }
-            }
-            Shape::Circle { .. } | Shape::Rect { .. } | Shape::RoundRect { .. } => {}
-        }
-    }
     fn visit_drill(drill: &mut DrillShape, f1: &mut dyn FnMut(&mut Point)) {
         if let DrillShape::Capsule {
             start_nm, end_nm, ..
@@ -3043,33 +3067,6 @@ fn center_exported_coordinates_if_needed(input: &mut Input) -> Result<[i64; 2], 
             f1(end_nm);
         }
     }
-    fn visit_graphic(shape: &mut GraphicShape, f1: &mut dyn FnMut(&mut Point)) {
-        match shape {
-            GraphicShape::Segment { start, end, .. } => {
-                f1(start);
-                f1(end);
-            }
-            GraphicShape::Arc {
-                start, mid, end, ..
-            } => {
-                f1(start);
-                f1(mid);
-                f1(end);
-            }
-            GraphicShape::Circle { center, .. } => f1(center),
-            GraphicShape::Polygon { outer, holes, .. } => {
-                for pt in outer {
-                    f1(pt);
-                }
-                for h in holes {
-                    for pt in h {
-                        f1(pt);
-                    }
-                }
-            }
-        }
-    }
-
     b2.accum_1x(input.bounds.min);
     b2.accum_1x(input.bounds.max);
     if let Some(outline) = &input.board_outline {
@@ -4155,15 +4152,6 @@ pub(crate) fn export_with_original(
         .find_children("footprint")
         .chain(root.find_children("module"))
     {
-        if fp.find_child("net_tie_pad_groups").is_some()
-            || fp
-                .find_child("attr")
-                .is_some_and(|a| a.children().iter().any(|c| c.as_str() == Some("net_tie")))
-        {
-            return Err(FormatError::unsupported(
-                "net-tie connectivity is not represented",
-            ));
-        }
         for fp_zone in fp.find_children("zone") {
             if fp_zone.find_child("keepout").is_none() {
                 return Err(FormatError::unsupported(
@@ -4580,18 +4568,7 @@ pub(crate) fn export_with_original(
                 .map(|(_, members)| members)
                 .collect();
         jumper_pad_groups.sort();
-        if !fp_ref.is_empty() || !jumper_pad_groups.is_empty() {
-            components.push(ComponentInfo {
-                ref_des: fp_ref,
-                jumper_pad_groups,
-                dnp,
-                exclude_from_bom,
-                exclude_from_pos,
-                pad_numbers: fp_pad_nums,
-                net_ids: fp_net_ids.into_iter().collect(),
-            });
-        }
-
+        let start_graphic = graphics.len();
         // Footprint graphics (fp_line, fp_arc, fp_circle, fp_rect, fp_poly + non-shape checks)
         for fp_g in fp.children() {
             let tag = fp_g.head().unwrap_or("");
@@ -4723,6 +4700,19 @@ pub(crate) fn export_with_original(
                     });
                 }
             }
+        }
+        let net_tie = ties::read(fp, &fp_ref, &pads[start_pad..], &graphics[start_graphic..])?;
+        if !fp_ref.is_empty() || !jumper_pad_groups.is_empty() {
+            components.push(ComponentInfo {
+                ref_des: fp_ref,
+                net_tie,
+                jumper_pad_groups,
+                dnp,
+                exclude_from_bom,
+                exclude_from_pos,
+                pad_numbers: fp_pad_nums,
+                net_ids: fp_net_ids.into_iter().collect(),
+            });
         }
     }
 
@@ -5249,6 +5239,7 @@ pub(crate) fn export_with_original(
 /// export-only prechecks (so `--nets` connectivity and refill verification work even when
 /// `export` fell back to Python for copper text or curved `Edge.Cuts`).
 pub struct CopperSnapshot {
+    net_ties: BTreeMap<String, crate::model::NetTie>,
     pub layers: Vec<String>,
     pub nets: Vec<Net>,
     pub pads: Vec<Pad>,
@@ -5280,6 +5271,7 @@ pub(super) fn copper_snapshot_from_root(
     let mut zones = Vec::new();
     let mut teardrop_zones = Vec::new();
     let mut jumper_pad_id_groups = Vec::new();
+    let mut net_ties = BTreeMap::new();
 
     for fp in root
         .find_children("footprint")
@@ -5370,6 +5362,7 @@ pub(super) fn copper_snapshot_from_root(
             });
         }
         jumper_pad_id_groups.extend(extract_footprint_jumper_groups(fp, &pads[start_pad..]));
+        let start_graphic = graphics.len();
         for fp_g in fp.children() {
             let tag = fp_g.head().unwrap_or("");
             if !matches!(
@@ -5393,6 +5386,12 @@ pub(super) fn copper_snapshot_from_root(
                         shape,
                     });
                 }
+            }
+        }
+        if let Some(tie) = ties::read(fp, &fp_ref, &pads[start_pad..], &graphics[start_graphic..])?
+        {
+            if net_ties.insert(fp_ref, tie).is_some() {
+                return Err(FormatError::unsupported("ambiguous net tie reference"));
             }
         }
     }
@@ -5610,6 +5609,7 @@ pub(super) fn copper_snapshot_from_root(
     nets.sort_by(|a, b| (a.id, &a.name).cmp(&(b.id, &b.name)));
 
     Ok(CopperSnapshot {
+        net_ties,
         layers: layers.cu_layers,
         nets,
         pads,
@@ -5659,6 +5659,7 @@ pub fn extract_route_refill(
     plan: &Output,
 ) -> Result<RefilledCopperData, FormatError> {
     let mut saved = checked_route_snapshot(saved_board_bytes, input, plan)?;
+    ties::check_input(input, &saved, shift)?;
     if !saved.teardrop_zones.is_empty() {
         let codes: HashMap<_, _> = input.nets.iter().map(|n| (&n.name, n.id)).collect();
         for (net, name, _) in &mut saved.teardrop_zones {
@@ -5971,6 +5972,7 @@ pub fn verify_saved_route(
     plan: &Output,
 ) -> Result<(), FormatError> {
     let saved = checked_route_snapshot(saved_board_bytes, input, plan)?;
+    ties::check_saved(before_board_bytes, &saved, Some(input))?;
     verify_snapshot_connectivity(
         before_board_bytes,
         &saved,
@@ -5991,6 +5993,7 @@ pub fn verify_saved_connectivity(
     selected_names: Option<&BTreeSet<String>>,
 ) -> Result<(), FormatError> {
     let after_snap = parse_board_copper_snapshot(saved_board_bytes)?;
+    ties::check_saved(before_board_bytes, &after_snap, None)?;
     verify_snapshot_connectivity(
         before_board_bytes,
         &after_snap,

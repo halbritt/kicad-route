@@ -5472,6 +5472,7 @@ fn ac_chain_three_pair_multipass_under_dru_skew_cap() {
         ];
         inp.components = vec![
             ComponentInfo {
+                net_tie: None,
                 jumper_pad_groups: Vec::new(),
                 ref_des: "J1".into(),
                 dnp: false,
@@ -5481,6 +5482,7 @@ fn ac_chain_three_pair_multipass_under_dru_skew_cap() {
                 net_ids: vec![1, 2],
             },
             ComponentInfo {
+                net_tie: None,
                 jumper_pad_groups: Vec::new(),
                 ref_des: "J2".into(),
                 dnp: false,
@@ -5490,6 +5492,7 @@ fn ac_chain_three_pair_multipass_under_dru_skew_cap() {
                 net_ids: vec![5, 6],
             },
             ComponentInfo {
+                net_tie: None,
                 jumper_pad_groups: Vec::new(),
                 ref_des: "C1".into(),
                 dnp: false,
@@ -5499,6 +5502,7 @@ fn ac_chain_three_pair_multipass_under_dru_skew_cap() {
                 net_ids: vec![1, 3],
             },
             ComponentInfo {
+                net_tie: None,
                 jumper_pad_groups: Vec::new(),
                 ref_des: "C2".into(),
                 dnp: false,
@@ -5508,6 +5512,7 @@ fn ac_chain_three_pair_multipass_under_dru_skew_cap() {
                 net_ids: vec![2, 4],
             },
             ComponentInfo {
+                net_tie: None,
                 jumper_pad_groups: Vec::new(),
                 ref_des: "C3".into(),
                 dnp: false,
@@ -5517,6 +5522,7 @@ fn ac_chain_three_pair_multipass_under_dru_skew_cap() {
                 net_ids: vec![3, 5],
             },
             ComponentInfo {
+                net_tie: None,
                 jumper_pad_groups: Vec::new(),
                 ref_des: "C4".into(),
                 dnp: false,

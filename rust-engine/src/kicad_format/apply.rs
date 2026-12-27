@@ -448,7 +448,7 @@ fn recover_copper_shift(
     }
 }
 
-fn compute_centering_shift(
+pub(super) fn compute_centering_shift(
     root: &SexprNode<'_>,
     snap: &super::export::CopperSnapshot,
     req_input: &Input,
@@ -630,6 +630,12 @@ impl<'a> CopperWriter<'a> {
 
         let eff_rules =
             resolve_effective_rules(&mut req_input).map_err(|f| FormatError::invalid(f.reason))?;
+        if req_input.components.iter().any(|c| c.net_tie.is_some()) {
+            req_input
+                .validate()
+                .map_err(|f| FormatError::invalid(f.reason))?;
+        }
+        super::export::ties::check_input(&req_input, &snap, shift)?;
         let mut req_net_names: BTreeMap<u32, String> = BTreeMap::new();
         for n in &req_input.nets {
             if n.id > 0 {

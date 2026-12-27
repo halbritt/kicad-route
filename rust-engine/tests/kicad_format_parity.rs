@@ -2866,3 +2866,105 @@ fn gate2_text_variables_buried_vias_dp_mutual_module_and_pro_null_parity() {
     assert_eq!(mod_snap.pads.len(), 1);
     assert_eq!(mod_snap.pads[0].id, "80000000-0000-4000-8000-000000000050");
 }
+
+#[test]
+fn net_tie_saved_copper_cannot_be_removed_reassigned_or_moved() {
+    let source = format!(
+        r#"{}(footprint "Tie" (layer "F.Cu") (at 10 10)
+        (uuid "70000000-0000-4000-8000-000000000001")
+        (property "Reference" "NT1" (at 0 -2 0) (layer "F.SilkS"))
+        (net_tie_pad_groups "A,B")
+        (fp_poly (pts (xy -1 -0.1) (xy 1 -0.1) (xy 1 0.1) (xy -1 0.1))
+            (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu")
+            (uuid "70000000-0000-4000-8000-000000000002"))
+        (pad "A" smd circle (at -1 0) (size 0.4 0.4) (layers "F.Cu")
+            (net "A") (uuid "70000000-0000-4000-8000-000000000003"))
+        (pad "B" smd circle (at 1 0) (size 0.4 0.4) (layers "F.Cu")
+            (net "B") (uuid "70000000-0000-4000-8000-000000000004"))))"#,
+        minimal_board_header()
+    );
+    let req = export_snapshot_from_bytes(source.as_bytes(), None, None, ExportOptions::default())
+        .unwrap()
+        .input;
+    let bytes = serde_json::to_vec(&req).unwrap();
+    let mut result = Output {
+        version: RESULT_VERSION,
+        source_id: req.source_id.clone(),
+        status: Status::Complete,
+        request_sha256: Some(sha256_hex(&bytes)),
+        added_tracks: Vec::new(),
+        added_vias: Vec::new(),
+        bus_groups: Vec::new(),
+        diff_pairs: Vec::new(),
+        removed_track_ids: Vec::new(),
+        expanded_states: 0,
+        work_used: 0,
+        reason: None,
+    };
+    let applied = apply_edits_to_pcb_bytes(source.as_bytes(), &result, &bytes).unwrap();
+    let saved = String::from_utf8(applied.bytes).unwrap();
+    let verify = |pcb: &str| {
+        let a = verify_saved_route(
+            source.as_bytes(),
+            pcb.as_bytes(),
+            &[],
+            &[],
+            None,
+            &req,
+            &result,
+        );
+        let b = extract_route_refill(pcb.as_bytes(), applied.centering_shift, &req, &result);
+        let c = verify_saved_connectivity(source.as_bytes(), pcb.as_bytes(), &[], &[], None);
+        [a.is_ok(), b.is_ok(), c.is_ok()]
+    };
+    assert_eq!(verify(&saved), [true; 3]);
+    let old = "70000000-0000-4000-8000-000000000001";
+    let other = "70000000-0000-4000-8000-000000000008";
+    assert_eq!(saved.matches(old).count(), 1);
+    assert!(!saved.contains(other));
+    assert_eq!(
+        verify(&saved.replace(old, other)),
+        [false; 3],
+        "net tie parent ID"
+    );
+    for (old, new) in [
+        ("(net_tie_pad_groups \"A,B\")", ""),
+        ("(net \"B\")", "(net \"A\")"),
+        ("(xy -1 0.1)", "(xy -1 0.099999)"),
+        ("(at 1 0)", "(at 1.000001 0)"),
+        ("(size 0.4 0.4)", "(size 0.38 0.38)"),
+        ("(at 10 10)", "(at 10 10.000001)"),
+        (
+            "70000000-0000-4000-8000-000000000002",
+            "70000000-0000-4000-8000-000000000009",
+        ),
+    ] {
+        assert!(saved.contains(old));
+        assert_eq!(verify(&saved.replace(old, new)), [false; 3], "{old}");
+    }
+    let mut changed = serde_json::to_value(&req).unwrap();
+    changed["components"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("net_tie")
+        .unwrap();
+    let other = serde_json::to_vec(&changed).unwrap();
+    result.request_sha256 = Some(sha256_hex(&other));
+    assert!(apply_edits_to_pcb_bytes(source.as_bytes(), &result, &other).is_err());
+    let stripped: Input = serde_json::from_slice(&other).unwrap();
+    let missing = saved.replace("(net_tie_pad_groups \"A,B\")", "");
+    assert_ne!(missing, saved);
+    assert!(
+        verify_saved_route(
+            source.as_bytes(),
+            missing.as_bytes(),
+            &[],
+            &[],
+            None,
+            &stripped,
+            &result,
+        )
+        .is_err(),
+        "source tie missing from both request and candidate"
+    );
+}
