@@ -5598,14 +5598,15 @@ fn execute_staged_phases(
     }
 
     let input_has_zones = refill_mode != RefillMode::NoZones;
-    // The Rust snapshot reader cannot reconstruct KiCad's chamfer
-    // polygons. Keep search in Rust, and use pcbnew for both snapshots.
-    // Intermediate refill trials also depend on the Rust snapshot reader.
-    let native_chamfers = run_python_export
-        && admitted.bridge_is_stock
-        && export::has_chamfered_pads(&admitted.source_bytes);
-    let use_rust_apply = use_rust_bridge && !native_chamfers;
-    if native_chamfers && input_has_zones {
+    // Use the same effective pad geometry in every snapshot. Intermediate
+    // refill trials depend on the Rust snapshot reader as well.
+    let native_pads = if run_python_export && admitted.bridge_is_stock {
+        export::native_pad_reader(&admitted.source_bytes)
+    } else {
+        None
+    };
+    let use_rust_apply = use_rust_bridge && native_pads.is_none();
+    if native_pads.is_some() && input_has_zones {
         refill_mode = RefillMode::Validate;
     }
     let req_sha = sha256_hex(&request_bytes);
@@ -5720,8 +5721,8 @@ fn execute_staged_phases(
             }
         }
         let (mut route_output, staged_plan, alternates) = outcome?;
-        if use_rust_bridge && native_chamfers {
-            result.apply_fallback_reason = Some("chamfered_pad".to_owned());
+        if use_rust_bridge {
+            result.apply_fallback_reason = native_pads.map(str::to_owned);
         }
         execute_phase5_and_publish(
             scope,

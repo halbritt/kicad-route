@@ -334,10 +334,23 @@ Margin geometry, for example, cause an explicit refusal. The
 
 Paste-only stencil apertures without a drill or a copper net survive export
 and application as footprint features. They contribute no electrical terminal.
-Supported custom pads include connected unions of a rectangular or circular
+Supported surface custom pads include connected unions of a rectangular or circular
 anchor and supported filled primitives. Rust retains the pieces as one pad
 when testing contact and clearance. The importer identifies a custom pad with
 disconnected copper outlines when KiCad rejects it.
+
+For a plated custom pad, the stock bridge can read one filled convex polygon
+that contains its anchor. It verifies the same copper on every enabled layer
+and retains the round drill or slot. A protruding anchor, partial stack or
+unverified stroke stops export. Use automatic bridge selection for these
+boards. Forcing `--bridge-mode rust` returns `unsupported`. The
+[geometry reference](../rust-engine/README.md) lists the pad restrictions.
+
+A narrow rectangular surface pad may need a short track along its long
+axis to clear the neighboring pads. Rust can try that first segment
+before joining components on the grid. It checks the original layer,
+track width and clearance, and counts the search against the same work
+and expansion limits. A blocked exit can still leave the net unroutable.
 
 When routing all nets with the default routing options, native refill can
 split a zone that joined two pads in the original board. If KiCad reports open

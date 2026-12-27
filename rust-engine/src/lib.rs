@@ -11,6 +11,7 @@ mod components;
 mod corners;
 #[cfg(feature = "cuda")]
 mod cuda;
+mod departure;
 pub mod diff_pair;
 mod edge_cache;
 pub mod geometry;
@@ -258,6 +259,7 @@ pub struct BoardModel {
     static_copper: Arc<state::StaticCopper>,
     pad_spatial: Vec<StaticSpatialIndex<PadCore>>,
     min_pad_span: Vec<i64>,
+    narrow_pad_nets: std::collections::BTreeSet<u32>,
     hole_spatial: StaticSpatialIndex<DrillGeom>,
     outline_spatial: spatial::OutlineIndex,
     outline_rows: Vec<geometry::PolygonRows>,
@@ -800,7 +802,12 @@ impl BoardModel {
         // nanometre on each side. Skip same-net bore queries only when every
         // pad on that layer is wider than the drill along at least one axis.
         let mut min_pad_span = vec![i64::MAX; layer_count];
+        let mut narrow_pad_nets = std::collections::BTreeSet::new();
         for (i, pad) in input.pads.iter().enumerate() {
+            if departure::eligible(pad, &effective_rules) {
+                work.charge(12)?;
+                narrow_pad_nets.insert(pad.net);
+            }
             let core = match &pad.shape {
                 Shape::Circle { radius_nm } => PadCore::Box {
                     lo: i32_pt(pad.at),
@@ -1374,6 +1381,7 @@ impl BoardModel {
             static_copper,
             pad_spatial,
             min_pad_span,
+            narrow_pad_nets,
             hole_spatial,
             outline_spatial,
             outline_rows,
@@ -3527,6 +3535,7 @@ impl Engine {
     ) -> Result<(), negotiate::UnitRouteError> {
         let had_generated_before = self.copper.has_generated_for_net(net);
         let mut joins_done = 0usize;
+        let mut departure_only = false;
         let mut groups = self
             .components(net)
             .map_err(negotiate::UnitRouteError::Fatal)?;
@@ -3547,6 +3556,24 @@ impl Engine {
                         return Err(negotiate::UnitRouteError::Fatal(Failure::new(Status::Unroutable,
                             "a disconnected copper component lies entirely outside its net's permitted layers")));
                     }
+                }
+            }
+            // Extend one isolated pad at most once, before the usual joins.
+            // Existing copper and previously completed branches stay intact.
+            if joins_done == 0 && !had_generated_before && self.narrow_pad_nets.contains(&net) {
+                if let Some(edge) = self
+                    .departure(net, &groups, expanded, budget)
+                    .map_err(negotiate::UnitRouteError::Fatal)?
+                {
+                    drop(groups);
+                    self.insert_edges(net, vec![edge])
+                        .map_err(negotiate::UnitRouteError::Fatal)?;
+                    groups = self
+                        .components(net)
+                        .map_err(negotiate::UnitRouteError::Fatal)?;
+                    joins_done += 1;
+                    departure_only = groups.len() == before;
+                    continue;
                 }
             }
             let mut frontier = negotiate::BlockedFrontier::new();
@@ -3573,6 +3600,15 @@ impl Engine {
                 if join.is_ok() { "path" } else { "failed" },
                 Some(&frontier),
             );
+            // A lone departure is not a completed branch, even if a
+            // limited search keeps other progress for the next trial.
+            if departure_only && join.is_err() {
+                self.copper
+                    .remove_net(net, &self.work)
+                    .map_err(negotiate::UnitRouteError::Fatal)?;
+                joins_done = 0;
+            }
+            departure_only = false;
             match join {
                 Ok(edges) => match self.insert_edges(net, edges) {
                     Ok(()) => {

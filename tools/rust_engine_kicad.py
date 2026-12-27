@@ -833,10 +833,21 @@ def _chamfered_pad(pad, copper):
     return shape
 
 
-def _custom_pad_shape(pad, layer):
-    label = f'custom pad {pad.GetParentFootprint().GetReference()}.{pad.GetNumber()}'
-    # This is the split-outline check in KiCad's PAD::doCheckPad. Its polygon
-    # approximation is only a validity test, never the exported copper.
+def _custom_primitives(pad):
+    # SWIG's GetPrimitives has no iterable binding. KiCad's writer keeps
+    # arc vertices and thermal-spoke proxies that its collision shapes can
+    # tessellate or omit. Quoted properties are not elements.
+    writer = pcbnew.PCB_IO_KICAD_SEXPR()
+    writer.Format(pad)
+    for token in re.finditer(r'"(?:\\.|[^"\\])*"|\(\s*([^()\s"]+)', writer.GetStringOutput(True)):
+        name = token.group(1)
+        if name and (name == 'arc' or name.startswith('gr_')):
+            yield name
+
+
+def _custom_outline(pad, layer, label):
+    # KiCad's PAD::doCheckPad tests for split copper using this approximation.
+    # Use it only for validation. It is not the exported shape.
     merged = pcbnew.SHAPE_POLY_SET()
     pad.MergePrimitivesAsPolygon(layer, merged)
     if merged.OutlineCount() > 1:
@@ -844,27 +855,90 @@ def _custom_pad_shape(pad, layer):
                          f'found {merged.OutlineCount()} outlines)')
     if merged.OutlineCount() == 0:
         raise UnsupportedBoard(f'{label}: empty custom copper is not represented')
+    return merged
+
+
+def _plated_polygon_layer(pad, layer, label):
+    if _custom_outline(pad, layer, label).HasHoles():
+        raise UnsupportedBoard(f'{label}: custom polygon contains a cutout')
+    raw = pad.GetEffectiveShape(layer)
+    compound = pcbnew.Cast_to_SHAPE_COMPOUND(raw) if raw and raw.Type() == pcbnew.SH_COMPOUND else None
+    pieces = list(compound.GetSubshapes()) if compound else []
+    if len(pieces) < 2 or pieces[1].Type() != pcbnew.SH_SIMPLE:
+        raise UnsupportedBoard(f'{label}: expected a filled polygon after the anchor')
+    polygon, edges = _custom_convex_polygon(pieces[1], label)
+    if not _convex_contains_anchor(edges, pieces[0]):
+        raise UnsupportedBoard(f'{label}: anchor protrudes beyond the polygon')
+    if len(pieces) == 2:
+        return polygon
+
+    # A uniformly stroked filled polygon is the convex polygon swept by
+    # a disk of half the stroke width. Check all native capsules exactly.
+    pending = {tuple(sorted((tuple(a), tuple(b)))) for a, b in edges}
+    vertices = set(map(tuple, polygon['vertices']))
+    width = None
+    repeated = False
+    for piece in pieces[2:]:
+        if piece.Type() != pcbnew.SH_SEGMENT:
+            raise UnsupportedBoard(f'{label}: non-linear polygon stroke')
+        stroke = pcbnew.Cast_to_SHAPE_SEGMENT(piece)
+        if width is None:
+            width = stroke.GetWidth()
+        if width <= 0 or width % 2 or stroke.GetWidth() != width:
+            raise UnsupportedBoard(f'{label}: polygon stroke requires a uniform positive even width')
+        segment = stroke.GetSeg()
+        edge = tuple(sorted((tuple(point(segment.A)), tuple(point(segment.B)))))
+        # KiCad can repeat the closing vertex. Its disk is already included
+        # in the two adjacent capsules, provided it lies at a vertex.
+        if not repeated and edge[0] == edge[1] and edge[0] in vertices:
+            repeated = True
+            continue
+        if edge not in pending:
+            raise UnsupportedBoard(f'{label}: stroke disagrees with the polygon')
+        pending.remove(edge)
+    if pending:
+        raise UnsupportedBoard(f'{label}: incomplete polygon stroke')
+    polygon['radius_nm'] = width // 2
+    return polygon
+
+
+def _plated_custom_polygon(pad, copper):
+    label = f'custom pad {pad.GetParentFootprint().GetReference()}.{pad.GetNumber()}'
+    board = pad.GetBoard()
+    if (board is None or set(copper) != set(board.GetEnabledLayers().CuStack())
+            or pad.Padstack().Mode() != pcbnew.PADSTACK.MODE_NORMAL
+            or pad.GetUnconnectedLayerMode() != pcbnew.UNCONNECTED_LAYER_MODE_KEEP_ALL):
+        raise UnsupportedBoard(f'{label}: plated polygon must use uniform copper on every enabled layer')
+    if pad.GetCustomShapeInZoneOpt() != pcbnew.CUSTOM_SHAPE_ZONE_MODE_OUTLINE:
+        raise UnsupportedBoard(f'{label}: plated polygon requires outline zone clearance')
+    if list(_custom_primitives(pad)) != ['gr_poly']:
+        # Keep reporting disjoint copper as an invalid padstack.
+        _custom_outline(pad, copper[0], label)
+        raise UnsupportedBoard(f'{label}: expected one native polygon on a plated custom pad')
+    polygon = _plated_polygon_layer(pad, copper[0], label)
+    for layer in copper[1:]:
+        if _plated_polygon_layer(pad, layer, label) != polygon:
+            raise UnsupportedBoard(f'{label}: plated polygon copper differs between layers')
+    return polygon
+
+
+def _custom_pad_shape(pad, layer):
+    label = f'custom pad {pad.GetParentFootprint().GetReference()}.{pad.GetNumber()}'
+    _custom_outline(pad, layer, label)
     if pad.GetAttribute() not in (pcbnew.PAD_ATTRIB_SMD, pcbnew.PAD_ATTRIB_CONN):
         raise UnsupportedBoard(f'{label}: only single-sided surface custom pads are represented')
     mask = {pcbnew.F_Cu: pcbnew.F_Mask, pcbnew.B_Cu: pcbnew.B_Mask}.get(layer)
     if mask is None or not pad.GetLayerSet().Contains(mask):
         raise UnsupportedBoard(f'{label}: a solder-mask opening on the copper face is required')
-    # SWIG's GetPrimitives has no iterable binding. KiCad's own writer keeps
-    # arc vertices and thermal-spoke proxies that its collision shapes may
-    # tessellate or omit. Require a one-to-one match between the source
-    # primitives and analytical pieces. Quoted properties are not elements.
-    writer = pcbnew.PCB_IO_KICAD_SEXPR()
-    writer.Format(pad)
     expected_types = [(pcbnew.SH_CIRCLE, pcbnew.SH_RECT, pcbnew.SH_SIMPLE)]  # anchor
     primitive_types = {'gr_poly': (pcbnew.SH_SIMPLE,), 'gr_rect': (pcbnew.SH_RECT, pcbnew.SH_SIMPLE),
                        'gr_circle': (pcbnew.SH_CIRCLE,), 'gr_line': (pcbnew.SH_SEGMENT,)}
-    for token in re.finditer(r'"(?:\\.|[^"\\])*"|\(\s*([^()\s"]+)', writer.GetStringOutput(True)):
-        name = token.group(1)
+    for name in _custom_primitives(pad):
         if name in primitive_types:
             expected_types.append(primitive_types[name])
             if len(expected_types) > 16:
                 raise UnsupportedBoard(f'{label}: a union of more than 16 copper shapes is not represented')
-        elif name and (name == 'arc' or name.startswith('gr_')):
+        else:
             raise UnsupportedBoard(f'{label}: native {name} primitive is not represented')
 
     raw = pad.GetEffectiveShape(layer)
@@ -950,6 +1024,11 @@ def pad_shape(pad, cu_layers=None):
         raise ValueError('pad dimensions must be positive')
     kind = pad.GetShape()
     if kind == pcbnew.PAD_SHAPE_CUSTOM:
+        if attrib == pcbnew.PAD_ATTRIB_PTH:
+            if cu_layers is None and pad.GetBoard() is not None:
+                enabled = set(pad.GetBoard().GetEnabledLayers().CuStack())
+                copper = [layer for layer in copper if layer in enabled]
+            return _plated_custom_polygon(pad, copper)
         return _custom_pad_shape(pad, copper[0] if copper else pcbnew.F_Cu)
     if kind == pcbnew.PAD_SHAPE_CHAMFERED_RECT:
         return _chamfered_pad(pad, copper)

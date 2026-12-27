@@ -238,6 +238,54 @@ def test_native_rounded_back_copper_smd_pad_and_clearance_export_and_route(nativ
     assert output.is_file()
 
 
+@pytest.mark.parametrize("angle,pitch,solves", [(13, 560000, True), (-26, 540000, False)])
+def test_native_tilted_pad_corridor(native_board, tmp_path, angle, pitch, solves):
+    board = pcbnew.LoadBoard(str(native_board))
+    pad = next(p for p in board.GetPads() if p.GetParentFootprint().GetReference() == "J1")
+    rounded(pad, pcbnew.PAD_SHAPE_RECT, size=(1200000, 300000), angle=angle)
+    fp = pad.GetParentFootprint()
+    a = math.radians(angle)
+    pos = pad.GetPosition()
+    # The required width and clearance need 550 um of pin pitch.
+    for number, sign in (("2", -1), ("3", 1)):
+        side = pcbnew.PAD(fp)
+        side.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+        side.SetLayerSet(pad.GetLayerSet())
+        side.SetNumber(number)
+        rounded(side, pcbnew.PAD_SHAPE_RECT, size=(1200000, 300000), angle=angle)
+        side.SetPosition(pcbnew.VECTOR2I(pos.x + sign * round(pitch * math.sin(a)),
+                                         pos.y + sign * round(pitch * math.cos(a))))
+        side.SetNetCode(0)
+        fp.Add(side)
+    save(native_board, board)
+    rules = dict(RULES, width_nm=400000, clearance_nm=200000)
+    path = tmp_path / "rules.json"
+    path.write_text(json.dumps(rules))
+    output = tmp_path / "routed.kicad_pcb"
+    before = bridge.export_board(native_board, rules, 100000)
+    original = hashlib.sha256(native_board.read_bytes()).hexdigest()
+    command = ["cargo", "run", "--locked", "--offline", "--manifest-path",
+               str(ROOT / "rust-engine/Cargo.toml"), "--", "route-native", str(native_board),
+               str(output), "--rules", str(path), "--protect", "existing", "--threads", "1"]
+    run = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    result = json.loads(run.stdout)
+    assert hashlib.sha256(native_board.read_bytes()).hexdigest() == original
+    if not solves:
+        assert run.returncode and result["status"] == "unroutable"
+        assert not output.exists()
+        return
+    assert run.returncode == 0 and result["status"] == "complete", result.get("reason")
+    assert result["export_backend"] == result["apply_backend"] == "rust"
+    after = bridge.export_board(output, rules, 100000)
+    assert before["pads"] == after["pads"]
+    assert before["tracks"] and all(t in after["tracks"] for t in before["tracks"])
+    generated = [t for t in after["tracks"] if t not in before["tracks"]]
+    assert generated and all(t["width_nm"] == rules["width_nm"] for t in generated)
+    report = bridge.native_violations(output, tmp_path / "corridor.json", refill_zones=True)
+    assert not report["unconnected_items"]
+    assert not any(v["severity"] == "error" for v in report["violations"])
+
+
 def _custom_j1(board, vertices, *, angle=0, back=False, anchor=pcbnew.PAD_SHAPE_CIRCLE, stroke=0):
     pad = next(p for p in board.GetPads() if p.GetParentFootprint().GetReference() == "J1")
     footprint = pad.GetParentFootprint()
@@ -255,6 +303,148 @@ def _custom_j1(board, vertices, *, angle=0, back=False, anchor=pcbnew.PAD_SHAPE_
     if vertices:
         pad.AddPrimitivePoly(layer, [pcbnew.VECTOR2I(x, y) for x, y in vertices], stroke, True)
     return pad
+
+
+def _plated_j1(board, vertices, *, angle=0, stroke=0, slot=False, anchor=pcbnew.PAD_SHAPE_CIRCLE):
+    pad = _custom_j1(board, vertices, angle=angle, stroke=stroke, anchor=anchor)
+    pad.SetAttribute(pcbnew.PAD_ATTRIB_PTH)
+    stack = pcbnew.LSET.AllCuMask()
+    stack.AddLayer(pcbnew.F_Mask)
+    stack.AddLayer(pcbnew.B_Mask)
+    pad.SetLayerSet(stack)
+    pad.SetSize(pcbnew.VECTOR2I(800000, 800000))
+    pad.SetDrillShape(pcbnew.PAD_DRILL_SHAPE_OBLONG if slot else pcbnew.PAD_DRILL_SHAPE_CIRCLE)
+    pad.SetDrillSize(pcbnew.VECTOR2I(800000 if slot else 400000, 400000))
+    return pad
+
+
+@pytest.mark.parametrize("angle,stroke,slot,layers,anchor", [
+    (0, 0, False, 2, pcbnew.PAD_SHAPE_RECT),
+    (13, 10000, True, 4, pcbnew.PAD_SHAPE_CIRCLE),
+    (90, 120000, False, 2, pcbnew.PAD_SHAPE_CIRCLE),
+])
+def test_uniform_plated_polygon_copper_drill_and_route(native_board, tmp_path, angle, stroke, slot, layers, anchor):
+    board = pcbnew.LoadBoard(str(native_board))
+    board.SetCopperLayerCount(layers)
+    vertices = [(-1000000, -700000), (600000, -700000), (1100000, 0), (600000, 700000), (-1000000, 700000)]
+    pad = _plated_j1(board, vertices, angle=angle, stroke=stroke, slot=slot, anchor=anchor)
+    original = bridge.pad_shape(pad)
+    save(native_board, board)
+    data, plan, output = _route_and_verify_drc(native_board, tmp_path)
+    exported = next(p for p in data["pads"] if p["footprint_ref"] == "J1")
+    assert plan["added_tracks"]
+    assert exported["shape"] == original
+    assert original["kind"] == "convex_polygon" and original["radius_nm"] == stroke // 2
+    cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    def transform(x, y):
+        return (round(x * cos + y * sin) + pad.GetPosition().x,
+                round(-x * sin + y * cos) + pad.GetPosition().y)
+
+    assert set(map(tuple, original["vertices"])) == {transform(*pt) for pt in vertices}
+    saved = pcbnew.LoadBoard(str(output))
+    native = next(p for p in saved.GetPads() if p.GetParentFootprint().GetReference() == "J1")
+    stack, names = bridge._cu_stack(saved)
+    assert len(stack) == layers and set(exported["layers"]) == set(names)
+    assert native.GetAttribute() == pcbnew.PAD_ATTRIB_PTH and native.GetShape() == pcbnew.PAD_SHAPE_CUSTOM
+    assert bridge.pad_shape(native, stack) == original
+    assert exported["drill"] == bridge._extract_drill_shape(native, stack)
+    if slot:
+        assert exported["drill"]["width_nm"] == 400000
+        assert exported["drill"]["kind"] == "capsule"
+    else:
+        assert exported["drill"] == {"kind": "circle", "diameter_nm": 400000}
+    for layer in [*stack, pcbnew.F_Mask, pcbnew.B_Mask]:
+        effective = native.GetEffectiveShape(layer)
+        for delta in (-1000, 1000):
+            test = pcbnew.VECTOR2I(*transform(-1000000 - stroke // 2 + delta, 0))
+            assert bool(effective.Collide(test)) == (delta > 0)
+
+
+@pytest.mark.parametrize("text_and_zone", [False, True])
+def test_plated_polygon_uses_native_geometry_through_publication(native_board, tmp_path, text_and_zone):
+    board = pcbnew.LoadBoard(str(native_board))
+    vertices = [(-1000000, -700000), (600000, -700000), (1100000, 0), (600000, 700000), (-1000000, 700000)]
+    _plated_j1(board, vertices, angle=13, stroke=10000, slot=True)
+    if text_and_zone:
+        zone = pcbnew.ZONE(board)
+        zone.SetLayer(pcbnew.F_Cu)
+        zone.SetNetCode(next(iter(board.GetTracks())).GetNetCode())
+        _add_rect_outline(zone.Outline(), 8000000, 5000000, 12000000, 15000000)
+        board.Add(zone)
+    save(native_board, board)
+    if text_and_zone:
+        # A fallback earlier in export must not hide the pad at apply time.
+        start, end = native_board.read_text().rsplit(")", 1)
+        native_board.write_text(start + '(gr_text "X" (at 10 2 0) (layer "F.Cu") '
+                                '(uuid "10000000-0000-4000-8000-000000000123") '
+                                '(effects (font (size 1 1) (thickness 0.15)))))' + end)
+    before = bridge.export_board(native_board, RULES, 100000)
+    output = tmp_path / "output.kicad_pcb"
+    rules = tmp_path / "rules.json"
+    rules.write_text(json.dumps(RULES))
+    command = ["cargo", "run", "--locked", "--offline", "--manifest-path",
+               str(ROOT / "rust-engine/Cargo.toml"), "--", "route-native", str(native_board),
+               str(output), "--rules", str(rules), "--threads", "2"]
+    refused = subprocess.run(command + ["--bridge-mode", "rust"],
+                             capture_output=True, text=True, timeout=60)
+    assert refused.returncode and json.loads(refused.stdout)["status"] == "unsupported"
+    assert not output.exists()
+    done = subprocess.run(command + ["--operation-result", str(tmp_path / "operation.json")],
+                          capture_output=True, text=True, timeout=60)
+    result = json.loads(done.stdout)
+    assert done.returncode == 0 and result["status"] == "complete", result.get("reason")
+    assert result["export_backend"] == result["apply_backend"] == "python"
+    assert result["export_fallback_reason"] == ("copper_or_mask_text" if text_and_zone else "unsupported_native_feature")
+    assert result["apply_fallback_reason"] == "plated_custom_pad"
+    after = bridge.export_board(output, RULES, 100000)
+    assert after["pads"] == before["pads"]
+    assert all(track in after["tracks"] for track in before["tracks"])
+    if text_and_zone:
+        assert after["zones"][0]["layer_fills"][0]["polygons"]
+        assert after["graphics"] == before["graphics"]
+    report = bridge.native_violations(output, tmp_path / "plated.json")
+    assert not report["unconnected_items"]
+    assert not any(v["severity"] == "error" for v in report["violations"])
+
+
+@pytest.mark.parametrize("variant,reason", [
+    ("protruding", "anchor protrudes"),
+    ("odd", "uniform positive even width"),
+    ("concave", "non-convex"),
+    ("partial", "every enabled layer"),
+    ("flash", "uniform copper"),
+    ("zone", "outline zone clearance"),
+    ("extra", "expected one native polygon"),
+    ("empty", "expected one native polygon"),
+])
+def test_plated_polygon_requires_provable_native_geometry(native_board, variant, reason):
+    board = pcbnew.LoadBoard(str(native_board))
+    left = -399999 if variant == "protruding" else -650000
+    points = [(left, -650000), (650000, -650000), (650000, 650000), (left, 650000)]
+    if variant == "concave":
+        points.insert(2, (550000, 0))
+    pad = _plated_j1(board, [] if variant == "empty" else points, stroke=9999 if variant == "odd" else 10000)
+    if variant == "partial":
+        board.SetCopperLayerCount(4)
+        partial = pcbnew.LSET()
+        partial.AddLayer(pcbnew.F_Cu)
+        partial.AddLayer(pcbnew.B_Cu)
+        pad.SetLayerSet(partial)
+    elif variant == "flash":
+        pad.SetUnconnectedLayerMode(pcbnew.UNCONNECTED_LAYER_MODE_REMOVE_ALL)
+    elif variant == "zone":
+        pad.SetCustomShapeInZoneOpt(pcbnew.CUSTOM_SHAPE_ZONE_MODE_CONVEXHULL)
+    elif variant == "extra":
+        _filled_custom_circle(pad, pcbnew.F_Cu, 0, 0, 200000)
+    with pytest.raises(bridge.UnsupportedBoard, match=reason):
+        bridge.pad_shape(pad)
+
+
+def test_split_plated_polygon_is_invalid(native_board):
+    board = pcbnew.LoadBoard(str(native_board))
+    pad = _plated_j1(board, [(650000, 0), (950000, 0), (950000, 250000), (650000, 250000)])
+    with pytest.raises(ValueError, match="padstack_invalid.*2 outlines"):
+        bridge.pad_shape(pad)
 
 
 @pytest.mark.parametrize("back, angle, anchor", [

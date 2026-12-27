@@ -1981,6 +1981,12 @@ fn parse_pad_shape_node(
     match pad_kind {
         "custom" => {
             let label = format!("custom pad {fp_ref}.{pad_num}");
+            if attrib == "thru_hole" {
+                return Err(FormatError::fallback(
+                    FallbackReason::UnsupportedNativeFeature,
+                    format!("{label}: plated custom pads require KiCad's effective copper on every layer"),
+                ));
+            }
             if !matches!(attrib, "smd" | "connect") {
                 return Err(FormatError::unsupported(format!(
                     "{label}: only single-sided surface custom pads are represented"
@@ -3778,22 +3784,30 @@ pub(crate) fn has_copper_zones(root: &SexprNode<'_>) -> bool {
 
 /// Called only after a successful pcbnew export. The export fallback may
 /// have been triggered by an unrelated feature before we reached the pads.
-pub(crate) fn has_chamfered_pads(body: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return false;
-    };
-    text.contains("chamfer")
-        && parse_single_root(text, false).is_ok_and(|root| {
-            root.children()
-                .iter()
-                .filter(|fp| matches!(fp.head(), Some("footprint" | "module")))
-                .any(|fp| {
-                    fp.find_children("pad").any(|pad| {
-                        pad.find_child("chamfer").is_some()
-                            || pad.find_child("chamfer_ratio").is_some()
-                    })
-                })
-        })
+pub(crate) fn native_pad_reader(body: &[u8]) -> Option<&'static str> {
+    let text = std::str::from_utf8(body).ok()?;
+    if !text.contains("chamfer") && !text.contains("custom") {
+        return None;
+    }
+    let root = parse_single_root(text, false).ok()?;
+    for fp in root
+        .children()
+        .iter()
+        .filter(|fp| matches!(fp.head(), Some("footprint" | "module")))
+    {
+        for pad in fp.find_children("pad") {
+            if pad.find_child("chamfer").is_some() || pad.find_child("chamfer_ratio").is_some() {
+                return Some("chamfered_pad");
+            }
+            let fields = pad.children();
+            if fields.get(1).and_then(|a| a.as_str()) == Some("thru_hole")
+                && fields.get(2).and_then(|a| a.as_str()) == Some("custom")
+            {
+                return Some("plated_custom_pad");
+            }
+        }
+    }
+    None
 }
 
 fn extract_footprint_jumper_groups(fp: &SexprNode<'_>, fp_pads: &[Pad]) -> Vec<(u32, Vec<String>)> {

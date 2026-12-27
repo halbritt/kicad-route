@@ -239,7 +239,8 @@ or vias, and no footprint table. It accepts default options or explicit
 protection of existing copper. A net filter or other custom option keeps
 the ordinary portfolio. The draft needs at least two independent routing
 units and stops if it encounters a differential pair. An input that needs
-KiCad to reconstruct a chamfered pad skips intermediate measurement.
+KiCad to reconstruct a chamfered surface pad or a plated custom polygon
+skips intermediate measurement.
 The Rust solver for a saved JSON request keeps the ordinary portfolio.
 
 The draft connects signals through intervals of free space. Each turn
@@ -650,6 +651,16 @@ refill trials that require Rust to reconstruct the polygon. Forcing
 `--bridge-mode rust` refuses these boards. Chamfered through-hole pads and
 nonuniform pad stacks remain unsupported.
 
+For a plated custom pad, the stock Python bridge checks KiCad's effective
+copper separately on every enabled copper layer. It requires a normal
+pad stack that keeps all layers, outline clearance for zones and one
+filled convex polygon with no cutouts. The polygon must contain the
+anchor before any stroke is added. A stroke must cover each edge once
+with the same positive even width in nanometers. Rust uses half that
+width as a rounding radius and retains the original drill or slot.
+In automatic mode both export and application use the native bridge
+for this geometry. Forcing `--bridge-mode rust` refuses the board.
+
 The engine represents a copper or solder-mask arc by its start point, a point on
 the sweep and its end point. For clearance it widens the chord strokes by a
 bound on their deviation from the circle. For connectivity it narrows them by
@@ -772,6 +783,16 @@ when building reverse seeds. Each seed retains its own grid phase, so off-grid
 incumbent endpoints are supported. For two isolated pads without a same-net
 hole-clearance constraint, equal estimated total costs favor the state with
 more of the route already traversed.
+
+For a single net with no generated copper, the first join can start
+with a short track along the long axis of an isolated rectangular pad.
+The pad must be undrilled, on one layer and narrower than the required
+track, with a long side longer than the track width. Horizontal,
+vertical and 45° pads use the ordinary search. For other angles, Rust
+tries the direction towards the nearest component first, checks the
+segment against the original rules and charges the same trial budget.
+A failed join cannot count an isolated stub as a connected branch.
+
 In bidirectional search, the reverse frontier estimates distance to source
 anchors on its own grid phase. A full grid step preserves both coordinate
 residues, and a via preserves the position. For phases with more than 16
