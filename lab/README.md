@@ -140,6 +140,16 @@ mise run host:exec -- --weight 2 --timeout 40m -- /usr/bin/python3 -B -m lab.nat
 The command needs a fresh directory. It runs two locked, offline release
 builds with `-Ctarget-cpu=native` and its own profile flags. Pass `--cuda` to
 enable [CUDA kernels](../rust-engine/README.md#optional-cuda-build) in both.
+
+Add `--fat-lto` to use fat link-time optimization and one code generation
+unit for both the instrumented and final builds. Allow extra build time.
+For a comparison, build twice into separate directories with the same
+training requests and change only this option. With the flag omitted,
+Cargo keeps its normal release configuration. The `release_env` field
+in each build record lists any `CARGO_PROFILE_RELEASE_LTO` and
+`CARGO_PROFILE_RELEASE_CODEGEN_UNITS` environment settings passed to
+Cargo. It does not resolve profile settings in Cargo configuration files.
+
 Each training request runs at one and eight threads. The script verifies
 the request hash, status and exit code, then compares the complete result
 bytes before and after optimization. Only a successful run produces

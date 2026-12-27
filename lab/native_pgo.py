@@ -45,7 +45,7 @@ def toolchain(profdata):
     return host, compiler, tool, version, env
 
 
-def build(directory, host, phase, profile, cuda):
+def build(directory, host, phase, profile, cuda, fat_lto=False):
     target = directory / "cargo"
     flags = ["-Ctarget-cpu=native", f"-Cprofile-{phase}={profile}"]
     cmd = ["cargo", "build", "--release", "--target", host, "--offline", "--locked",
@@ -54,10 +54,14 @@ def build(directory, host, phase, profile, cuda):
         cmd += ["--features", "cuda"]
     env = {**os.environ, "CARGO_TARGET_DIR": str(target),
            "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
+    if fat_lto:
+        env.update(CARGO_PROFILE_RELEASE_LTO="fat", CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1")
+    keys = ("CARGO_PROFILE_RELEASE_LTO", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
+    settings = {key: env[key] for key in keys if key in env}
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
     binary = directory / ("instrumented" if phase == "generate" else ENGINE)
     shutil.copy2(target / host / "release" / ENGINE, binary)
-    return binary, dict(command=cmd, rustflags=flags, sha256=_sha(binary))
+    return binary, dict(command=cmd, rustflags=flags, release_env=settings, sha256=_sha(binary))
 
 
 def replay(binary, request, destination, threads, raw):
@@ -82,6 +86,8 @@ def main(argv=None):
     parser.add_argument("--output", required=True, type=Path, help="new build directory")
     parser.add_argument("--llvm-profdata", type=Path)
     parser.add_argument("--cuda", action="store_true", help="build both phases with nvcc")
+    parser.add_argument("--fat-lto", action="store_true",
+                        help="use fat link-time optimization and one code generation unit in both builds")
     parser.add_argument("requests", nargs="+", type=Path, help="saved development JSON requests")
     args = parser.parse_args(argv)
     host, compiler, tool, version, env = toolchain(args.llvm_profdata)
@@ -98,7 +104,7 @@ def main(argv=None):
         shutil.copyfile(source_file, request)
         report["training"].append(dict(name=request.name, source=str(source_file.resolve()),
                                        sha256=_sha(request), runs=[]))
-    instrumented, report["generate"] = build(directory, host, "generate", raw, args.cuda)
+    instrumented, report["generate"] = build(directory, host, "generate", raw, args.cuda, args.fat_lto)
     for i, entry in enumerate(report["training"]):
         for threads in (1, 8):
             result = replay(instrumented, directory / entry["name"],
@@ -106,7 +112,7 @@ def main(argv=None):
             entry["runs"].append(result)
     subprocess.run([tool, "merge", "-o", profile, raw], env=env, check=True)
     report["profile_sha256"] = _sha(profile)
-    candidate, report["use"] = build(directory, host, "use", profile, args.cuda)
+    candidate, report["use"] = build(directory, host, "use", profile, args.cuda, args.fat_lto)
     for i, entry in enumerate(report["training"]):
         request = directory / entry["name"]
         for run in entry["runs"]:
