@@ -861,6 +861,7 @@ fn seed_grid(
         jobs.sort_unstable_by_key(|&job| (!trapped.contains(&job.1), job));
     }
     let rounds = if survey { 3 } else { 6 };
+    let mut previous_stall = false;
     for round in 0..rounds {
         // Reserve capacity for signal and plane recovery after the survey.
         let stop = if survey && round + 1 == rounds {
@@ -872,10 +873,16 @@ fn seed_grid(
         if allowance == 0 {
             break;
         }
+        let pending = jobs.len();
         jobs = pass(e, &mut m, exp, &jobs, round, allowance, stop, None)?;
-        if jobs.is_empty() || *exp >= stop {
+        // The initial pass may skip edge checks. Later passes alternate
+        // endpoints. If neither order removes a job, the list, copper and
+        // occupancy are unchanged and a repeat gets no more allowance.
+        let stalled = round > 0 && jobs.len() == pending;
+        if jobs.is_empty() || *exp >= stop || (stalled && previous_stall) {
             break;
         }
+        previous_stall = stalled;
     }
     Ok(())
 }

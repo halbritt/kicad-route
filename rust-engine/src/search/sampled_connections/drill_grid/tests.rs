@@ -360,6 +360,42 @@ fn sampled_joins_stop_at_gaps_between_panels() {
         .all(|t| t.start[1] >= 2_500_000 && t.end[1] >= 2_500_000));
 }
 
+#[test]
+fn stalled_grid_releases_the_remaining_search_allowance() {
+    let mut input = two_layer();
+    input.pads.truncate(2);
+    // Each island contains only the grid cell at the through hole on
+    // either face. Neither frontier can leave the island.
+    let mut polygons = Vec::new();
+    for pad in &mut input.pads {
+        pad.shape = crate::model::Shape::Circle { radius_nm: 200_000 };
+        let [x, y] = pad.at;
+        let r = 330_000;
+        polygons.push(OutlinePolygon {
+            outer: vec![
+                [x - r, y - r],
+                [x + r, y - r],
+                [x + r, y + r],
+                [x - r, y + r],
+            ],
+            holes: vec![],
+        });
+    }
+    input.board_outline = Some(crate::model::BoardOutline {
+        curves: vec![],
+        polygons,
+    });
+    let mut e = Engine::new(input).unwrap();
+    let mut expansions = 0;
+    e.transaction(|tx| seed(tx.engine, &[unit(1)], &mut expansions, 10_000))
+        .unwrap();
+    // Four roots per pass, with both orientations checked after seeding.
+    assert_eq!(expansions, 3 * 4);
+    assert_eq!(e.components(1).unwrap().len(), 2);
+    assert!(e.copper.generated().next().is_none());
+    assert!(e.copper.generated_vias().next().is_none());
+}
+
 fn first_pass_track() -> crate::model::Track {
     crate::model::Track {
         id: "00000000-0000-4000-8000-000000000009".into(),
