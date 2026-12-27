@@ -26,21 +26,13 @@ pub(crate) struct Planner {
 }
 
 pub(crate) fn eligible(q: &Input) -> bool {
-    let opts = q.routing_options.as_ref();
-    q.layers.len() == 2
+    plain_two_layer(q)
         && q.tracks.is_empty()
         && q.vias.is_empty()
         && !q.zones.is_empty()
         && q.zones
             .iter()
             .all(|z| z.refillable && !z.locked && z.net != 0)
-        && opts.is_none_or(|v| {
-            v == &RoutingOptions::default()
-                || v == &RoutingOptions {
-                    protect_mode: Some(ProtectMode::Existing),
-                    ..Default::default()
-                }
-        })
 }
 
 impl Planner {

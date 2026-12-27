@@ -326,8 +326,7 @@ impl Graph {
             return Err(miss("no accessible contacts"));
         }
         let change = e
-            .effective_rules
-            .via_cost
+            .base_via_cost()
             .saturating_mul(e.input.rules.grid_nm as u64);
         // Heuristic search to a representative contact for a single
         // signal. For plane joins, any reachable component is a goal.
@@ -741,8 +740,21 @@ impl Graph {
     }
 }
 
+// Both interval entry points assume a full-board, single-ended
+// request. A refilled draft may already have immutable signal tracks.
+fn plain_two_layer(q: &Input) -> bool {
+    q.layers.len() == 2
+        && q.routing_options.as_ref().is_none_or(|v| {
+            v == &RoutingOptions::default()
+                || v == &RoutingOptions {
+                    protect_mode: Some(ProtectMode::Existing),
+                    ..Default::default()
+                }
+        })
+}
+
 mod planes;
-pub(super) use planes::plane;
+pub(super) use planes::{join_draft, plane};
 
 mod access;
 pub(super) use access::{adjacent, plane_access};

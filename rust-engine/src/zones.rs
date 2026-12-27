@@ -652,6 +652,34 @@ fn thermal_feed_corridors(
     }
     Ok(out)
 }
+
+/// Require strict containment in one piece of actual fill. For a convex
+/// core one interior corner suffices if the perimeter never touches a
+/// ring and no hole lies wholly inside the core.
+fn filled_spoke_core(
+    core: &[Point; 4],
+    fills: &[OutlinePolygon],
+    work: &crate::budget::WorkBudget,
+) -> Result<bool, crate::Failure> {
+    if !geometry::is_ccw_convex_polygon(core) {
+        return Ok(false);
+    }
+    for poly in fills {
+        work.charge(1 + poly.holes.len() as u64)?;
+        let vertices = poly.outer.len() + poly.holes.iter().map(Vec::len).sum::<usize>();
+        work.charge(vertices as u64 * (1 + core.len() as u64))?;
+        if geometry::point_in_polygon_with_holes(core[0], &poly.outer, &poly.holes)
+            && !geometry::rings_cross(core, &poly.outer)
+            && !poly.holes.iter().any(|ring| {
+                geometry::point_in_convex_poly(ring[0], core) || geometry::rings_cross(core, ring)
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn plan_spoke_corridors(
     input: &Input,
     layers: &[String],
@@ -742,6 +770,7 @@ pub(crate) fn plan_spoke_corridors(
                 verts: [Point; 4],
             }
             let mut eligible: Vec<Candidate> = Vec::new();
+            let mut clipped = Vec::new();
             for k in 0..4 {
                 let ang_mdeg = pad.orientation_mdeg + spoke_angle_mdeg + (k as i64) * 90_000;
                 let (dx, dy) = dir_unit_kicad(ang_mdeg);
@@ -787,18 +816,28 @@ pub(crate) fn plan_spoke_corridors(
                             .clamp(-MAX_NM as f64, MAX_NM as f64) as i64,
                     ]
                 };
-                let verts = [
-                    mk_pt(start, -half_w),
-                    mk_pt(end, -half_w),
-                    mk_pt(end, half_w),
-                    mk_pt(start, half_w),
-                ];
+                let corridor = |half: f64| {
+                    [
+                        mk_pt(start, -half),
+                        mk_pt(end, -half),
+                        mk_pt(end, half),
+                        mk_pt(start, half),
+                    ]
+                };
+                let verts = corridor(half_w);
                 if !geometry::is_ccw_convex_polygon(&verts) {
                     continue;
                 }
                 if corridor_conflicts_with_existing_copper(
                     input, l_idx, l_name, layers, rules, zone, &verts,
                 ) {
+                    if zone.filled
+                        && gap > 0
+                        && zone.min_thickness_nm > 0
+                        && zone.min_thickness_nm < spoke_w
+                    {
+                        clipped.push(corridor(0.5 * zone.min_thickness_nm as f64));
+                    }
                     continue;
                 }
                 let ext = (end - reach).max(1.0);
@@ -827,6 +866,38 @@ pub(crate) fn plan_spoke_corridors(
                 });
             }
             eligible.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.k.cmp(&b.k)));
+            // A neighbour may clip the nominal spoke while leaving a
+            // narrower connection in the fill. Prefer full spokes, then
+            // protect only enough observed cores to meet the minimum.
+            if eligible.len() < min_spokes && !clipped.is_empty() {
+                let cost = input.pads.len()
+                    + input.tracks.len()
+                    + input.vias.len()
+                    + input.holes.len()
+                    + input.graphics.len();
+                let mut missing = min_spokes - eligible.len();
+                for verts in clipped {
+                    if !filled_spoke_core(&verts, fill_polys, work)? {
+                        continue;
+                    }
+                    work.charge(cost as u64)?;
+                    if corridor_conflicts_with_existing_copper(
+                        input, l_idx, l_name, layers, rules, zone, &verts,
+                    ) {
+                        continue;
+                    }
+                    out.push(SpokeCorridor {
+                        layer_idx: l_idx,
+                        net: zone.net,
+                        local_clearance_nm: zone.local_clearance_nm,
+                        verts,
+                    });
+                    missing -= 1;
+                    if missing == 0 {
+                        break;
+                    }
+                }
+            }
             let essential = eligible.len() <= min_spokes;
             for cand in eligible.into_iter().take(min_spokes) {
                 // The normal support probe uses 24 samples. A turn beyond
@@ -1047,5 +1118,98 @@ mod tests {
             run(&budget(normal.used() - 1)).unwrap_err().status,
             Status::WorkExhausted
         );
+    }
+
+    #[test]
+    fn checking_a_spoke_core_respects_the_work_limit() {
+        let polygon = OutlinePolygon {
+            outer: vec![[0, 0], [100, 0], [100, 100], [0, 100]],
+            holes: vec![],
+        };
+        let open = [[10, 10], [40, 10], [40, 20], [10, 20]];
+        let tangent = [[0, 10], [40, 10], [40, 20], [0, 20]];
+        let fills = [polygon];
+        let work = WorkBudget::new(Limits::default());
+        assert!(filled_spoke_core(&open, &fills, &work).unwrap());
+        let short = WorkBudget::new(Limits {
+            max_work: work.used() - 1,
+            ..Limits::default()
+        });
+        assert_eq!(
+            filled_spoke_core(&open, &fills, &short).unwrap_err().status,
+            Status::WorkExhausted
+        );
+        assert!(!filled_spoke_core(&tangent, &fills, &work).unwrap());
+    }
+
+    #[test]
+    fn clipped_spoke_reserves_only_a_clear_core_supported_by_the_fill() {
+        let bytes = include_bytes!("../tests/fixtures/multiterminal-native-two-nets.json");
+        let mut q: Input = serde_json::from_slice(bytes).unwrap();
+        q.tracks.clear();
+        q.pads.truncate(2);
+        q.rules.clearance_nm = 200_000;
+        q.pads[0].at = [10_000_000, 10_000_000];
+        q.pads[0].thermal_spoke_angle_mdeg = Some(0);
+        q.pads[1].at = [10_900_000, 10_500_000];
+        q.pads[1].shape = Shape::Circle { radius_nm: 100_000 };
+        // To the right the neighbour blocks the full 500 um spoke but
+        // leaves a 200 um core. On the left a full spoke is available.
+        let band = |low: i64, high: i64| OutlinePolygon {
+            outer: vec![
+                [low, 9_875_000],
+                [high, 9_875_000],
+                [high, 10_125_000],
+                [low, 10_125_000],
+            ],
+            holes: vec![],
+        };
+        let outer = [
+            [5_000_000, 5_000_000],
+            [15_000_000, 5_000_000],
+            [15_000_000, 15_000_000],
+            [5_000_000, 15_000_000],
+        ];
+        q.zones = vec![serde_json::from_value(serde_json::json!({
+            "id":"c4e93e3a-741a-43ca-b056-fce92cbbb4a2","net":1,"layers":["F.Cu"],
+            "outer":outer,"thermal_spoke_width_nm":500_000,"thermal_gap_nm":400_000,
+            "min_thickness_nm":200_000, "filled":true,
+            "layer_fills":[{"layer":"F.Cu","polygons":[band(6_000_000,14_000_000)]}]
+        }))
+        .unwrap()];
+        let widths = |q| {
+            let e = crate::Engine::new(q).unwrap();
+            let mut result: Vec<_> = e
+                .spoke_corridors
+                .iter()
+                .map(|c| {
+                    let y = c.verts.map(|p| p[1]);
+                    (
+                        c.verts[0][0] > 10_000_000,
+                        y.iter().max().unwrap() - y.iter().min().unwrap(),
+                    )
+                })
+                .collect();
+            result.sort_unstable();
+            result
+        };
+        assert_eq!(widths(q.clone()), [(false, 500_000), (true, 200_000)]);
+        let mut blocked = q.clone();
+        blocked.pads[1].at[1] = 10_350_000;
+        assert_eq!(widths(blocked), [(false, 500_000)]);
+        // A hole entirely inside the proposed core can miss a midpoint
+        // probe and all four boundary checks.
+        let mut broken = q.clone();
+        broken.zones[0].layer_fills[0].polygons[0].holes.push(vec![
+            [10_560_000, 9_940_000],
+            [10_560_000, 9_980_000],
+            [10_610_000, 9_980_000],
+            [10_610_000, 9_940_000],
+        ]);
+        assert_eq!(widths(broken), [(false, 500_000)]);
+        // A live tip beyond a break in the relief does not prove contact.
+        q.zones[0].layer_fills[0].polygons =
+            vec![band(6_000_000, 10_500_000), band(10_900_000, 14_000_000)];
+        assert_eq!(widths(q), [(false, 500_000)]);
     }
 }

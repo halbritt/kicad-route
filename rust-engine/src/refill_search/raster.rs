@@ -306,24 +306,35 @@ pub(super) fn lanes(
             let mask = Copper::Pad(p).layer_mask(layers);
             if via || mask & (1 << l) != 0 {
                 a.owner = if via { 0 } else { p.net };
-                let (mut lo, mut hi) = p.copper_bounds();
-                let radius = match p.shape {
-                    Shape::Circle { radius_nm } | Shape::RoundRect { radius_nm, .. } => radius_nm,
-                    Shape::BoxExact { radius_2x, .. } => radius_2x / 2,
-                    Shape::Capsule {
-                        start_nm,
-                        end_nm,
-                        width_nm,
-                    } if start_nm[0] == end_nm[0] || start_nm[1] == end_nm[1] => width_nm / 2,
-                    _ => 0,
-                };
-                let bevel = radius.min((hi[0] - lo[0]) / 2).min((hi[1] - lo[1]) / 2);
-                for k in 0..2 {
-                    lo[k] += bevel;
-                    hi[k] -= bevel
-                }
+                // A union's bounding box can obscure a legal via between
+                // neighbouring pads. Keep the pad's clearance and ownership
+                // on every part. Exact insertion checks the whole pad again.
                 let g = gap(p.net, P, p.local_clearance_nm);
-                a.rect(e, lo, hi, bevel + g)?;
+                let extra = p.shape.parts().len().saturating_sub(1);
+                if extra != 0 {
+                    e.work.charge(4 * extra as u64)?;
+                }
+                for part in p.geometry().parts() {
+                    let (mut lo, mut hi) = part.copper_bounds();
+                    let radius = match *part.shape {
+                        Shape::Circle { radius_nm } | Shape::RoundRect { radius_nm, .. } => {
+                            radius_nm
+                        }
+                        Shape::BoxExact { radius_2x, .. } => radius_2x / 2,
+                        Shape::Capsule {
+                            start_nm,
+                            end_nm,
+                            width_nm,
+                        } if start_nm[0] == end_nm[0] || start_nm[1] == end_nm[1] => width_nm / 2,
+                        _ => 0,
+                    };
+                    let bevel = radius.min((hi[0] - lo[0]) / 2).min((hi[1] - lo[1]) / 2);
+                    for k in 0..2 {
+                        lo[k] += bevel;
+                        hi[k] -= bevel
+                    }
+                    a.rect(e, lo, hi, bevel + g)?;
+                }
             }
         }
         for t in e.copper.input() {

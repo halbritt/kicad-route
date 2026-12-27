@@ -6,7 +6,13 @@ use super::*;
 pub(crate) fn plane(e: &mut Engine, net: u32, expanded: &mut u64, fine: bool) -> R<(usize, usize)> {
     let (before, overlaps) =
         crate::search::sampled_connections::drill_grid::bridge_islands(e, net, expanded)?;
-    let remaining = connect(e, net, expanded, overlaps, fine)?;
+    let remaining = connect(
+        e,
+        net,
+        expanded,
+        overlaps,
+        if fine { Pitch::Fine } else { Pitch::Wide },
+    )?;
     if remaining >= before {
         return Err(miss("no plane progress"));
     }
@@ -186,8 +192,47 @@ impl Membership {
     }
 }
 
-fn connect(e: &mut Engine, net: u32, expanded: &mut u64, initial: usize, fine: bool) -> R<usize> {
-    let div = if fine { 6 } else { 3 };
+/// Each refinement halves the pitch. Via access checks both faces
+/// at once and may have a much narrower opening than either track.
+enum Pitch {
+    Wide,
+    Fine,
+    ViaAccess,
+}
+
+/// On an otherwise finished signal draft, the remaining plane may
+/// depend on a short via transition. Give one portfolio strategy a
+/// finer search on the actual filled copper. We insert connections only.
+/// The draft, including any locked zone outlines, stays immutable.
+pub(crate) fn join_draft(e: &mut Engine, expanded: &mut u64) -> R<()> {
+    let Some(zone) = e.input.zones.first() else {
+        return Ok(());
+    };
+    let net = zone.net;
+    e.work.charge(e.input.zones.len() as u64)?;
+    if !plain_two_layer(&e.input)
+        || net == 0
+        || !e.input.zones.iter().all(|z| z.net == net && z.refillable)
+    {
+        return Ok(());
+    }
+    let count = e.components(net)?.len();
+    connect(e, net, expanded, count, Pitch::ViaAccess)?;
+    Ok(())
+}
+
+fn connect(
+    e: &mut Engine,
+    net: u32,
+    expanded: &mut u64,
+    initial: usize,
+    resolution: Pitch,
+) -> R<usize> {
+    let div = match resolution {
+        Pitch::Wide => 3,
+        Pitch::Fine => 6,
+        Pitch::ViaAccess => 12,
+    };
     if initial < 2 {
         return Ok(initial);
     }
@@ -210,7 +255,7 @@ fn connect(e: &mut Engine, net: u32, expanded: &mut u64, initial: usize, fine: b
     }
     let mut merged = Membership::new(e, &groups)?;
     let held = 4 * merged.ids.len() + 16 * initial;
-    let mut cache = Atlas::plane(!fine);
+    let mut cache = Atlas::plane(matches!(resolution, Pitch::Wide));
     let mut g = Graph::build(e, net, pitch, &groups, w, &mut cache, held)?;
     drop(groups);
     let seeds = g.points.iter().map(Vec::len).sum::<usize>();
@@ -252,7 +297,7 @@ fn connect(e: &mut Engine, net: u32, expanded: &mut u64, initial: usize, fine: b
         let mut join = || -> R<(usize, Vec<usize>)> {
             let path = g.walk(e, expanded, stop, false)?;
             let edges = g.extract(e, &path)?;
-            let relaxed = fine;
+            let relaxed = !matches!(resolution, Pitch::Wide);
             let reserve = if relaxed {
                 g.storage + 10 * path.steps.len() + edges.len() + 16
             } else {

@@ -4152,15 +4152,36 @@ fn solve_engine_with_thermal_contacts(
     let _workspace = cuda::Workspace::enter();
     #[cfg(feature = "route-trace")]
     engine.work.start_trace();
-    let routed = if contacts.is_empty() {
+    // On boards with pours the high-via-cost strategy is already
+    // ranked behind other complete routes. Use its refill pass for
+    // an interval search without changing the ordinary strategies.
+    let draft = engine.input_copper == InputCopper::RefilledDraft
+        && engine.layer_count() == 2
+        && engine.strategy().via_cost_num > engine.strategy().via_cost_den;
+    let routed = if contacts.is_empty() && !draft {
         engine.route_all_with_pairs()
     } else {
         let mut tried = 0;
         engine
             .operation(|tx| {
-                search::thermal_stitch::stitch(tx.engine, contacts, &mut tried)?;
-                tx.engine.remaining_max_expansions -= tried;
-                let (expanded, pairs) = tx.engine.route_all_with_pairs()?;
+                if contacts.is_empty() {
+                    refill_search::join_draft(tx.engine, &mut tried)?;
+                } else {
+                    search::thermal_stitch::stitch(tx.engine, contacts, &mut tried)?;
+                }
+                // Only the remaining search allowance reaches negotiation.
+                // Report depletion here before it can look like invalid input.
+                let limit = tx.engine.remaining_max_expansions;
+                if tried >= limit {
+                    return Err(Failure::new(
+                        Status::BudgetExhausted,
+                        "no expansions remain after refill connections",
+                    ));
+                }
+                tx.engine.remaining_max_expansions = limit - tried;
+                let result = tx.engine.route_all_with_pairs();
+                tx.engine.remaining_max_expansions = limit;
+                let (expanded, pairs) = result?;
                 Ok((expanded + tried, pairs))
             })
             .map_err(|mut e| {
