@@ -1699,6 +1699,7 @@ pub enum DruProp {
     Type,
     PadType,
     FabricationProperty,
+    Reference,
     Layer,
 }
 
@@ -1720,6 +1721,7 @@ pub enum DruExpr {
     Ne(DruValueExpr, DruValueExpr),
     SameNet,
     IsPlated { side: Side },
+    MemberOfFootprint { side: Side, pattern: String },
     ExistsOnLayer { side: Side, layer: LayerSelector },
     HasNetClass { side: Side, class_name: String },
     InDiffPair { side: Side, pattern: String },
@@ -1857,6 +1859,46 @@ impl DruExpr {
         }
     }
 
+    // Footprint predicates stay in the typed rules for KiCad to evaluate.
+    // They cannot establish that a positive silk rule involves fixed items.
+    fn check_footprints(&self, allowed: bool) -> Result<(), Failure> {
+        let valid = match self {
+            Self::Not(x) => return x.check_footprints(allowed),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.check_footprints(allowed)?;
+                return b.check_footprints(allowed);
+            }
+            Self::MemberOfFootprint { pattern, .. } => allowed && !pattern.is_empty(),
+            Self::Eq(a, b) | Self::Ne(a, b) => match (a, b) {
+                (DruValueExpr::Prop(_, DruProp::Reference), DruValueExpr::StrLit(s)) => {
+                    allowed && !s.is_empty()
+                }
+                (DruValueExpr::Prop(_, DruProp::Reference), _)
+                | (_, DruValueExpr::Prop(_, DruProp::Reference)) => false,
+                _ => true,
+            },
+            _ => true,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Failure::new(
+                Status::Unsupported,
+                "footprint predicate needs a literal in a fixed silk rule or footprint exception",
+            ))
+        }
+    }
+
+    fn requires_footprint(&self) -> bool {
+        match self {
+            Self::MemberOfFootprint { .. }
+            | Self::Eq(DruValueExpr::Prop(_, DruProp::Reference), DruValueExpr::StrLit(_)) => true,
+            Self::And(a, b) => a.requires_footprint() || b.requires_footprint(),
+            Self::Or(a, b) => a.requires_footprint() && b.requires_footprint(),
+            _ => false,
+        }
+    }
+
     // Fabrication properties belong to the footprint. Keep the literal
     // expression for KiCad and admit it only on proven pad-only drill
     // checks. A physical clearance that involves a generated track or
@@ -1951,6 +1993,7 @@ impl DruExpr {
             }
             Self::SameNet => true,
             Self::IsPlated { side }
+            | Self::MemberOfFootprint { side, .. }
             | Self::ExistsOnLayer { side, .. }
             | Self::HasNetClass { side, .. }
             | Self::InDiffPair { side, .. }
@@ -1960,7 +2003,18 @@ impl DruExpr {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ExceptionKind {
+    Clearance,
+    HoleClearance,
+    SilkClearance,
+    CourtyardClearance,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub enum DruConstraint {
+    // A boundless footprint exception contributes no dimension. Keep every
+    // other routing clearance in force, even where KiCad grants an exception.
+    FootprintException(ExceptionKind),
     // Text dimensions and proven fixed-object silk checks stay in the
     // effective rules. KiCad compiles and grades the intact project sidecar.
     TextHeight {
@@ -2037,7 +2091,11 @@ pub enum DruConstraint {
 
 impl DruConstraint {
     fn native_grade_only(&self) -> bool {
-        self.text_dimension() || matches!(self, Self::SilkClearance { .. } | Self::PadDrill { .. })
+        self.text_dimension()
+            || matches!(
+                self,
+                Self::SilkClearance { .. } | Self::PadDrill { .. } | Self::FootprintException(_)
+            )
     }
 
     fn text_dimension(&self) -> bool {
@@ -2048,6 +2106,7 @@ impl DruConstraint {
         matches!(
             self,
             Self::Clearance { .. }
+                | Self::FootprintException(_)
                 | Self::HoleClearance { .. }
                 | Self::HoleToHole { .. }
                 | Self::SilkClearance { .. }
@@ -2164,7 +2223,7 @@ pub struct DruRule {
 }
 
 impl DruRule {
-    fn check_drill_scope(&self) -> Result<(), Failure> {
+    fn check_native_scope(&self) -> Result<(), Failure> {
         let fixed = matches!(self.constraint, DruConstraint::PadDrill { .. });
         if fixed
             && !self
@@ -2177,10 +2236,26 @@ impl DruRule {
                 "fixed hole_size rule must require a pad",
             ));
         }
+        let exception = matches!(self.constraint, DruConstraint::FootprintException(_));
+        if exception
+            && (self.severity != DruSeverity::Ignore
+                || !self
+                    .condition
+                    .as_ref()
+                    .is_some_and(DruExpr::requires_footprint))
+        {
+            return Err(Failure::new(
+                Status::Unsupported,
+                "unbounded clearance requires severity ignore and a positive footprint selector",
+            ));
+        }
         if let Some(c) = &self.condition {
+            c.check_footprints(
+                exception || matches!(self.constraint, DruConstraint::SilkClearance { .. }),
+            )?;
             c.check_fabrication(fixed)?;
         }
-        Ok(())
+        check_silk_scope(self, &BTreeMap::new())
     }
 }
 
@@ -2488,6 +2563,16 @@ impl<'a> ExprParser<'a> {
                         ));
                     }
                     return match ident.as_str() {
+                        "A.memberOfFootprint" | "B.memberOfFootprint" if fn_args.len() == 1 => {
+                            Ok(Err(DruExpr::MemberOfFootprint {
+                                side: if ident.starts_with("A.") {
+                                    Side::A
+                                } else {
+                                    Side::B
+                                },
+                                pattern: fn_args.pop().unwrap(),
+                            }))
+                        }
                         "A.isPlated" if fn_args.is_empty() => {
                             Ok(Err(DruExpr::IsPlated { side: Side::A }))
                         }
@@ -2559,6 +2644,8 @@ impl<'a> ExprParser<'a> {
                     "B.NetName" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::NetName))),
                     "A.Type" => Ok(Ok(DruValueExpr::Prop(Side::A, DruProp::Type))),
                     "B.Type" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::Type))),
+                    "A.Reference" => Ok(Ok(DruValueExpr::Prop(Side::A, DruProp::Reference))),
+                    "B.Reference" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::Reference))),
                     "A.Pad_Type" => Ok(Ok(DruValueExpr::Prop(Side::A, DruProp::PadType))),
                     "B.Pad_Type" => Ok(Ok(DruValueExpr::Prop(Side::B, DruProp::PadType))),
                     "A.Fabrication_Property" => Ok(Ok(DruValueExpr::Prop(
@@ -2807,6 +2894,18 @@ fn parse_dru_constraint(items: &[Sexpr]) -> Result<DruConstraint, Failure> {
     let kind = sexpr_str(&items[1])
         .ok_or_else(|| Failure::new(Status::Invalid, "expected constraint kind in .kicad_dru"))?;
     let args = &items[2..];
+    if args.is_empty() {
+        let exception = match kind {
+            "clearance" => Some(ExceptionKind::Clearance),
+            "hole_clearance" => Some(ExceptionKind::HoleClearance),
+            "silk_clearance" => Some(ExceptionKind::SilkClearance),
+            "courtyard_clearance" => Some(ExceptionKind::CourtyardClearance),
+            _ => None,
+        };
+        if let Some(k) = exception {
+            return Ok(DruConstraint::FootprintException(k));
+        }
+    }
     match kind {
         "text_height" | "text_thickness" => {
             let (min_nm, max_nm) = parse_min_max_dims(args, true, kind)?;
@@ -3120,6 +3219,17 @@ fn parse_dru_rule(items: &[Sexpr], name: &str) -> Result<Vec<DruRule>, Failure> 
             }
             Some("constraint") => {
                 let next = parse_dru_constraint(cl)?;
+                if !constraints.is_empty()
+                    && (matches!(next, DruConstraint::FootprintException(_))
+                        || constraints
+                            .iter()
+                            .any(|c| matches!(c, DruConstraint::FootprintException(_))))
+                {
+                    return Err(Failure::new(
+                        Status::Unsupported,
+                        "a footprint exception must be the only constraint in its rule",
+                    ));
+                }
                 if constraints.iter().any(|c| {
                     std::mem::discriminant(c) == std::mem::discriminant(&next)
                         || (!c.text_dimension() && !next.text_dimension())
@@ -3175,8 +3285,7 @@ fn parse_dru_rule(items: &[Sexpr], name: &str) -> Result<Vec<DruRule>, Failure> 
             constraint,
             severity: severity.unwrap_or(DruSeverity::Error),
         };
-        rule.check_drill_scope()?;
-        check_silk_scope(&rule, &BTreeMap::new())?;
+        rule.check_native_scope()?;
         rules.push(rule);
     }
     Ok(rules)
@@ -3300,7 +3409,7 @@ fn eval_value_eq(
                     DruItemKind::MechanicalPad => matches("NPTH, mechanical"),
                     _ => false,
                 },
-                DruProp::FabricationProperty => false, // native pad drill check only
+                DruProp::FabricationProperty | DruProp::Reference => false, // native checks only
                 DruProp::Layer => unreachable!(),
             }
         }
@@ -3312,7 +3421,7 @@ fn eval_value_eq(
                     }
                     DruProp::NetName => dru_string_eq(i1.net_name, i2.net_name),
                     DruProp::Type => i1.kind.as_kicad_str() == i2.kind.as_kicad_str(),
-                    DruProp::PadType | DruProp::FabricationProperty => false,
+                    DruProp::PadType | DruProp::FabricationProperty | DruProp::Reference => false,
                     DruProp::Net | DruProp::Layer => unreachable!(),
                 },
                 _ => false,
@@ -3348,7 +3457,7 @@ pub fn eval_dru_expr_for_context(
             // Undefined properties make both comparison operators false.
             // Boolean ! still negates the comparison.
             let undefined = [l, r].iter().any(|v| match v {
-                DruValueExpr::Prop(_, DruProp::FabricationProperty) => true,
+                DruValueExpr::Prop(_, DruProp::FabricationProperty | DruProp::Reference) => true,
                 DruValueExpr::Prop(Side::A, DruProp::PadType) => !a.kind.is_pad(),
                 DruValueExpr::Prop(Side::B, DruProp::PadType) => b.is_none_or(|i| !i.kind.is_pad()),
                 DruValueExpr::Prop(Side::A, DruProp::Layer) => a.kind == DruItemKind::Via,
@@ -3359,6 +3468,7 @@ pub fn eval_dru_expr_for_context(
             });
             !undefined && (eval_value_eq(l, r, a, b) == matches!(expr, DruExpr::Eq(_, _)))
         }
+        DruExpr::MemberOfFootprint { .. } => false, // never evaluated for routing
         DruExpr::SameNet => b.is_some_and(|ib| a.net_id == ib.net_id),
         DruExpr::IsPlated { side } => {
             let item = match side {
@@ -3660,7 +3770,7 @@ impl EffectiveRules {
             }
         }
         for rule in &self.dru_rules {
-            rule.check_drill_scope()?;
+            rule.check_native_scope()?;
             if let Some(condition) = &rule.condition {
                 condition.check_pad_types()?;
             }
@@ -3693,7 +3803,9 @@ impl EffectiveRules {
                         ));
                     }
                 }
-                DruConstraint::ViaCount { .. } | DruConstraint::Disallow { .. } => {}
+                DruConstraint::ViaCount { .. }
+                | DruConstraint::Disallow { .. }
+                | DruConstraint::FootprintException(_) => {}
                 DruConstraint::DiffPairGap { min_nm, max_nm } => {
                     if min_nm.is_some_and(|v| !valid_dim(v))
                         || max_nm.is_some_and(|v| !valid_dim(v))
@@ -3772,6 +3884,7 @@ impl EffectiveRules {
                     max_via_annular_nm = max_via_annular_nm.max(min_nm);
                 }
                 DruConstraint::ViaCount { .. }
+                | DruConstraint::FootprintException(_)
                 | DruConstraint::TextHeight { .. }
                 | DruConstraint::TextThickness { .. }
                 | DruConstraint::PadDrill { .. }
@@ -5430,6 +5543,106 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn footprint_exceptions_keep_names_predicates_and_active_clearance_floors() {
+        use DruItemKind::{ThroughHolePad, Track};
+        let mut q = layer_probe_input(serde_json::json!({}), "", "clearance (min 0.1mm)");
+        q.custom_rules = Some(
+            r#"(version 1)
+            (rule spacing (constraint clearance (min 0.42mm)))
+            (rule drill (constraint hole_clearance (min 0.51mm)))
+            (rule legend (layer outer)
+              (condition "A.Type == 'Pad' && B.Layer == '?.Silkscreen' && A.Reference != 'TP*'")
+              (constraint silk_clearance (min 0.18mm)))
+            (rule body (constraint courtyard_clearance)
+              (condition "A.Reference == 'MH*'") (severity ignore))
+            (rule mark (severity ignore) (constraint silk_clearance)
+              (condition "A.memberOfFootprint('IC8') || B.memberOfFootprint('D5')"))
+            (rule hole (condition "B.memberOfFootprint('J3')")
+              (constraint hole_clearance) (severity ignore))
+            (rule pads (severity ignore)
+              (condition "A.Type == 'Pad' && B.Type == 'Pad' && A.memberOfFootprint('J3')")
+              (constraint clearance))"#
+                .into(),
+        );
+        let effective = resolve_effective_rules(&mut q).unwrap();
+        effective.validate().unwrap();
+        let rs = &effective.dru_rules;
+        assert_eq!(
+            rs.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["spacing", "drill", "legend", "body", "mark", "hole", "pads"]
+        );
+        assert!(rs[2..].iter().all(|r| r.constraint.native_grade_only()));
+        assert_eq!(rs[2].severity, DruSeverity::Error);
+        assert!(rs[3..].iter().all(|r| r.severity == DruSeverity::Ignore));
+        assert_ne!(rs[3].constraint, rs[4].constraint);
+        assert_ne!(rs[5].constraint, rs[6].constraint);
+        let wire = serde_json::to_vec(rs).unwrap();
+        assert_eq!(serde_json::from_slice::<Vec<DruRule>>(&wire).unwrap(), *rs);
+        for pattern in ["TP*", "MH*", "IC8", "D5", "J3"] {
+            assert!(std::str::from_utf8(&wire).unwrap().contains(pattern));
+        }
+        for (a, b) in [(Track, ThroughHolePad), (ThroughHolePad, Track)] {
+            assert_eq!(effective.pair_clearance(1, a, 2, b, "F.Cu", None), 420_000);
+            assert_eq!(
+                effective.pair_hole_clearance(1, a, &q.layers, 2, b, &q.layers),
+                510_000
+            );
+        }
+        let mut dynamic_silk = effective.clone();
+        dynamic_silk.dru_rules[2].condition = rs[5].condition.clone();
+        assert!(dynamic_silk.validate().is_err());
+        let mut bad_scope = effective.clone();
+        bad_scope.dru_rules[3].condition = Some(DruExpr::MemberOfFootprint {
+            side: Side::A,
+            pattern: String::new(),
+        });
+        assert!(bad_scope.validate().is_err());
+        let mut weaker = effective.clone();
+        weaker.dru_rules[4].severity = DruSeverity::Error;
+        assert!(weaker.validate().is_err());
+        let mut raised = effective.clone();
+        raised.dru_rules[5].severity = DruSeverity::Warning;
+        assert!(raised.validate().is_err());
+        let mut missing = effective.clone();
+        missing.dru_rules[3].condition = None;
+        assert!(missing.validate().is_err());
+        let mut active = effective.clone();
+        active.dru_rules[0].condition = rs[5].condition.clone();
+        assert!(active.validate().is_err());
+        let alias = BTreeMap::from([("F.Cu".to_string(), "B.Silkscreen".to_string())]);
+        let mut fixed = rs.clone();
+        assert!(resolve_rule_layers(&mut fixed, &q.layers, &alias).is_err());
+    }
+
+    #[test]
+    fn footprint_exceptions_refuse_unscoped_or_active_rules() {
+        for clauses in [
+            r#"(constraint clearance)"#,
+            r#"(constraint clearance) (severity ignore)"#,
+            r#"(constraint hole_clearance) (severity warning) (condition "A.memberOfFootprint('U4')")"#,
+            r#"(condition "A.Reference == 'C*'") (constraint silk_clearance)"#,
+            r#"(constraint courtyard_clearance) (condition "A.Reference == 'R*'") (severity error)"#,
+            r#"(constraint hole_size) (condition "A.Reference == 'Q*'") (severity ignore)"#,
+            r#"(constraint clearance) (condition "A.Reference != 'Q*'") (severity ignore)"#,
+            r#"(constraint clearance) (condition "A.Reference == B.Reference") (severity ignore)"#,
+            r#"(constraint clearance) (condition "A.memberOfFootprint('')") (severity ignore)"#,
+            r#"(constraint clearance) (condition "A.memberOfFootprint('D2','Q9')") (severity ignore)"#,
+            r#"(constraint clearance) (condition "A.unknown('D2')") (severity ignore)"#,
+            r#"(constraint clearance) (condition "A.memberOfFootprint('D2') || B.Type == 'Track'") (severity ignore)"#,
+            r#"(constraint clearance) (condition "A.Reference == 'J2'") (severity ignore) (severity ignore)"#,
+            r#"(constraint clearance) (condition "A.Reference == 'J2'") (severity ignore) (constraint text_height (min 0.5mm))"#,
+            r#"(constraint clearance (min 0.3mm)) (condition "A.memberOfFootprint('J2')")"#,
+            r#"(constraint hole_clearance (min 0.3mm)) (condition "B.Reference == 'J*'")"#,
+            r#"(constraint track_width (min 0.3mm)) (condition "A.Reference != 'J*'")"#,
+            r#"(constraint silk_clearance (min 0.3mm)) (condition "A.Type == 'Pad' && B.Reference == 'J*'")"#,
+            r#"(constraint silk_clearance (min 0.3mm)) (condition "A.Type == 'Pad' && (B.Type == 'Via' || B.Type == 'Text') && A.Reference != 'J*'")"#,
+        ] {
+            let text = format!("(version 1)(rule guard {clauses})");
+            assert!(parse_kicad_dru(text.as_bytes()).is_err(), "{clauses}");
+        }
     }
 
     #[test]

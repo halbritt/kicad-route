@@ -208,6 +208,19 @@ def test_static_artwork_never_masks_copper_rule(unrouted_board, tmp_path, guarde
      'isPlated'),
     ("(rule mixed (condition \"A.Type == 'Via' || A.Fabrication_Property == 'Castellated pad'\") "
      "(constraint hole_size (min 0.5mm)))", 'Fabrication_Property'),
+    ('''(rule empty (constraint clearance) (severity ignore)
+          (condition "A.memberOfFootprint('')"))''', 'footprint predicate'),
+    ('''(rule broad (constraint hole_clearance) (severity ignore)
+          (condition "A.memberOfFootprint('J1') || B.Type == 'Track'"))''', 'positive footprint'),
+    ('''(rule missing (constraint clearance) (condition "A.Reference == 'Q1'"))''',
+     'severity ignore'),
+    ('''(rule via (constraint silk_clearance (min 0.2mm))
+          (condition "A.Reference == 'TP*' && B.Type == 'Via'"))''', 'silk_clearance'),
+    ('''(rule active (constraint clearance (min 0.2mm))
+          (condition "A.memberOfFootprint('J1')"))''', 'footprint predicate'),
+    ('''(rule combined (constraint courtyard_clearance) (severity ignore)
+          (condition "A.Reference == 'TP*'") (constraint text_height (min 0.4mm)))''',
+     'only constraint'),
 ])
 def test_unhandled_rule_after_text_is_still_refused(unrouted_board, tmp_path, guarded_cli, rule, reason):
     run, _ = guarded_cli
@@ -281,3 +294,68 @@ def test_grouped_text_stays_in_native_grade_with_via_restrictions(unrouted_board
     assert pcbnew.SaveBoard(str(bad), saved)
     bad.with_suffix('.kicad_dru').write_text(content)
     assert {'via_diameter', 'drill_out_of_range'} <= grade(bad)
+
+
+def test_footprint_exceptions_leave_active_copper_rules_in_force(
+        unrouted_board, tmp_path, guarded_cli):
+    run, _ = guarded_cli
+    active = """(version 1)
+(rule width (condition "A.Type == 'Track'") (constraint track_width (min 0.35mm)))
+(rule pad_gap (condition "A.Type == 'Pad' && B.Type == 'Track' && A.Net != B.Net")
+      (constraint clearance (min 0.65mm)))
+(rule legend (layer outer)
+      (condition "A.Type == 'Pad' && B.Layer == '?.Silkscreen' && A.Reference != 'TP*'")
+      (constraint silk_clearance (min 0.12mm)))
+(rule outline (condition "A.Reference == 'MH*'") (severity ignore)
+      (constraint courtyard_clearance))
+(rule print (severity ignore) (constraint silk_clearance)
+      (condition "A.memberOfFootprint('TP2') || A.memberOfFootprint('TP3')"))
+(rule drill (constraint hole_clearance) (severity ignore)
+      (condition "A.memberOfFootprint('TP4')"))
+"""
+    exception = """(rule test_contact (severity ignore) (constraint clearance)
+      (condition "A.memberOfFootprint('J1') && A.Type == 'Pad' && B.Type == 'Track'"))
+"""
+    text = active + exception
+    rules = unrouted_board.with_suffix('.kicad_dru')
+    rules.write_text(text)
+    source = unrouted_board.read_bytes()
+    saved = tmp_path / 'routed.kicad_pcb'
+    proc = run([str(_built_rust_engine(run)), 'route-native', str(unrouted_board), str(saved)],
+               check=False)
+    op = json.loads(proc.stdout)
+    assert proc.returncode == 0 and op['status'] == 'complete', op.get('reason')
+    assert op['request']['dru_sha256'] == hashlib.sha256(text.encode()).hexdigest()
+    assert unrouted_board.read_bytes() == source and rules.read_text() == text
+    assert saved.with_suffix('.kicad_dru').read_text() == text
+    board = pcbnew.LoadBoard(str(saved))
+    routed = [t for t in board.GetTracks() if not isinstance(t, pcbnew.PCB_VIA)]
+    assert {t.GetWidth() for t in routed} == {350_000}
+
+    # Two equal off-net gaps. Only the named footprint has a clearance
+    # exception. A separate, deliberately narrow track must still fail.
+    routed[0].SetWidth(200_000)
+    for x in (3_000_000, 17_000_000):
+        track = pcbnew.PCB_TRACK(board)
+        track.SetStart(pcbnew.VECTOR2I(x - 400_000, 11_000_000))
+        track.SetEnd(pcbnew.VECTOR2I(x + 400_000, 11_000_000))
+        track.SetLayer(pcbnew.F_Cu)
+        track.SetWidth(350_000)
+        board.Add(track)
+    altered = tmp_path / 'gaps.kicad_pcb'
+    assert pcbnew.SaveBoard(str(altered), board)
+    pads = {str(p.m_Uuid.AsString()): f.GetReference()
+            for f in board.GetFootprints() for p in f.Pads()}
+    assert set(pads.values()) == {'J1', 'J2'}
+    for n, (content, expected) in enumerate([(active, {'J1', 'J2'}), (text, {'J2'})]):
+        altered.with_suffix('.kicad_dru').write_text(content)
+        report = tmp_path / f'report-{n}.json'
+        run(['kicad-cli', 'pcb', 'drc', '--refill-zones', '--all-track-errors',
+             '--format', 'json', '--severity-all', '--output', str(report), str(altered)])
+        issues = json.loads(report.read_text())['violations']
+        assert all(v['type'] != 'rule_compile_error' for v in issues)
+        assert any(v['type'] == 'track_width' and v['severity'] == 'error' for v in issues)
+        bad = {pads[i['uuid']] for v in issues
+               if v['type'] == 'clearance' and v['severity'] == 'error'
+               for i in v['items'] if i['uuid'] in pads}
+        assert bad == expected
