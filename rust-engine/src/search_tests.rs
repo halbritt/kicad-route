@@ -7522,6 +7522,100 @@ fn component_neighbors_preserve_dfs_order_and_partial_pair_charges() {
 }
 
 #[test]
+fn repeated_zone_contacts_keep_discovery_order_and_charge_boundaries() {
+    use crate::components::{partition, Copper};
+    let layers = vec!["F.Cu".to_owned()];
+    let zone: Zone = serde_json::from_value(serde_json::json!({
+        "id": id(1), "net": 1, "layers": layers, "connection": "solid",
+        "outer": [[-500,-100],[500,-100],[500,100],[-500,100]]
+    }))
+    .unwrap();
+    let mut outer: Vec<_> = (-48..=48).map(|x| [x * 10, 9 + x % 3]).collect();
+    outer.extend([[480, -80], [-480, -80]]);
+    let poly = OutlinePolygon {
+        outer,
+        holes: vec![vec![[-40, -40], [345, -40], [345, 0], [-40, 0]]],
+    };
+    let pads: Vec<_> = (-45..=45)
+        .map(|i| {
+            let at = [i * 10, -20];
+            let mut p = pad(
+                (100 + i) as u64,
+                1,
+                at,
+                Shape::BoxExact {
+                    center_2x: [2 * at[0] + 1, -41],
+                    half_size_2x: [5, 7],
+                    radius_2x: 0,
+                },
+            );
+            if i % 7 == 0 {
+                p.zone_connection = PadZoneConnection::None;
+            }
+            if i % 5 == 0 {
+                p.shape = Shape::Union {
+                    shapes: vec![p.shape, Shape::Circle { radius_nm: 3 }],
+                };
+            }
+            p
+        })
+        .collect();
+    let tracks: Vec<_> = (-45..=45)
+        .map(|i| {
+            let y = if i % 2 == 0 { 5 } else { -5 };
+            track((300 + i) as u64, 1, [i * 10, y], [i * 10, y + 1], 3)
+        })
+        .collect();
+    let fill = Copper::ZoneFill {
+        layer_idx: 0,
+        zone: &zone,
+        poly: &poly,
+    };
+    let items: Vec<_> = std::iter::once(fill)
+        .chain(pads.iter().map(Copper::Pad))
+        .chain(tracks.iter().map(Copper::Track))
+        .collect();
+    let run = |entries, max_work| {
+        let work = WorkBudget::new(Limits {
+            max_search_entries: entries,
+            max_work,
+            ..Default::default()
+        });
+        let groups = partition(
+            items.clone(),
+            &layers,
+            &work,
+            &Default::default(),
+            |_, _| true,
+        )
+        .map(|groups| {
+            groups
+                .into_iter()
+                .map(|group| {
+                    group
+                        .into_iter()
+                        .map(|c| match c {
+                            Copper::Pad(p) => p.id.as_str(),
+                            Copper::Track(t) => t.id.as_str(),
+                            Copper::ZoneFill { zone, .. } => zone.id.as_str(),
+                            _ => unreachable!(),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        })
+        .map_err(|e| (e.status, e.work_used));
+        (groups, work.used())
+    };
+    let (groups, units) = run(0, 100_000_000);
+    let groups = groups.unwrap();
+    assert!(groups[0].len() > 50 && groups.len() > 10);
+    for max in [0, 200, 255, 512, 8191, 8192, units - 1, units] {
+        assert_eq!(run(0, max), run(100_000, max), "work limit {max}");
+    }
+}
+
+#[test]
 fn single_layer_pad_contact_matches_stackup_masks() {
     let layers = ["F.Cu".to_owned(), "In1.Cu".to_owned(), "B.Cu".to_owned()];
     let mut p = pad(1, 1, [8, 8], Shape::Circle { radius_nm: 7 });

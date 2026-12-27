@@ -519,7 +519,7 @@ pub fn point_in_simple_polygon(p: Point, verts: &[Point]) -> bool {
 
 mod rows;
 use rows::point_in_ring;
-pub(crate) use rows::PolygonRows;
+pub(crate) use rows::{FillContacts, PolygonRows};
 
 pub fn point_in_polygon_with_holes(p: Point, outer: &[Point], holes: &[Vec<Point>]) -> bool {
     point_in_simple_polygon(p, outer) && !holes.iter().any(|h| point_in_simple_polygon(p, h))
@@ -1411,9 +1411,13 @@ pub fn holes_near(
 
 // A segment cannot meet a closed rectangle if both endpoints are
 // strictly outside the same side. Retain tangencies and the closing edge.
+fn edge_overlaps_bounds(a: Point, b: Point, (lo, hi): (Point, Point)) -> bool {
+    (0..2).all(|i| a[i].max(b[i]) >= lo[i] && a[i].min(b[i]) <= hi[i])
+}
+
 fn any_ring_edge(
     ring: &[Point],
-    (lo, hi): (Point, Point),
+    bounds: (Point, Point),
     mut test: impl FnMut(Point, Point) -> bool,
 ) -> bool {
     let Some(&last) = ring.last() else {
@@ -1422,7 +1426,7 @@ fn any_ring_edge(
     let mut prev = last;
     ring.iter().any(|&d| {
         let c = std::mem::replace(&mut prev, d);
-        (0..2).all(|i| c[i].max(d[i]) >= lo[i] && c[i].min(d[i]) <= hi[i]) && test(c, d)
+        edge_overlaps_bounds(c, d, bounds) && test(c, d)
     })
 }
 
@@ -2114,160 +2118,153 @@ fn bounds_overlap((alo, ahi): (Point, Point), (blo, bhi): (Point, Point)) -> boo
     alo[0] <= bhi[0] && blo[0] <= ahi[0] && alo[1] <= bhi[1] && blo[1] <= ahi[1]
 }
 
-fn point_in_simple_polygon_2x(p2: Point, verts: &[Point]) -> bool {
-    point_in_ring::<2>(p2, verts)
-}
-
-fn point_in_polygon_with_holes_2x(p2: Point, outer: &[Point], holes: &[Vec<Point>]) -> bool {
-    point_in_simple_polygon_2x(p2, outer)
-        && !holes.iter().any(|h| point_in_simple_polygon_2x(p2, h))
-}
-
 pub fn zone_fill_connects_pad(outer: &[Point], holes: &[Vec<Point>], p: &Pad) -> bool {
-    zone_fill_connects_pad_shape(outer, holes, p.geometry())
+    FillContacts::single(outer, holes).connects_pad(p)
 }
 
-fn zone_fill_connects_pad_shape(outer: &[Point], holes: &[Vec<Point>], p: PadGeometry<'_>) -> bool {
-    if outer.len() < 3 {
-        return false;
+impl FillContacts<'_> {
+    pub(crate) fn connects_pad(&mut self, p: &Pad) -> bool {
+        self.prepare();
+        self.connects_pad_shape(p.geometry())
     }
-    let bounds = p.copper_bounds();
-    if !bounds_overlap(bounds, ring_bounds(outer)) {
-        return false;
-    }
-    let as_zero_track = |a: Point, b: Point| Track {
-        id: String::new(),
-        net: 0,
-        layer: String::new(),
-        start: a,
-        end: b,
-        width_nm: 0,
-        locked: false,
-    };
-    // The depth and the integer rounding of exact boxes can only
-    // shrink the pad. Its outward copper bounds cover either shape.
-    let check_edges_zero = |ring: &[Point]| {
-        any_ring_edge(ring, bounds, |a, b| {
-            track_contacts_pad_shape(&as_zero_track(a, b), p, CONTACT_OVERLAP_NM)
-        })
-    };
-    let touches_rect = |lo2: Point, hi2: Point| {
-        if lo2[0] > hi2[0] || lo2[1] > hi2[1] {
+
+    fn connects_pad_shape(&self, p: PadGeometry<'_>) -> bool {
+        let (outer, holes) = (self.outer, self.holes);
+        if outer.len() < 3 {
             return false;
         }
-        let shrunk = |ring: &[Point]| {
-            any_ring_edge(ring, bounds, |a, b| {
-                segment_near_rect(a.map(|x| 2 * x), b.map(|x| 2 * x), lo2, hi2, 0, true)
+        let bounds = p.copper_bounds();
+        if !bounds_overlap(bounds, self.bounds) {
+            return false;
+        }
+        let as_zero_track = |a: Point, b: Point| Track {
+            id: String::new(),
+            net: 0,
+            layer: String::new(),
+            start: a,
+            end: b,
+            width_nm: 0,
+            locked: false,
+        };
+        // The depth and the integer rounding of exact boxes can only
+        // shrink the pad. Its outward copper bounds cover either shape.
+        let check_edges_zero = || {
+            self.any_edge(bounds, |a, b| {
+                track_contacts_pad_shape(&as_zero_track(a, b), p, CONTACT_OVERLAP_NM)
             })
         };
-        point_in_polygon_with_holes_2x(lo2, outer, holes)
-            || shrunk(outer)
-            || holes.iter().any(|h| shrunk(h))
-    };
-    match p.shape {
-        Shape::Union { .. } => p
-            .parts()
-            .any(|part| zone_fill_connects_pad_shape(outer, holes, part)),
-        Shape::Circle { radius_nm } => {
-            if *radius_nm < CONTACT_OVERLAP_NM {
+        let touches_rect = |lo2: Point, hi2: Point| {
+            if lo2[0] > hi2[0] || lo2[1] > hi2[1] {
                 return false;
             }
-            point_in_polygon_with_holes(p.at, outer, holes)
-                || check_edges_zero(outer)
-                || holes.iter().any(|h| check_edges_zero(h))
-        }
-        Shape::Capsule {
-            start_nm, width_nm, ..
-        } => {
-            if (*width_nm / 2) * 2 < 2 * CONTACT_OVERLAP_NM {
-                return false;
+            let shrunk = || {
+                self.any_edge(bounds, |a, b| {
+                    segment_near_rect(a.map(|x| 2 * x), b.map(|x| 2 * x), lo2, hi2, 0, true)
+                })
+            };
+            self.contains::<2>(lo2) || shrunk()
+        };
+        match p.shape {
+            Shape::Union { .. } => p.parts().any(|part| self.connects_pad_shape(part)),
+            Shape::Circle { radius_nm } => {
+                if *radius_nm < CONTACT_OVERLAP_NM {
+                    return false;
+                }
+                self.contains::<1>(p.at) || check_edges_zero()
             }
-            point_in_polygon_with_holes(*start_nm, outer, holes)
-                || check_edges_zero(outer)
-                || holes.iter().any(|h| check_edges_zero(h))
-        }
-        Shape::RoundRect {
-            half_size_nm,
-            radius_nm,
-        } if *radius_nm >= CONTACT_OVERLAP_NM
-            && half_size_nm[0] >= *radius_nm
-            && half_size_nm[1] >= *radius_nm =>
-        {
-            point_in_polygon_with_holes(p.at, outer, holes)
-                || check_edges_zero(outer)
-                || holes.iter().any(|h| check_edges_zero(h))
-        }
-        Shape::BoxExact {
-            center_2x,
-            half_size_2x,
-            radius_2x,
-        } if (*radius_2x / 2) * 2 >= 2 * CONTACT_OVERLAP_NM
-            && (half_size_2x[0] / 2) * 2 >= (*radius_2x / 2) * 2
-            && (half_size_2x[1] / 2) * 2 >= (*radius_2x / 2) * 2 =>
-        {
-            point_in_polygon_with_holes_2x(*center_2x, outer, holes)
-                || check_edges_zero(outer)
-                || holes.iter().any(|h| check_edges_zero(h))
-        }
-        Shape::Rect { half_size_nm: h }
-        | Shape::RoundRect {
-            half_size_nm: h, ..
-        } => {
-            let lo2 = [
-                (p.at[0] - h[0]) * 2 + 2 * CONTACT_OVERLAP_NM,
-                (p.at[1] - h[1]) * 2 + 2 * CONTACT_OVERLAP_NM,
-            ];
-            let hi2 = [
-                (p.at[0] + h[0]) * 2 - 2 * CONTACT_OVERLAP_NM,
-                (p.at[1] + h[1]) * 2 - 2 * CONTACT_OVERLAP_NM,
-            ];
-            touches_rect(lo2, hi2)
-        }
-        Shape::BoxExact {
-            center_2x,
-            half_size_2x,
-            ..
-        } => {
-            let half2 = [(half_size_2x[0] / 2) * 2, (half_size_2x[1] / 2) * 2];
-            let lo2 = [
-                center_2x[0] - half2[0] + 2 * CONTACT_OVERLAP_NM,
-                center_2x[1] - half2[1] + 2 * CONTACT_OVERLAP_NM,
-            ];
-            let hi2 = [
-                center_2x[0] + half2[0] - 2 * CONTACT_OVERLAP_NM,
-                center_2x[1] + half2[1] - 2 * CONTACT_OVERLAP_NM,
-            ];
-            touches_rect(lo2, hi2)
-        }
-        Shape::ConvexPolygon {
-            vertices,
-            radius_nm,
-        } => {
-            if *radius_nm >= CONTACT_OVERLAP_NM {
-                (!vertices.is_empty() && point_in_polygon_with_holes(vertices[0], outer, holes))
-                    || check_edges_zero(outer)
-                    || holes.iter().any(|h| check_edges_zero(h))
-            } else {
-                filled_polygons_overlap(vertices, &[], outer, holes)
+            Shape::Capsule {
+                start_nm, width_nm, ..
+            } => {
+                if (*width_nm / 2) * 2 < 2 * CONTACT_OVERLAP_NM {
+                    return false;
+                }
+                self.contains::<1>(*start_nm) || check_edges_zero()
+            }
+            Shape::RoundRect {
+                half_size_nm,
+                radius_nm,
+            } if *radius_nm >= CONTACT_OVERLAP_NM
+                && half_size_nm[0] >= *radius_nm
+                && half_size_nm[1] >= *radius_nm =>
+            {
+                self.contains::<1>(p.at) || check_edges_zero()
+            }
+            Shape::BoxExact {
+                center_2x,
+                half_size_2x,
+                radius_2x,
+            } if (*radius_2x / 2) * 2 >= 2 * CONTACT_OVERLAP_NM
+                && (half_size_2x[0] / 2) * 2 >= (*radius_2x / 2) * 2
+                && (half_size_2x[1] / 2) * 2 >= (*radius_2x / 2) * 2 =>
+            {
+                self.contains::<2>(*center_2x) || check_edges_zero()
+            }
+            Shape::Rect { half_size_nm: h }
+            | Shape::RoundRect {
+                half_size_nm: h, ..
+            } => {
+                let lo2 = [
+                    (p.at[0] - h[0]) * 2 + 2 * CONTACT_OVERLAP_NM,
+                    (p.at[1] - h[1]) * 2 + 2 * CONTACT_OVERLAP_NM,
+                ];
+                let hi2 = [
+                    (p.at[0] + h[0]) * 2 - 2 * CONTACT_OVERLAP_NM,
+                    (p.at[1] + h[1]) * 2 - 2 * CONTACT_OVERLAP_NM,
+                ];
+                touches_rect(lo2, hi2)
+            }
+            Shape::BoxExact {
+                center_2x,
+                half_size_2x,
+                ..
+            } => {
+                let half2 = [(half_size_2x[0] / 2) * 2, (half_size_2x[1] / 2) * 2];
+                let lo2 = [
+                    center_2x[0] - half2[0] + 2 * CONTACT_OVERLAP_NM,
+                    center_2x[1] - half2[1] + 2 * CONTACT_OVERLAP_NM,
+                ];
+                let hi2 = [
+                    center_2x[0] + half2[0] - 2 * CONTACT_OVERLAP_NM,
+                    center_2x[1] + half2[1] - 2 * CONTACT_OVERLAP_NM,
+                ];
+                touches_rect(lo2, hi2)
+            }
+            Shape::ConvexPolygon {
+                vertices,
+                radius_nm,
+            } => {
+                if *radius_nm >= CONTACT_OVERLAP_NM {
+                    (!vertices.is_empty() && self.contains::<1>(vertices[0])) || check_edges_zero()
+                } else {
+                    filled_polygons_overlap(vertices, &[], outer, holes)
+                }
             }
         }
+    }
+
+    pub(crate) fn connects_via(&mut self, v: &Via) -> bool {
+        self.connects_track(&via_land(v))
+    }
+
+    pub(crate) fn connects_track(&mut self, t: &Track) -> bool {
+        let (outer, holes) = (self.outer, self.holes);
+        if outer.len() < 3 || !bounds_overlap(t.copper_bounds(), self.bounds) {
+            return false;
+        }
+        let wt = (t.width_nm / 2) * 2;
+        if wt < 2 * CONTACT_OVERLAP_NM {
+            return false;
+        }
+        self.prepare();
+        if self.contains::<1>(t.start) || self.contains::<1>(t.end) {
+            return true;
+        }
+        track_near_polygon_rings(t.start, t.end, wt, -CONTACT_OVERLAP_NM, outer, holes, true)
     }
 }
 
 pub fn track_connects_filled_polygon(t: &Track, outer: &[Point], holes: &[Vec<Point>]) -> bool {
-    if outer.len() < 3 || !bounds_overlap(t.copper_bounds(), ring_bounds(outer)) {
-        return false;
-    }
-    let wt = (t.width_nm / 2) * 2;
-    if wt < 2 * CONTACT_OVERLAP_NM {
-        return false;
-    }
-    if point_in_polygon_with_holes(t.start, outer, holes)
-        || point_in_polygon_with_holes(t.end, outer, holes)
-    {
-        return true;
-    }
-    track_near_polygon_rings(t.start, t.end, wt, -CONTACT_OVERLAP_NM, outer, holes, true)
+    FillContacts::single(outer, holes).connects_track(t)
 }
 
 pub(crate) fn track_lands_on_filled_polygon(
@@ -3469,7 +3466,7 @@ mod tests {
                 for y in -11..=11 {
                     let p = [x, y];
                     assert_eq!(point_in_simple_polygon(p, &ring), reference(p, &ring));
-                    assert_eq!(point_in_simple_polygon_2x(p, &ring), reference(p, &twice));
+                    assert_eq!(point_in_ring::<2>(p, &ring), reference(p, &twice));
                 }
             }
         }

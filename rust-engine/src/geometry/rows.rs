@@ -193,6 +193,134 @@ impl RingRows {
     }
 }
 
+/// One immutable fill during one row of the connectivity walk. Adjacent
+/// edges usually occupy a small region. A box covers a chunk and the vertex
+/// just before it, including the closing edge for the first chunk.
+pub(crate) struct FillContacts<'a> {
+    pub(super) outer: &'a [Point],
+    pub(super) holes: &'a [Vec<Point>],
+    pub(super) bounds: (Point, Point),
+    scans_left: u8,
+    blocks: Vec<(Point, Point)>,
+}
+
+const BLOCK: usize = 16;
+
+impl<'a> FillContacts<'a> {
+    pub(super) fn single(outer: &'a [Point], holes: &'a [Vec<Point>]) -> Self {
+        Self {
+            outer,
+            holes,
+            bounds: super::ring_bounds(outer),
+            scans_left: 0,
+            blocks: Vec::new(),
+        }
+    }
+
+    pub(crate) fn new(
+        poly: &'a OutlinePolygon,
+        bounds: crate::spatial::CopperAabb,
+        capacity: usize,
+    ) -> Self {
+        let n = poly.outer.len();
+        // A box costs four 64-bit entries. For short or seldom queried
+        // rings and when the index would not fit, use the direct scan.
+        let scans_left = if n >= 4 * BLOCK && n.div_ceil(BLOCK) <= capacity / 4 {
+            4
+        } else {
+            0
+        };
+        Self {
+            outer: &poly.outer,
+            holes: &poly.holes,
+            bounds: (bounds.min, bounds.max),
+            scans_left,
+            blocks: Vec::new(),
+        }
+    }
+
+    pub(super) fn prepare(&mut self) {
+        if self.scans_left == 0 {
+            return;
+        }
+        self.scans_left -= 1;
+        if self.scans_left != 0 {
+            return;
+        }
+        let mut prev = self.outer[self.outer.len() - 1];
+        self.blocks = self
+            .outer
+            .chunks(BLOCK)
+            .map(|chunk| {
+                let (mut lo, mut hi) = super::ring_bounds(chunk);
+                for k in 0..2 {
+                    lo[k] = lo[k].min(prev[k]);
+                    hi[k] = hi[k].max(prev[k]);
+                }
+                prev = chunk[chunk.len() - 1];
+                (lo, hi)
+            })
+            .collect();
+    }
+
+    fn edges<'b>(
+        &'b self,
+        mut keep: impl FnMut(Point, Point) -> bool + 'b,
+    ) -> impl Iterator<Item = (Point, Point)> + 'b {
+        let ring = self.outer;
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, &(lo, hi))| {
+                if !keep(lo, hi) {
+                    return None;
+                }
+                let start = i * BLOCK;
+                let mut prev = ring[if i == 0 { ring.len() - 1 } else { start - 1 }];
+                Some(
+                    ring[start..(start + BLOCK).min(ring.len())]
+                        .iter()
+                        .map(move |&end| (std::mem::replace(&mut prev, end), end)),
+                )
+            })
+            .flatten()
+    }
+
+    pub(super) fn contains<const SCALE: i64>(&self, p: Point) -> bool {
+        let inside = if self.blocks.is_empty() {
+            point_in_ring::<SCALE>(p, self.outer)
+        } else {
+            // A ray to the right can only meet blocks at this height and
+            // not entirely to its left. Never round a half-unit query.
+            let edges = self
+                .edges(|lo, hi| {
+                    p[1] >= lo[1] * SCALE && p[1] <= hi[1] * SCALE && p[0] <= hi[0] * SCALE
+                })
+                .map(|(a, b)| (a.map(|v| v * SCALE), b.map(|v| v * SCALE)));
+            locate(p, edges) != Location::Outside
+        };
+        inside && !self.holes.iter().any(|h| point_in_ring::<SCALE>(p, h))
+    }
+
+    pub(super) fn any_edge(
+        &self,
+        bounds: (Point, Point),
+        mut test: impl FnMut(Point, Point) -> bool,
+    ) -> bool {
+        let outer = if self.blocks.is_empty() {
+            super::any_ring_edge(self.outer, bounds, &mut test)
+        } else {
+            self.edges(|lo, hi| super::bounds_overlap((lo, hi), bounds))
+                .any(|(a, b)| super::edge_overlaps_bounds(a, b, bounds) && test(a, b))
+        };
+        outer
+            || self
+                .holes
+                .iter()
+                .any(|h| super::any_ring_edge(h, bounds, &mut test))
+    }
+}
+
 pub(crate) struct PolygonRows {
     outer: RingRows,
     holes: Vec<RingRows>,
@@ -317,6 +445,96 @@ mod tests {
         point_in_polygon_with_holes, via_lands_on_filled_polygon, via_lands_on_indexed_fill,
     };
     use crate::model::{Via, ViaKind};
+
+    #[test]
+    fn fill_blocks_keep_tangencies_closing_edges_and_holes_in_order() {
+        for n in [63usize, 64, 65, 79, 80, 81, 145] {
+            let poly = OutlinePolygon {
+                outer: (0..n as i64).map(|i| [i - 40, i * 7 % 31 - 13]).collect(),
+                holes: vec![vec![[-9, -6], [5, -4], [-1, 6]]],
+            };
+            let need = 4 * n.div_ceil(BLOCK);
+            for capacity in [need - 1, need] {
+                let mut fill = FillContacts::new(&poly, crate::ring_aabb(&poly.outer), capacity);
+                for _ in 0..3 {
+                    fill.prepare();
+                    assert!(fill.blocks.is_empty());
+                }
+                fill.prepare();
+                assert_eq!(!fill.blocks.is_empty(), n >= 64 && capacity == need);
+                for &point in poly.outer.iter().chain(&poly.holes[0]) {
+                    for bounds in [(point, point), (point, [point[0] + 7, point[1] + 3])] {
+                        let mut hits = Vec::new();
+                        assert!(!fill.any_edge(bounds, |a, b| {
+                            hits.push((a, b));
+                            false
+                        }));
+                        let mut expected = Vec::new();
+                        for ring in std::iter::once(&poly.outer).chain(&poly.holes) {
+                            for j in 0..ring.len() {
+                                let a = ring[(j + ring.len() - 1) % ring.len()];
+                                let b = ring[j];
+                                if (0..2).all(|k| {
+                                    a[k].min(b[k]) <= bounds.1[k] && a[k].max(b[k]) >= bounds.0[k]
+                                }) {
+                                    expected.push((a, b));
+                                }
+                            }
+                        }
+                        assert_eq!(hits, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_fill_queries_match_plain_scans_at_both_scales() {
+        // Narrow notches on both sides of y=0, long vertical edges and a
+        // retraced connection. Half-nanometre coordinates exercise BoxExact.
+        let mut outer = vec![[-50, -36], [50, -36], [50, 27]];
+        for x in (-23..=23).rev().map(|i| 2 * i) {
+            outer.extend([[x + 1, 27], [x, -5 + x % 11], [x - 1, 27]]);
+        }
+        outer.extend([
+            [-50, 27],
+            [-50, 1],
+            [-60, 1],
+            [-60, -6],
+            [-67, -6],
+            [-67, 6],
+            [-60, 6],
+            [-60, 1],
+            [-50, 1],
+        ]);
+        let mut poly = OutlinePolygon {
+            outer,
+            holes: vec![vec![[-15, -30], [8, -19], [10, -31]]],
+        };
+        for _ in 0..2 {
+            let bounds = crate::ring_aabb(&poly.outer);
+            let mut indexed = FillContacts::new(&poly, bounds, 10_000);
+            let mut limited = FillContacts::new(&poly, bounds, 0);
+            for x in -138..=104 {
+                for y in -75..=56 {
+                    indexed.prepare();
+                    limited.prepare();
+                    let p = [x, y];
+                    let expected = point_in_ring::<2>(p, &poly.outer)
+                        && !poly.holes.iter().any(|h| point_in_ring::<2>(p, h));
+                    assert_eq!(indexed.contains::<2>(p), expected, "{p:?}");
+                    assert_eq!(limited.contains::<2>(p), expected);
+                    if x % 2 == 0 && y % 2 == 0 {
+                        assert_eq!(indexed.contains::<1>([x / 2, y / 2]), expected);
+                    }
+                }
+            }
+            assert!(!indexed.blocks.is_empty());
+            assert!(limited.blocks.is_empty());
+            poly.outer.reverse();
+            poly.holes[0].reverse();
+        }
+    }
 
     #[test]
     fn horizontal_landings_match_exact_slabs_clipped_after_rounding() {

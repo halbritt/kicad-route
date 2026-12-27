@@ -43,6 +43,18 @@ impl Contacts {
         }
     }
 
+    /// Live storage shared with the row being visited, in 64-bit entries.
+    pub fn stored_entries(&self) -> usize {
+        #[cfg(feature = "cuda")]
+        if let Some(device) = &self.device {
+            // Device scratch has already been released. Each saved row is 32 shorts.
+            return 8 * device.0.len();
+        }
+        self.bins
+            .as_ref()
+            .map_or(0, |b| b.data.len() + 4 * b.offsets.len())
+    }
+
     pub fn visit(
         &self,
         i: usize,
@@ -197,7 +209,7 @@ impl DeviceContacts {
 #[test]
 fn binned_rows_cover_tangency_and_visit_in_input_order() {
     use crate::model::Limits;
-    for n in [72, 127, 128, 129, 511] {
+    for n in [72usize, 127, 128, 129, 511] {
         let props: Vec<_> = (0..n as i64)
             .map(|i| {
                 let x = i * 37 % 71 - 35;
@@ -224,6 +236,7 @@ fn binned_rows_cover_tangency_and_visit_in_input_order() {
         assert!(Contacts::build(&props, &budget(64), false).bins.is_none());
         let index = Contacts::build(&props, &budget(64), true);
         assert!(index.bins.is_some());
+        assert_eq!(index.stored_entries(), 256 * n.div_ceil(64) + 4 * n);
         #[cfg(feature = "cuda")]
         assert!(index.device.is_none());
         for i in 0..n {

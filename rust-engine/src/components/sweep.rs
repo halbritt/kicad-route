@@ -59,6 +59,7 @@ pub(crate) fn swept<'a>(
         active.truncate(kept);
         active.push(i);
     }
+    let available = work.limits().max_search_entries - (base + 4 * pairs);
     let input = |a: &str, b: &str| engine.copper.is_input_id(a) && engine.copper.is_input_id(b);
     let mut groups = Vec::new();
     let mut pending = Vec::new();
@@ -76,13 +77,14 @@ pub(crate) fn swept<'a>(
             let row = &mut candidates[i];
             work.charge(1 + sorting(row.len()))?;
             row.sort_unstable();
+            let mut fill = items[i].fill_contacts(&properties[i], available);
             for &j in row.iter() {
                 work.charge(1)?;
                 if seen[j] {
                     continue;
                 }
                 work.charge(properties[i].parts * properties[j].parts)?;
-                if items[i].touches_on_shared_layer(items[j], input) {
+                if items[i].touches_on_shared_layer(items[j], input, fill.as_mut()) {
                     seen[j] = true;
                     pending.push(j);
                 }

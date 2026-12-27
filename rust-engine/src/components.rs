@@ -137,13 +137,25 @@ impl<'a> Copper<'a> {
         if (self.layer_mask(stackup) & other.layer_mask(stackup)) == 0 {
             return false;
         }
-        self.touches_on_shared_layer(other, both_from_input)
+        self.touches_on_shared_layer(other, both_from_input, None)
+    }
+
+    fn fill_contacts(
+        self,
+        props: &Properties,
+        available: usize,
+    ) -> Option<geometry::FillContacts<'a>> {
+        let Self::ZoneFill { poly, .. } = self else {
+            return None;
+        };
+        Some(geometry::FillContacts::new(poly, props.bounds, available))
     }
 
     fn touches_on_shared_layer(
         self,
         other: Self,
         both_from_input: impl Fn(&str, &str) -> bool,
+        row: Option<&mut geometry::FillContacts<'_>>,
     ) -> bool {
         match (self, other) {
             (Self::Pad(a), Self::Pad(b)) => geometry::pads_touch(a, b),
@@ -197,12 +209,18 @@ impl<'a> Copper<'a> {
             (Self::ZoneFill { zone, poly, .. }, Self::Pad(p))
             | (Self::Pad(p), Self::ZoneFill { zone, poly, .. }) => {
                 resolve_pad_zone_connection(p, zone) != ResolvedPadZoneConnection::None
-                    && geometry::zone_fill_connects_pad(&poly.outer, &poly.holes, p)
+                    && row.map_or_else(
+                        || geometry::zone_fill_connects_pad(&poly.outer, &poly.holes, p),
+                        |fill| fill.connects_pad(p),
+                    )
             }
             (Self::ZoneFill { poly, zone, .. }, Self::Track(t))
             | (Self::Track(t), Self::ZoneFill { poly, zone, .. }) => {
                 if both_from_input(&t.id, &zone.id) {
-                    geometry::track_connects_filled_polygon(t, &poly.outer, &poly.holes)
+                    row.map_or_else(
+                        || geometry::track_connects_filled_polygon(t, &poly.outer, &poly.holes),
+                        |fill| fill.connects_track(t),
+                    )
                 } else {
                     geometry::track_lands_on_filled_polygon(t, &poly.outer, &poly.holes)
                 }
@@ -210,7 +228,10 @@ impl<'a> Copper<'a> {
             (Self::ZoneFill { poly, zone, .. }, Self::Via(v))
             | (Self::Via(v), Self::ZoneFill { poly, zone, .. }) => {
                 if both_from_input(&v.id, &zone.id) {
-                    geometry::via_connects_filled_polygon(v, &poly.outer, &poly.holes)
+                    row.map_or_else(
+                        || geometry::via_connects_filled_polygon(v, &poly.outer, &poly.holes),
+                        |fill| fill.connects_via(v),
+                    )
                 } else {
                     geometry::via_lands_on_filled_polygon(v, &poly.outer, &poly.holes)
                 }
@@ -595,6 +616,7 @@ fn walk(
         })
         .collect();
     let contacts = Contacts::build(&properties, work, group_ids.is_empty());
+    let available = work.limits().max_search_entries - contacts.stored_entries();
     let mut seen = vec![false; items.len()];
     let mut pending = Vec::new();
     let mut remaining: u64 = properties.iter().map(|v| v.parts).sum();
@@ -624,6 +646,7 @@ fn walk(
             if paid && remaining == 0 {
                 continue;
             }
+            let mut row = items[i].fill_contacts(a, available);
             contacts.visit(i, paid, |j| {
                 if !paid {
                     work.charge(1)?;
@@ -640,7 +663,11 @@ fn walk(
                 if linked
                     || (a.layers & b.layers != 0
                         && a.bounds.overlaps(b.bounds)
-                        && items[i].touches_on_shared_layer(items[j], &both_from_input))
+                        && items[i].touches_on_shared_layer(
+                            items[j],
+                            &both_from_input,
+                            row.as_mut(),
+                        ))
                 {
                     seen[j] = true;
                     remaining -= b.parts;

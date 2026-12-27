@@ -1151,6 +1151,17 @@ recomputed after each join using borrowed nodes; graph contact scans can be
 quadratic and are charged to total work, separately from search expansions. This increment does not
 provide a wall-time or real-board quality guarantee.
 
+During a connectivity scan the router reuses the outer bounds of each fill.
+On the fourth contact query of a row with at least 64 outer edges, it can
+group consecutive edges into blocks of 16. Each closed box includes the
+vertex just before its block, so the first box covers the closing edge.
+Point queries skip boxes that the horizontal ray cannot meet. Pad edge
+tests skip disjoint boxes. The remaining edges use the same integer tests
+in ring order, including doubled coordinates for half-nanometre queries.
+Holes are scanned directly. The boxes use four spare search entries each
+and are dropped at the end of the row. If they do not fit, the router
+scans the ring directly. Both paths charge the same work.
+
 Every proposed edge checks its entire swept copper against foreign-net pads
 and incumbent/generated tracks. A conservative broad-phase spatial index prunes
 disjoint subtrees using outward `Pad::copper_bounds` and `Track::copper_bounds`
