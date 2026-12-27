@@ -1002,6 +1002,22 @@ rectangular through-via keepout, the ordinary search can also take longer axial
 steps toward a pad. It sweeps the whole segment, charges its full grid distance
 and keeps one-cell steps available for turns between those longer endpoints.
 
+A board-wide bidirectional search can also retry the lattice once when
+neither end has found a path. Both sides need a plated pad center on at
+least two layers allowed for tracks. An accessible surface pad on either
+side rules out this retry. It applies to ordinary joins with through-vias,
+no bus constraints and no active congestion history.
+
+When the reverse search starts, the router records the larger of the
+per-join share and the expansions already spent on this join. It allows
+that many more ordinary expansions before trying the lattice. If a path
+is still missing and the reverse queue has work, the retry can use up to
+that many expansions, capped at half the remaining trial allowance. It
+doubles the distance estimate in its own queue to seek a feasible path.
+The ordinary queues keep their ordering and can resume if the lattice
+finds no path. All searches share the work and storage limits. A priority
+that overflows 64 bits returns an invalid result.
+
 For an oblique imported track separating the terminals, the planar bound
 uses the shorter detour past either end. When the existing same-net tree
 surrounds the target, reverse search can bound the distance to each section

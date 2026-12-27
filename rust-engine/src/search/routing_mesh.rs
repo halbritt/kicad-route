@@ -257,6 +257,135 @@ impl Mesh<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchOrder {
+    Ordinary,
+    Directed,
+}
+
+impl SearchOrder {
+    fn priority(self, cost: u64, distance: u64) -> Result<u64, Failure> {
+        // Keep the retry's extra distance term local to this heap. Its
+        // priority cannot certify a bound for the bidirectional queues.
+        let ordinary = super::add_search_cost(cost, distance)?;
+        match self {
+            Self::Ordinary => Ok(ordinary),
+            Self::Directed => super::add_search_cost(ordinary, distance),
+        }
+    }
+}
+
+/// A plated connection can reach the coarse graph on more than one
+/// face without drilling a local escape. Surface terminals only get the
+/// original graph attempt, leaving their later budget for fine escapes.
+pub(super) fn plated_pair(
+    engine: &Engine,
+    source: &[crate::components::Copper<'_>],
+    targets: &[TargetBounds<'_>],
+    track_ok: &[bool],
+) -> Result<bool, Failure> {
+    use crate::components::Copper;
+    let work = &engine.work;
+    work.charge(track_ok.len() as u64)?;
+    let mut allowed = 0u32;
+    for (layer, &ok) in track_ok.iter().enumerate() {
+        if ok {
+            allowed |= 1u32 << layer;
+        }
+    }
+    if allowed.count_ones() < 2 {
+        return Ok(false);
+    }
+    let mut plated = false;
+    for goal in targets {
+        work.charge(1)?;
+        if matches!(goal.copper, Copper::Pad(_)) {
+            if goal.mask & allowed == 0 {
+                continue;
+            }
+            if (goal.mask & allowed).count_ones() < 2 || goal.plated_contact(work)?.is_none() {
+                return Ok(false);
+            }
+            plated = true;
+        }
+    }
+    if !plated {
+        return Ok(false);
+    }
+    plated = false;
+    for &item in source {
+        work.charge(1)?;
+        if matches!(item, Copper::Pad(_)) {
+            let bounds = TargetBounds::new(item, engine.all_layers_slice(), work)?;
+            if bounds.mask & allowed == 0 {
+                continue;
+            }
+            if (bounds.mask & allowed).count_ones() < 2 || bounds.plated_contact(work)?.is_none() {
+                return Ok(false);
+            }
+            plated = true;
+        }
+    }
+    Ok(plated)
+}
+
+fn pitch(engine: &Engine, net: u32) -> Result<Option<i64>, Failure> {
+    let grid = engine.input.rules.grid_nm;
+    let diameter = match engine
+        .effective_rules
+        .via_dims_for(net, false, engine.all_layers_slice())
+    {
+        Ok((d, _)) => d,
+        Err(e) if e.status == Status::Unroutable => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let pitch = ((diameter + engine.input.rules.clearance_nm + grid - 1) / grid) * grid;
+    if pitch <= grid {
+        return Ok(None);
+    }
+    Ok(Some(pitch))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn retry(
+    engine: &Engine,
+    net: u32,
+    starts: &[(Point, u8, bool)],
+    targets: &[TargetBounds<'_>],
+    track_ok: &[bool],
+    occupied_entries: usize,
+    via_cost: u64,
+    budget: &mut TrialBudget<'_>,
+    expanded: &mut u64,
+    frontier: Option<&BlockedFrontier>,
+    stop: u64,
+) -> Result<Option<Path>, Failure> {
+    let Some(pitch) = pitch(engine, net)? else {
+        return Ok(None);
+    };
+    let grid = engine.input.rules.grid_nm;
+    let mesh = Mesh {
+        engine,
+        net,
+        grid: grid as u64,
+        pitch,
+        via_step: engine.layer_policy.scale(via_cost),
+        history: None,
+        occupied_entries,
+        pricing: MeshPricing::Unpenalized,
+    };
+    mesh.search_entries(
+        starts,
+        targets,
+        track_ok,
+        budget,
+        expanded,
+        frontier,
+        stop,
+        SearchOrder::Directed,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn connect(
     engine: &Engine,
@@ -272,19 +401,10 @@ pub(super) fn connect(
     frontier: Option<&BlockedFrontier>,
     stop: Option<u64>,
 ) -> Result<Option<Path>, Failure> {
-    let grid = engine.input.rules.grid_nm;
-    let diameter = match engine
-        .effective_rules
-        .via_dims_for(net, false, engine.all_layers_slice())
-    {
-        Ok((d, _)) => d,
-        Err(e) if e.status == Status::Unroutable => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let pitch = ((diameter + engine.input.rules.clearance_nm + grid - 1) / grid) * grid;
-    if pitch <= grid {
+    let Some(pitch) = pitch(engine, net)? else {
         return Ok(None);
-    }
+    };
+    let grid = engine.input.rules.grid_nm;
     let mut mesh = Mesh {
         engine,
         net,
@@ -350,15 +470,31 @@ impl Mesh<'_> {
             },
             ..*self
         };
-        let first =
-            checked.search_entries(starts, targets, track_ok, budget, expanded, frontier, stop)?;
+        let first = checked.search_entries(
+            starts,
+            targets,
+            track_ok,
+            budget,
+            expanded,
+            frontier,
+            stop,
+            SearchOrder::Ordinary,
+        )?;
         if first.is_none() && lost.get() && *expanded < stop {
             let paid = Mesh {
                 pricing: MeshPricing::Forward,
                 ..*self
             };
-            return paid
-                .search_entries(starts, targets, track_ok, budget, expanded, frontier, stop);
+            return paid.search_entries(
+                starts,
+                targets,
+                track_ok,
+                budget,
+                expanded,
+                frontier,
+                stop,
+                SearchOrder::Ordinary,
+            );
         }
         Ok(first)
     }
@@ -373,6 +509,7 @@ impl Mesh<'_> {
         expanded: &mut u64,
         frontier: Option<&BlockedFrontier>,
         stop: u64,
+        order: SearchOrder,
     ) -> Result<Option<Path>, Failure> {
         let engine = self.engine;
         let net = self.net;
@@ -463,7 +600,7 @@ impl Mesh<'_> {
         let min_step = engine.layer_policy.minimum_step(net);
         let estimate = |(p, layer): Node| -> Result<u64, Failure> {
             engine.work.charge(ends.len() as u64)?;
-            Ok(ends
+            let distance = ends
                 .iter()
                 .map(|&(q, face)| {
                     ((p[0].abs_diff(q[0]) + p[1].abs_diff(q[1])).div_ceil(self.grid))
@@ -471,7 +608,8 @@ impl Mesh<'_> {
                         .saturating_add(if layer == face { 0 } else { self.via_step })
                 })
                 .min()
-                .unwrap_or(0))
+                .unwrap_or(0);
+            Ok(distance)
         };
         let mut open = BinaryHeap::new();
         let mut costs = HashMap::new();
@@ -498,7 +636,7 @@ impl Mesh<'_> {
                 if costs.get(&node).is_none_or(|&c| cost < c) {
                     self.storage(costs.len() + open.len() + roots.len() + goals.len() + 3)?;
                     open.push(Reverse((
-                        cost.saturating_add(estimate(node)?),
+                        order.priority(cost, estimate(node)?)?,
                         Reverse(cost),
                         node,
                     )));
@@ -518,7 +656,7 @@ impl Mesh<'_> {
         // connections and exploration through the ordinary graph.
         let visibility_stop = *expanded + stop.saturating_sub(*expanded) / 2;
         let outer_faces = 1 | (1 << (engine.layer_count() - 1));
-        let proposal = if *expanded < visibility_stop {
+        let proposal = if order == SearchOrder::Ordinary && *expanded < visibility_stop {
             self.visible_entries(
                 &roots,
                 &costs,
@@ -598,7 +736,7 @@ impl Mesh<'_> {
             }
             let (at, layer) = node;
             let mut push = |dest, edge, delta| -> Result<(), Failure> {
-                let g = cost.saturating_add(delta);
+                let g = super::add_search_cost(cost, delta)?;
                 if costs.get(&dest).is_none_or(|&old| g < old) {
                     self.storage(
                         costs.len()
@@ -617,7 +755,7 @@ impl Mesh<'_> {
                         &mut open
                     };
                     queue.push(Reverse((
-                        g.saturating_add(estimate(dest)?),
+                        order.priority(g, estimate(dest)?)?,
                         Reverse(g),
                         dest,
                     )));
@@ -928,3 +1066,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod retry_tests;

@@ -5105,6 +5105,7 @@ fn walk_multilayer_bidirectional(
         Ok(vias as u64 == minimum)
     };
     let mut surface_deadline = None;
+    let mut retry_mesh = None::<(u64, u64)>;
     let mut unseeded_landing_checked: Option<bool> = None;
     let bwd_seed_exp = if engine.strategy().smallest_island_first {
         if starts.len() > 32 {
@@ -5252,6 +5253,45 @@ fn walk_multilayer_bidirectional(
                     if !has_unseeded {
                         break;
                     }
+                }
+            }
+        }
+
+        // A long fine search may benefit from a second scale. Spend no more
+        // than the fine steps already used since seeding the reverse front.
+        if best_mu.is_none()
+            && !q_bwd.is_empty()
+            && retry_mesh.is_some_and(|(due, _)| *expanded >= due)
+        {
+            let (_, credit) = retry_mesh.take().unwrap();
+            let extra = credit.min(budget.current_limit.saturating_sub(*expanded) / 2);
+            if extra != 0 && routing_mesh::plated_pair(engine, source, targets, &track_ok_on_layer)?
+            {
+                let occupied = q_fwd.len()
+                    + best_fwd.len()
+                    + best_fwd.parents()
+                    + best_fwd.settled()
+                    + q_bwd.len()
+                    + best_bwd.len()
+                    + best_bwd.parents()
+                    + best_bwd.settled()
+                    + meet_entries
+                    + via_cache.len();
+                let stop = expanded.saturating_add(extra);
+                if let Some(path) = routing_mesh::retry(
+                    engine,
+                    net,
+                    starts,
+                    targets,
+                    &track_ok_on_layer,
+                    occupied,
+                    via_cost,
+                    budget,
+                    expanded,
+                    frontier.as_deref(),
+                    stop,
+                )? {
+                    return Ok(path);
                 }
             }
         }
@@ -5465,6 +5505,16 @@ fn walk_multilayer_bidirectional(
                     &best_fwd,
                     &mut best_mu,
                 )?;
+                if best_mu.is_none()
+                    && only_through_vias
+                    && try_terminal_segments
+                    && history.is_none_or(|h| h.is_empty())
+                {
+                    if let Some(share) = engine.surface_search_share {
+                        let credit = expanded.saturating_sub(join_start).max(share);
+                        retry_mesh = Some((expanded.saturating_add(credit), credit));
+                    }
+                }
                 if best_bwd.is_empty()
                     && best_mu.is_none()
                     && via_only_unpopped == 0
