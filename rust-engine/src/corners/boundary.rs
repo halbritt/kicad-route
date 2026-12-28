@@ -1,4 +1,4 @@
-//! The internal fill behind an outer signal stays fixed during the late pass.
+//! Compare the fill behind an outer signal against its accepted refill.
 use crate::{
     geometry,
     model::{Failure, Point, Status},

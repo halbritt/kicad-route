@@ -47,7 +47,7 @@ pub(super) fn shorten(
         // sweep. An optional search must not undo any of those edits.
         if blocked {
             optional(engine, |e| {
-                steps::shorten(e, pads, fixed, via_nets, edges, steps::Placement::Shifted)
+                steps::shorten(e, pads, fixed, via_nets, steps::Placement::Shifted(edges))
             })?;
         }
     }
@@ -71,28 +71,17 @@ fn optional(
     engine: &mut Engine,
     run: impl FnOnce(&mut Engine) -> Result<Sweep, Failure>,
 ) -> Result<Sweep, Failure> {
-    let limit = engine.limits().max_work;
-    let allowance = engine.work.remaining() / 8;
-    if allowance == 0 {
-        return Ok(Sweep::default());
-    }
-    engine.work.set_max_work(engine.work.used() + allowance);
-    let result = engine.transaction(|tx| run(tx.engine));
-    engine.work.set_max_work(limit);
-    match result.map_err(Failure::from) {
-        Ok(pass) => Ok(pass),
-        // Only this transaction has rolled back. It needs an extra
-        // frame and journal space. Always propagate cancellation.
-        Err(err)
-            if matches!(
-                err.status,
-                Status::WorkExhausted | Status::JournalExhausted | Status::NestingExhausted
-            ) =>
-        {
-            Ok(Sweep::default())
-        }
-        Err(err) => Err(err),
-    }
+    super::limited(engine, engine.work.remaining() / 8, run)
+}
+
+pub(super) fn jogs_on_layers(
+    e: &mut Engine,
+    pads: &BTreeMap<u32, Vec<usize>>,
+    fixed: &BTreeSet<u32>,
+    via_nets: &BTreeSet<u32>,
+    near: &dyn Fn(&Engine, &Track) -> Result<bool, Failure>,
+) -> Result<bool, Failure> {
+    Ok(steps::shorten(e, pads, fixed, via_nets, steps::Placement::Landings(near))?.changed)
 }
 
 fn sweep(
@@ -131,8 +120,7 @@ fn sweep(
             pads,
             fixed,
             via_nets,
-            edges,
-            steps::Placement::Centered,
+            steps::Placement::Centered(edges),
         )?
     } else {
         Sweep::default()

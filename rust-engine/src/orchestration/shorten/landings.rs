@@ -3,9 +3,13 @@
 use crate::{
     corners, geometry,
     model::{Failure, Point, Status, Track, Via},
+    spatial::{CopperAabb, StaticSpatialIndex, SweptAabb},
     Engine, TransactionError,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
+};
 
 struct Contact {
     lo: Point,
@@ -13,10 +17,24 @@ struct Contact {
     clearance: i64,
 }
 
+impl Contact {
+    fn near(&self, t: &Track) -> bool {
+        geometry::segment_near_rect(
+            t.start,
+            t.end,
+            self.lo,
+            self.hi,
+            2 * i128::from(self.clearance) + i128::from(t.width_nm),
+            true,
+        )
+    }
+}
+
 #[derive(Default)]
 struct Landings {
     contacts: BTreeMap<String, Vec<Contact>>,
     short: BTreeMap<u32, usize>,
+    index: BTreeMap<String, (i64, StaticSpatialIndex<usize>)>,
 }
 
 fn short(t: &Track) -> bool {
@@ -88,6 +106,32 @@ impl Landings {
         Ok(guard)
     }
 
+    // Repeated queries on candidate shoulders can inspect the same
+    // contacts hundreds of times. Index the original envelopes only for
+    // the optional pass, once all ordinary landing checks have finished.
+    fn index(&mut self, e: &Engine) -> Result<(), Failure> {
+        let mut total = 0usize;
+        for (layer, contacts) in &self.contacts {
+            let n = contacts.len() as u64;
+            total = total.saturating_add(contacts.len());
+            e.work.search_storage(total.saturating_mul(5))?;
+            e.work.charge_each(n * (3 + u64::from(n.max(1).ilog2())))?;
+            let mut gap = 0;
+            let mut items = Vec::with_capacity(contacts.len());
+            for (i, c) in contacts.iter().enumerate() {
+                gap = gap.max(c.clearance);
+                let id = u32::try_from(i).map_err(|_| {
+                    e.work
+                        .failure(Status::AdmissionExceeded, "too many plane contacts")
+                })?;
+                items.push((id, 0, CopperAabb::from_bounds((c.lo, c.hi)), i));
+            }
+            self.index
+                .insert(layer.clone(), (gap, StaticSpatialIndex::new(items)));
+        }
+        Ok(())
+    }
+
     // Preserve the local zone clearance and room for one minimum strip
     // of fill. Use doubled distances for odd signal widths. The observed
     // fills remain the authority for every connection.
@@ -95,17 +139,21 @@ impl Landings {
         let Some(contacts) = self.contacts.get(&t.layer) else {
             return Ok(false);
         };
+        if let Some((gap, index)) = self.index.get(&t.layer) {
+            let query = SweptAabb::swept(t.start, t.end, t.width_nm, *gap);
+            return Ok(index
+                .visit_matching(query, None, &e.work, |_, &i| {
+                    e.work.charge_each(1)?;
+                    Ok(if contacts[i].near(t) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    })
+                })?
+                .is_break());
+        }
         e.work.charge_each(contacts.len() as u64)?;
-        Ok(contacts.iter().any(|contact| {
-            geometry::segment_near_rect(
-                t.start,
-                t.end,
-                contact.lo,
-                contact.hi,
-                2 * i128::from(contact.clearance) + i128::from(t.width_nm),
-                true,
-            )
-        }))
+        Ok(contacts.iter().any(|c| c.near(t)))
     }
 
     fn affected(
@@ -139,7 +187,7 @@ impl Landings {
 
 pub(super) fn tighten(
     e: &mut Engine,
-    mut fixed: BTreeSet<u32>,
+    fixed: BTreeSet<u32>,
     original: &BTreeMap<String, &Track>,
     vias: &[Via],
 ) -> Result<Vec<Via>, Failure> {
@@ -154,21 +202,24 @@ pub(super) fn tighten(
         .zip(vias)
         .map(|(v, old)| (v.id.clone(), old))
         .collect();
-    let guard = Landings::load(e, original.len())?;
+    let mut guard = Landings::load(e, original.len())?;
+    let mut retry = BTreeSet::new();
     // Roll back the whole pass so that dependent shortcuts cannot be
     // retained alongside copper that would have blocked them. Try once
     // more with affected nets fixed and charge both attempts.
     for _ in 0..2 {
         let result = e.transaction(|tx| {
             let e = &mut *tx.engine;
-            e.work.charge_each(fixed.len() as u64)?;
-            corners::trim_on_layers(e, fixed.clone())?;
+            e.work.charge_each((fixed.len() + retry.len()) as u64)?;
+            let mut held = fixed.clone();
+            held.extend(retry.iter().copied());
+            corners::trim_on_layers(e, held)?;
             let blocked = guard.affected(e, original)?;
             if !blocked.is_empty() {
                 e.work.charge_each(
                     blocked.len() as u64 * (u64::from(original.len().max(1).ilog2()) + 2),
                 )?;
-                fixed.extend(blocked);
+                retry = blocked;
                 return Err(Failure::new(
                     Status::Unroutable,
                     "shorter joins crowded a landing or added short segments",
@@ -181,6 +232,30 @@ pub(super) fn tighten(
             Err(TransactionError::Operation(f)) if f.status == Status::Unroutable => continue,
             Err(other) => return Err(other.into()),
         }
+    }
+    // Reconsider individual jogs even on a net whose full elbow was
+    // rejected above. Keep all original pair and signal protections.
+    // Leave room to restore the accepted track and via identities.
+    let reserve = original.len() as u64 * (2 + u64::from(original.len().max(1).ilog2()))
+        + vias.len() as u64 * cost;
+    let allowance = (e.work.remaining() / 5).min(e.work.remaining().saturating_sub(reserve));
+    let result = corners::limited(e, allowance, |e| {
+        guard.index(e)?;
+        if corners::jogs_on_layers(e, fixed, &|engine, t| guard.near(engine, t))?
+            && !guard.affected(e, original)?.is_empty()
+        {
+            return Err(Failure::new(
+                Status::Unroutable,
+                "jog crowded a landing or added short segments",
+            ));
+        }
+        Ok(())
+    });
+    match result {
+        // Insufficient scratch space or a rejected replacement leaves
+        // the preceding landing pass intact. Propagate control failures.
+        Err(err) if matches!(err.status, Status::Unroutable | Status::AdmissionExceeded) => (),
+        other => other?,
     }
     // Only removals are allowed. Restore the exact identities and
     // properties of every retained via from the validated plan.
@@ -289,5 +364,43 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn indexed_landings_match_linear_checks_at_different_gaps_and_widths() {
+        let (q, plan) = board();
+        let e = Engine::new(q).unwrap();
+        let mut guard = Landings::default();
+        for layer in ["F.Cu", "B.Cu"] {
+            let contacts = guard.contacts.entry(layer.into()).or_default();
+            for i in 0..64 {
+                let x = i % 8 * 14;
+                let y = i / 8 * 14 + if layer == "B.Cu" { 7 } else { 0 };
+                contacts.push(Contact {
+                    lo: [x, y],
+                    hi: [x + i % 5, y + i % 3],
+                    clearance: i % 6,
+                });
+            }
+        }
+        let mut t = plan.added_tracks[0].clone();
+        let mut linear = Vec::new();
+        for layer in ["F.Cu", "B.Cu", "In1.Cu"] {
+            t.layer = layer.into();
+            for width in [1, 2, 3, 6] {
+                t.width_nm = width;
+                for y in -10..=112 {
+                    t.start = [11, y];
+                    for end in [[25, y], [23, y + 12], [25, y - 14], [11, y + 9]] {
+                        t.end = end;
+                        linear.push((t.clone(), guard.near(&e, &t).unwrap()));
+                    }
+                }
+            }
+        }
+        guard.index(&e).unwrap();
+        for (track, expected) in linear {
+            assert_eq!(guard.near(&e, &track).unwrap(), expected, "{track:?}");
+        }
     }
 }

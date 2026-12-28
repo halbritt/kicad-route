@@ -8,10 +8,18 @@ struct Cut {
     exit: Point,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Placement {
-    Centered,
-    Shifted,
+#[derive(Clone, Copy)]
+pub(super) enum Placement<'a> {
+    Centered(&'a Boundaries),
+    Shifted(&'a Boundaries),
+    Landings(&'a dyn Fn(&Engine, &Track) -> Result<bool, Failure>),
+}
+
+struct Pass<'a> {
+    placement: Placement<'a>,
+    stop: u64,
+    opposite: Option<Boundaries>,
+    result: Sweep,
 }
 
 // The closest balanced position can be blocked. Bisect the space
@@ -74,11 +82,22 @@ pub(super) fn shorten(
     pads: &BTreeMap<u32, Vec<usize>>,
     fixed: &BTreeSet<u32>,
     via_nets: &BTreeSet<u32>,
-    faces: &Boundaries,
-    placement: Placement,
+    placement: Placement<'_>,
 ) -> Result<Sweep, Failure> {
-    let mut pass = Sweep::default();
-    let stop = e.work.used() + e.work.remaining() / 4;
+    // On two layers the whole sweep is already inside a limited
+    // transaction. Reserve the final quarter for checking all landings.
+    let left = e.work.remaining();
+    let stop = e.work.used()
+        + match placement {
+            Placement::Landings(_) => left - left.div_ceil(4),
+            _ => left / 4,
+        };
+    let mut pass = Pass {
+        placement,
+        stop,
+        opposite: None,
+        result: Sweep::default(),
+    };
     for (&net, pins) in pads {
         if e.work.used() >= stop {
             break;
@@ -96,19 +115,19 @@ pub(super) fn shorten(
         {
             continue;
         }
-        let Some(edit) = plan(e, net, pins, faces, stop, placement, &mut pass.blocked_jog)? else {
+        let Some(edit) = plan(e, net, pins, &mut pass)? else {
             continue;
         };
         let result = e
             .transaction(|tx| apply(tx.engine, net, edit))
             .map_err(Failure::from);
         match result {
-            Ok(()) => pass.changed = true,
+            Ok(()) => pass.result.changed = true,
             Err(err) if err.status == Status::Unroutable => (),
             Err(err) => return Err(err),
         }
     }
-    Ok(pass)
+    Ok(pass.result)
 }
 
 fn other(ids: &[usize], i: usize) -> Option<usize> {
@@ -123,11 +142,9 @@ fn plan(
     e: &Engine,
     net: u32,
     pins: &[usize],
-    faces: &Boundaries,
-    stop: u64,
-    placement: Placement,
-    blocked: &mut bool,
+    pass: &mut Pass<'_>,
 ) -> Result<Option<Edit>, Failure> {
+    let stop = pass.stop;
     let source = e.copper.net_generated_tracks(net);
     let n = source.len();
     e.work.charge_each(n as u64)?;
@@ -195,16 +212,16 @@ fn plan(
             continue;
         }
         'position: for (index, cut) in options.enumerate() {
-            match (placement, index) {
-                (Placement::Centered, 0) => (),
-                (Placement::Centered, _) => {
+            match (pass.placement, index) {
+                (Placement::Centered(_) | Placement::Landings(_), 0) => (),
+                (Placement::Centered(_), _) => {
                     // Reaching a second position means the center failed
                     // and there is a distinct way to place this diagonal.
-                    *blocked = true;
+                    pass.result.blocked_jog = true;
                     break;
                 }
-                (Placement::Shifted, 0) => continue,
-                (Placement::Shifted, _) => {
+                (Placement::Shifted(_), 0) => continue,
+                (Placement::Shifted(_) | Placement::Landings(_), _) => {
                     if e.work.used() >= stop {
                         break 'step;
                     }
@@ -216,25 +233,37 @@ fn plan(
                 cross: p,
                 exit: y,
             } = cut;
-            if !e.legal_edge_on(net, layer, x, y)?
-                || !e.legal_edge_on(net, layer, a, x)?
-                || !e.legal_edge_on(net, layer, y, d)?
-            {
-                continue;
-            }
             let segment = |start, end| Track {
                 start,
                 end,
                 ..mid.clone()
             };
             let diagonal = segment(x, y);
+            if let Placement::Landings(near) = pass.placement {
+                // Both retained shoulders acquire new track identities.
+                // Check their entire lengths as well as the diagonal.
+                if near(e, &segment(a, x))? || near(e, &diagonal)? || near(e, &segment(y, d))? {
+                    continue;
+                }
+            }
+            if !e.legal_edge_on(net, layer, x, y)?
+                || !e.legal_edge_on(net, layer, a, x)?
+                || !e.legal_edge_on(net, layer, y, d)?
+            {
+                continue;
+            }
             if !crate::corners::parallel::clear(e, layer, [u, v], &diagonal)? {
                 continue;
             }
             // Split the diagonal where it crosses the old center leg.
             // Check each removed corner against its original reference.
-            if !faces.clear(e, layer, [x, b, p, p])? || !faces.clear(e, layer, [p, c, y, y])? {
-                continue;
+            let covered = |faces: &Boundaries| -> Result<bool, Failure> {
+                Ok(faces.clear(e, layer, [x, b, p, p])? && faces.clear(e, layer, [p, c, y, y])?)
+            };
+            if let Placement::Centered(edges) | Placement::Shifted(edges) = pass.placement {
+                if !covered(edges)? {
+                    continue;
+                }
             }
             // The unchanged portions extend to the original ends in their
             // original directions. The whole removed region and its replacement
@@ -266,6 +295,17 @@ fn plan(
                     if item.native_contact(Copper::Track(leg), &e.layer_names, &e.work)? {
                         continue 'position;
                     }
+                }
+            }
+            if matches!(pass.placement, Placement::Landings(_)) {
+                // No other pass needs the opposite-face boundaries on a
+                // two-layer board. Build them only after ruling out taps.
+                let edges = match &pass.opposite {
+                    Some(edges) => edges,
+                    None => pass.opposite.insert(Boundaries::build(e)?),
+                };
+                if !covered(edges)? {
+                    continue;
                 }
             }
             for (idx, start, end) in [(i, a, x), (j, x, y), (k, y, d)] {

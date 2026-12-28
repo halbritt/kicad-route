@@ -902,8 +902,7 @@ fn diagonal_jog_checks_taps_terminals_and_clearance() {
                 &BTreeMap::from([(1, vec![0, 1, 2])]),
                 &fixed,
                 &BTreeSet::new(),
-                &edges,
-                steps::Placement::Centered,
+                steps::Placement::Centered(&edges),
             )?;
             assert!(e.work_used() > cost);
             let after = tracks(e);
@@ -965,17 +964,16 @@ fn diagonal_jog_can_shift_away_from_an_obstacle_with_both_approaches_intact() {
             let pads = BTreeMap::from([(1, vec![0, 1, 2])]);
             let fixed = BTreeSet::new();
             let vias = BTreeSet::new();
-            let run = |e: &mut Engine, placement| {
-                steps::shorten(e, &pads, &fixed, &vias, &edges, placement)
-            };
-            let first = run(e, steps::Placement::Centered)?;
+            let run =
+                |e: &mut Engine, placement| steps::shorten(e, &pads, &fixed, &vias, placement);
+            let first = run(e, steps::Placement::Centered(&edges))?;
             assert!(!first.changed && first.blocked_jog);
             assert_eq!(before, tracks(e));
             if guard == "clear" {
                 let start = e.work_used();
                 let limit = e.limits().max_work;
                 let exhausted = optional(e, |e| {
-                    let step = run(e, steps::Placement::Shifted)?;
+                    let step = run(e, steps::Placement::Shifted(&edges))?;
                     assert!(step.changed);
                     e.work.charge(e.work.remaining() + 1)?;
                     Ok(step)
@@ -985,7 +983,7 @@ fn diagonal_jog_can_shift_away_from_an_obstacle_with_both_approaches_intact() {
                 assert_eq!(e.limits().max_work, limit);
                 assert!(e.work_used() > start && e.work_used() <= start + (limit - start) / 8);
                 let cancel = optional(e, |e| {
-                    assert!(run(e, steps::Placement::Shifted)?.changed);
+                    assert!(run(e, steps::Placement::Shifted(&edges))?.changed);
                     Err(Failure::new(
                         Status::Cancelled,
                         "cancel after moving the diagonal",
@@ -995,7 +993,7 @@ fn diagonal_jog_can_shift_away_from_an_obstacle_with_both_approaches_intact() {
                 assert_eq!(tracks(e), before);
                 assert_eq!(e.limits().max_work, limit);
             }
-            let changed = optional(e, |e| run(e, steps::Placement::Shifted))?.changed;
+            let changed = optional(e, |e| run(e, steps::Placement::Shifted(&edges)))?.changed;
             let after = tracks(e);
             if guard != "clear" {
                 assert!(!changed);

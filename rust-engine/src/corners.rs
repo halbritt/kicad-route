@@ -1,7 +1,7 @@
 //! Shorten unbranched planar signal paths once neighboring copper is fixed.
 use crate::{
     geometry,
-    model::{Failure, Point},
+    model::{Failure, Point, Status, Track},
     search::PathEdge,
     Engine,
 };
@@ -47,14 +47,20 @@ pub(crate) fn after_refill(engine: &mut Engine, fixed: BTreeSet<u32>) -> Result<
     adjust(engine, fixed, Stage::AfterRefill)
 }
 
-fn adjust(engine: &mut Engine, mut fixed: BTreeSet<u32>, stage: Stage) -> Result<(), Failure> {
+struct Signals {
+    pads: BTreeMap<u32, Vec<usize>>,
+    fixed: BTreeSet<u32>,
+    via_nets: BTreeSet<u32>,
+}
+
+fn signals(engine: &Engine, mut fixed: BTreeSet<u32>) -> Result<Option<Signals>, Failure> {
     // Keep the declared geometry of grouped, impedance-controlled and matched nets.
     if !engine.copper.has_generated_tracks()
         || engine.input.routing_options.as_ref().is_some_and(|o| {
             o.bus.is_some() || !o.length_match_groups.is_empty() || !o.ac_couple_chains.is_empty()
         })
     {
-        return Ok(());
+        return Ok(None);
     }
     engine
         .work
@@ -90,6 +96,22 @@ fn adjust(engine: &mut Engine, mut fixed: BTreeSet<u32>, stage: Stage) -> Result
         )?;
         via_nets.insert(v.net);
     }
+    Ok(Some(Signals {
+        pads,
+        fixed,
+        via_nets,
+    }))
+}
+
+fn adjust(engine: &mut Engine, fixed: BTreeSet<u32>, stage: Stage) -> Result<(), Failure> {
+    let Some(Signals {
+        pads,
+        fixed,
+        via_nets,
+    }) = signals(engine, fixed)?
+    else {
+        return Ok(());
+    };
     if stage == Stage::AfterRefill {
         return junctions::shorten(engine, &pads, &fixed, &via_nets, stage);
     }
@@ -153,6 +175,53 @@ fn adjust(engine: &mut Engine, mut fixed: BTreeSet<u32>, stage: Stage) -> Result
         plated::shorten(engine, &pads, &fixed, &via_nets)?;
     }
     detours::shorten(engine, &pads, &fixed, &via_nets)
+}
+
+pub(crate) fn jogs_on_layers(
+    e: &mut Engine,
+    fixed: BTreeSet<u32>,
+    near: &dyn Fn(&Engine, &Track) -> Result<bool, Failure>,
+) -> Result<bool, Failure> {
+    let Some(Signals {
+        pads,
+        fixed,
+        via_nets,
+    }) = signals(e, fixed)?
+    else {
+        return Ok(false);
+    };
+    junctions::jogs_on_layers(e, &pads, &fixed, &via_nets, near)
+}
+
+// An optional sweep may run out of its share of work or journal space.
+// Keep its charges and preserve every edit made before the sweep.
+pub(crate) fn limited<T: Default>(
+    engine: &mut Engine,
+    allowance: u64,
+    run: impl FnOnce(&mut Engine) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let limit = engine.limits().max_work;
+    let allowance = allowance.min(engine.work.remaining());
+    if allowance == 0 {
+        return Ok(T::default());
+    }
+    engine.work.set_max_work(engine.work.used() + allowance);
+    let result = engine.transaction(|tx| run(tx.engine));
+    engine.work.set_max_work(limit);
+    match result.map_err(Failure::from) {
+        Ok(pass) => Ok(pass),
+        // Only this transaction has rolled back. It needs an extra
+        // frame and journal space. Always propagate cancellation.
+        Err(err)
+            if matches!(
+                err.status,
+                Status::WorkExhausted | Status::JournalExhausted | Status::NestingExhausted
+            ) =>
+        {
+            Ok(T::default())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn clipped_path(

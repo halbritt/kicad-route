@@ -374,6 +374,89 @@ mod tests {
     }
 
     #[test]
+    fn two_layer_jog_keeps_taps_landings_and_opposite_fill_crossings() {
+        for case in ["clear", "shift", "return", "thermal", "tap", "pair"] {
+            let (mut q, first) = board();
+            q.layers = vec!["F.Cu".into(), "B.Cu".into()];
+            let z = &mut q.zones[0];
+            z.layers.clone_from(&q.layers);
+            for (layer, face) in q.layers.iter().zip(&mut z.layer_fills) {
+                face.layer.clone_from(layer);
+                face.polygons[0].outer = vec![[65, 65], [75, 65], [75, 75], [65, 75]];
+            }
+            // The old path crosses a small island twice around the first bend.
+            if case == "return" {
+                z.layer_fills[1].polygons[0].outer = vec![[48, 8], [52, 8], [52, 12], [48, 12]];
+            }
+            // Taps on both shoulders prevent either full elbow from moving.
+            q.pads[1].at = [17, 10];
+            let mut tap = q.pads[1].clone();
+            tap.at = [75, 50];
+            tap.id = "10000000-0000-4000-8000-000000000004".into();
+            q.pads.push(tap);
+            if matches!(case, "thermal" | "tap" | "shift") {
+                let mut p = q.pads[1].clone();
+                p.id = "10000000-0000-4000-8000-000000000005".into();
+                p.net = 2;
+                match case {
+                    "tap" => {
+                        p.net = 1;
+                        p.at = [50, 30];
+                    }
+                    // A legal approach beside the pad still occupies its relief.
+                    "thermal" => {
+                        p.at = [15, 17];
+                        p.thermal_gap_nm = Some(5);
+                    }
+                    _ => p.at = [40, 20],
+                }
+                q.pads.push(p);
+            }
+            if case == "pair" {
+                q.nets[0].name = "CLKP".into();
+                q.nets.push(crate::model::Net {
+                    id: 3,
+                    name: "CLKN".into(),
+                });
+            }
+            let mut plan = first.clone();
+            let trial = propose(&q, &measured(&q), &mut plan, limit()).unwrap();
+            assert_eq!(plan.added_tracks, first.added_tracks);
+            assert!(plan.work_used > first.work_used && plan.work_used <= q.limits.max_work);
+            if !matches!(case, "clear" | "shift") {
+                assert!(trial.is_none(), "{case}");
+                continue;
+            }
+            let trial = trial.unwrap_or_else(|| panic!("missing legal jog {case}"));
+            assert_eq!(trial.added_tracks.len(), 3);
+            assert_eq!(trial.expanded_states, first.expanded_states);
+            assert_eq!(trial.added_vias, first.added_vias);
+            let diagonal = trial
+                .added_tracks
+                .iter()
+                .find(|t| t.start[1] != t.end[1] && t.start[0] != t.end[0])
+                .unwrap();
+            let [x, y] = diagonal.start;
+            assert_eq!(y, 10);
+            assert_eq!(diagonal.end, [x + 40, 50]);
+            assert_eq!(x == 30, case == "clear");
+            assert!(x > 20 && x + 40 < 72);
+            if case == "clear" {
+                // A tighter global limit leaves a smaller share for this
+                // sweep. Its failure must not consume the publication reserve.
+                q.limits.max_work = plan.work_used;
+                let mut limited = first.clone();
+                let skipped = propose(&q, &measured(&q), &mut limited, limit()).unwrap();
+                assert!(skipped.is_none());
+                assert_eq!(limited.added_tracks, first.added_tracks);
+                assert!(
+                    limited.work_used > first.work_used && limited.work_used <= q.limits.max_work
+                );
+            }
+        }
+    }
+
+    #[test]
     fn measured_shortcuts_keep_complementary_signals_fixed() {
         let (mut q, first) = board();
         q.layers = vec!["F.Cu".into(), "B.Cu".into()];

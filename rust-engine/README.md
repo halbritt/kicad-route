@@ -53,6 +53,16 @@ way. Each distinct position has to pass the same checks. The final pass
 uses at most one eighth of the remaining work. Running out of work in
 that pass leaves the earlier edits in place.
 
+On a two-layer board with a measured plane on both faces, the router
+finishes the ordinary landing checks before trying these jogs. It tests
+the middle and offset crossings together in one pass. The diagonal and
+both remaining approaches must clear the plane pad reliefs and leave
+room for fill at plane connections. The router also checks the crossings
+of the measured pour on the opposite face. It rechecks the full set of
+landings and short segments before accepting any jogs. This pass can
+spend up to one fifth of the remaining work. The candidate still needs
+a new KiCad refill and DRC before publication.
+
 Two bends can share a segment, so a first cut can leave a second
 opportunity. After a successful multilayer edit the router checks the
 updated joins once more against the same inner plane boundaries. This
