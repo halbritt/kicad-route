@@ -326,3 +326,59 @@ fn a_partial_branch_on_an_unscheduled_net_can_wait_for_its_turn() {
         })
         .unwrap();
 }
+
+#[test]
+fn saturated_mixed_frontier_yields_only_when_recovery_can_preempt_the_trial() {
+    let mut input = tests::test_input();
+    input.layers = vec!["F.Cu".into(), "B.Cu".into()];
+    input.rules.same_net_hole_clearance_nm = 0;
+    for pad in &mut input.pads {
+        pad.layers = vec!["F.Cu".into()];
+    }
+    let mut engine = Engine::new(input).unwrap();
+    let mut frontier = BlockedFrontier::new();
+    for i in 0..MAX_STATIC_FRONTIER_PROBES as i64 {
+        frontier.push_edge_classified(0, [i, 0], [i + 1, 0], false);
+        frontier.push_edge_classified(0, [i, 1], [i + 1, 1], true);
+    }
+    let mut on_limit = |_: &Engine, _: &BlockedFrontier| panic!("trial limit not reached");
+    let mut trial = TrialBudget::with_trial(100, 200, &mut on_limit);
+    trial.retain_completed_branches = true;
+    engine.recovery_budget = Some((100, 2000));
+    let check = |budget: &mut TrialBudget, engine: &Engine, f: &BlockedFrontier, incumbent| {
+        budget.check_interlayer_exchange(engine, 40, Some(f), incumbent, || panic!("no exchange"))
+    };
+    // Neither a full list nor a truncated fixed list on its own suffices.
+    check(&mut trial, &engine, &frontier, None).unwrap();
+    frontier.push_edge_classified(0, [-1, 0], [0, 0], false);
+    assert!(frontier.is_truncated());
+    check(&mut trial, &engine, &frontier, None).unwrap();
+    frontier.push_edge_classified(0, [-1, 1], [0, 1], true);
+    check(&mut trial, &engine, &frontier, Some(1)).unwrap();
+    trial.retain_completed_branches = false;
+    check(&mut trial, &engine, &frontier, None).unwrap();
+    trial.retain_completed_branches = true;
+    for reserved in [None, Some((40, 2000)), Some((101, 2000))] {
+        engine.recovery_budget = reserved;
+        check(&mut trial, &engine, &frontier, None).unwrap();
+    }
+    engine.recovery_budget = Some((100, 2000));
+    let mut fixed = TrialBudget::fixed(100);
+    fixed.retain_completed_branches = true;
+    check(&mut fixed, &engine, &frontier, None).unwrap();
+    assert!(!engine.recovery_due.get());
+    let before = engine.work.used();
+    let error = check(&mut trial, &engine, &frontier, None).unwrap_err();
+    assert_eq!(error.status, Status::WorkExhausted);
+    assert!(engine.recovery_due.replace(false));
+    assert_eq!(engine.work.used(), before);
+    assert!(!trial.aborted);
+
+    // With both lists saturated, there is no comparable count of blockers.
+    for i in MAX_STATIC_FRONTIER_PROBES as i64..MAX_FRONTIER_PROBES as i64 {
+        frontier.push_edge_classified(0, [i, 1], [i + 1, 1], true);
+    }
+    assert_eq!(frontier.probes().len(), MAX_FRONTIER_PROBES);
+    check(&mut trial, &engine, &frontier, None).unwrap();
+    assert!(!engine.recovery_due.get());
+}

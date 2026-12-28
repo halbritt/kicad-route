@@ -468,6 +468,15 @@ tolerance and accepts `--meander-amplitude`. AC chains use
 `--ac-meander-amplitude`. The router rejects a pair tolerance or amplitude
 when the request has no matching operation that uses it.
 
+### Recovery on a congested two-layer board
+
+During the first search, the router can switch to recovery early when
+fixed obstacles overflow their sample and generated copper blocks even
+more probes. The generated sample must still have room. This applies
+only when the search can keep finished branches, has no complete path
+yet, and would reach the recovery limit before or at its blocker trial.
+Recovery uses the remaining work and expansion budgets.
+
 ### Two-layer through-hole routing
 
 On boards with drilled terminals on every active net, the

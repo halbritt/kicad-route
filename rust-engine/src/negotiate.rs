@@ -730,6 +730,32 @@ impl<'a> TrialBudget<'a> {
         occupied: impl FnOnce() -> usize,
     ) -> Result<(), Failure> {
         if incumbent.is_none() && expanded < self.current_limit {
+            // The ordinary blocker trial cannot fire before recovery in
+            // this case. When fixed obstacles overflow the frontier and
+            // generated copper dominates it, switch search while there is
+            // still room to sample alternative connections. Only the first
+            // branch-retaining attempt can request this handoff.
+            if self.retain_completed_branches
+                && self.on_trial_limit.is_some()
+                && engine.layer_count() == 2
+                && engine
+                    .recovery_budget
+                    .is_some_and(|(limit, _)| expanded < limit && limit <= self.current_limit)
+                && frontier.is_some_and(|f| {
+                    f.is_truncated()
+                        && f.static_probes.len() == MAX_STATIC_FRONTIER_PROBES
+                        && f.probes.len() < MAX_FRONTIER_PROBES
+                        && f.probes.len() > f.static_probes.len()
+                })
+            {
+                // Use the initial pass's internal recovery signal. The
+                // second pass inherits the same work and expansion counters.
+                engine.recovery_due.set(true);
+                return Err(Failure::new(
+                    Status::WorkExhausted,
+                    "initial search yielded to recovery on a saturated mixed frontier",
+                ));
+            }
             if let (Some(check), Some(f)) = (&mut self.crossing, frontier) {
                 if check.ready(engine, f, expanded, occupied)? {
                     self.aborted = true;
