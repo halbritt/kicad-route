@@ -318,6 +318,30 @@ options match. Reference runs use the board rules and stock defaults. Refresh
 references explicitly for a new upstream revision. They remain separate from
 the incumbent comparison used for promotions.
 
+### Check zone definitions and rule areas
+
+A stock result can close every connection by adding copper planes. The stock
+grade alone cannot establish that the original zone definitions survived.
+Run this independent check on the original and routed copies with the same
+project files and KiCad installation.
+
+```sh
+/usr/bin/python3 -B -m lab.zone_preservation "$original" "$routed" > zones.json
+```
+
+The report uses the production validator's copper zone definitions and
+board and footprint rule areas. It records both board hashes, KiCad version,
+counts and complete added and removed definitions. A modified definition
+appears once on each side. Duplicate definitions keep their multiplicity.
+Regenerated fill state and derived teardrops do not change the comparison.
+
+Exit 0 means the definitions match. Exit 1 records differences. Exit 2
+means the comparison could not be established, including incomplete rule
+area extraction. Keep detailed holdout reports private. Report this check
+alongside the frozen scores without changing campaign state. Continue to
+verify existing copper, artwork, placement, net identity and connectivity,
+including native refill and DRC against the original rules.
+
 ### Audit copper artwork separately
 
 A route can pass DRC after a writer moves copper text to silkscreen. Run this
