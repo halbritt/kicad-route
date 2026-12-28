@@ -46,6 +46,43 @@ fn slab(active: &mut [Edge], py: i128, scratch: &mut Vec<Rational>) -> Vec<Inter
     subtract_holes(rings.next().unwrap(), rings)
 }
 
+fn sweep_events(
+    polygons: [(&[Point], &[Vec<Point>]); 2],
+    first: i64,
+    last: i64,
+) -> (Vec<i64>, Vec<Edge>) {
+    let mut rows = Vec::new();
+    let mut edges = Vec::new();
+    for (polygon, (outer, holes)) in polygons.into_iter().enumerate() {
+        for (ring, points) in std::iter::once(outer)
+            .chain(holes.iter().map(Vec::as_slice))
+            .enumerate()
+        {
+            // Keep a vertex event when either incident edge survives.
+            // Always keep the first vertex for the closing edge.
+            let mut previous = true;
+            for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                let (low, high) = if a[1] <= b[1] { (a, b) } else { (b, a) };
+                let keep = high[1] >= first && low[1] <= last;
+                if previous || keep {
+                    rows.push(a[1]);
+                }
+                previous = keep;
+                if !keep {
+                    continue;
+                }
+                edges.push(Edge {
+                    low,
+                    high,
+                    polygon,
+                    ring,
+                });
+            }
+        }
+    }
+    (rows, edges)
+}
+
 pub fn filled_polygons_overlap(
     outer_a: &[Point],
     holes_a: &[Vec<Point>],
@@ -59,28 +96,22 @@ pub fn filled_polygons_overlap(
     if bottom >= top || ahi[0] <= blo[0] || bhi[0] <= alo[0] {
         return false;
     }
-    let mut rows = Vec::new();
-    let mut edges = Vec::new();
-    for (polygon, (outer, holes)) in [(outer_a, holes_a), (outer_b, holes_b)]
-        .into_iter()
-        .enumerate()
-    {
-        for (ring, points) in std::iter::once(outer)
-            .chain(holes.iter().map(Vec::as_slice))
-            .enumerate()
-        {
-            for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
-                rows.push(a[1]);
-                let (low, high) = if a[1] <= b[1] { (a, b) } else { (b, a) };
-                edges.push(Edge {
-                    low,
-                    high,
-                    polygon,
-                    ring,
-                });
-            }
-        }
-    }
+    // Crossings require both edges at the same ordinate. Include hole
+    // extents too, so pruning does not assume valid nesting. Keep the
+    // original endpoints for exact orientations and slab interpolation.
+    let extent = |lo: Point, hi: Point, holes: &[Vec<Point>]| {
+        holes
+            .iter()
+            .flatten()
+            .fold((lo[1], hi[1]), |(a, b), p| (a.min(p[1]), b.max(p[1])))
+    };
+    let (a0, a1) = extent(alo, ahi, holes_a);
+    let (b0, b1) = extent(blo, bhi, holes_b);
+    let (mut rows, mut edges) = sweep_events(
+        [(outer_a, holes_a), (outer_b, holes_b)],
+        a0.max(b0),
+        a1.min(b1),
+    );
     rows.sort_unstable();
     rows.dedup();
     edges.sort_unstable_by_key(|edge| edge.low[1]);
@@ -116,4 +147,60 @@ pub fn filled_polygons_overlap(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::exhaustive_overlap;
+
+    #[test]
+    fn sweep_keeps_both_endpoints_of_spanning_edges_and_boundary_contacts() {
+        let mut strip = vec![[-3, -40], [3, -40], [3, 40], [-3, 40]];
+        strip.extend((-39..40).rev().map(|y| [-3, y]));
+        let probe = [[0, -1], [5, -1], [5, 1], [0, 1]];
+        for polygons in [
+            (strip.as_slice(), probe.as_slice()),
+            (probe.as_slice(), strip.as_slice()),
+        ] {
+            let (a, b) = polygons;
+            let (rows, edges) = sweep_events([(a, &[]), (b, &[])], -1, 1);
+            // Four probe edges, four short edges touching [-1, 1],
+            // and one edge that spans the band without a vertex in it.
+            assert_eq!(edges.len(), 9);
+            for edge in edges {
+                assert!(rows.contains(&edge.low[1]));
+                assert!(rows.contains(&edge.high[1]));
+            }
+            assert!(filled_polygons_overlap(a, &[], b, &[]));
+        }
+    }
+
+    #[test]
+    fn sweep_matches_full_scan_across_holes_and_horizontal_edges() {
+        let frame = [[-15, -100], [15, -100], [15, 100], [-15, 100]];
+        let cuts = [
+            vec![[-12, -90], [-2, -90], [-2, 90], [-12, 90]],
+            vec![[2, -5], [7, -85], [13, -5], [9, 70]],
+        ];
+        for y in [-101, -100, -92, -90, -86, -6, -5, 0, 68, 89, 90, 98, 100] {
+            for x in -19..=16 {
+                for mut probe in [
+                    [[x, y], [x + 3, y], [x + 3, y + 2], [x, y + 2]],
+                    [[x, y], [x + 3, y - 2], [x + 5, y + 1], [x + 1, y + 1]],
+                ] {
+                    let expected = exhaustive_overlap(&frame, &cuts, &probe, &[]);
+                    assert_eq!(
+                        filled_polygons_overlap(&frame, &cuts, &probe, &[]),
+                        expected
+                    );
+                    probe.reverse();
+                    assert_eq!(
+                        filled_polygons_overlap(&probe, &[], &frame, &cuts),
+                        expected
+                    );
+                }
+            }
+        }
+    }
 }
