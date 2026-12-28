@@ -10,6 +10,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod late;
 mod steps;
 
 #[derive(Default)]
@@ -38,6 +39,12 @@ pub(super) fn shorten(
     // Partial cuts are optional. Stop probing while most work is
     // still available for subsequent cleanup and verification.
     let boundaries = deferred.then(|| Boundaries::build(engine)).transpose()?;
+    let before = if deferred {
+        late::original_counts(engine, pads, fixed, via_nets)?
+    } else {
+        Vec::new()
+    };
+    let original_count = engine.copper.generated_item_count();
     let pass = sweep(engine, pads, fixed, via_nets, boundaries.as_ref())?;
     if let Some(edges) = &boundaries {
         let mut blocked = pass.blocked_jog;
@@ -67,6 +74,9 @@ pub(super) fn shorten(
                 None,
             )?;
         }
+        // Try partial cuts last so they cannot consume a leg needed
+        // by a full shortcut, a diagonal jog or a U-turn.
+        late::finish(engine, pads, edges, before, original_count)?;
     }
     Ok(())
 }
@@ -345,6 +355,17 @@ struct Corner {
 }
 
 impl Corner {
+    fn new(indices: [usize; 2], layer: usize, [a, b, c]: [Point; 3], width: i64) -> Option<Self> {
+        let span = |p: Point| (p[0] - b[0]).abs().max((p[1] - b[1]).abs());
+        let room = span(a).min(span(c)) - width;
+        (room >= width).then_some(Self {
+            indices,
+            layer,
+            at: b,
+            room,
+        })
+    }
+
     fn bevel(
         self,
         e: &Engine,
@@ -352,6 +373,7 @@ impl Corner {
         vias: &[&crate::model::Via],
         pins: &[usize],
         stop: u64,
+        references: Option<&Boundaries>,
     ) -> Result<Option<Edit>, Failure> {
         let [i, j] = self.indices;
         let (u, v) = (tracks[i], tracks[j]);
@@ -413,6 +435,19 @@ impl Corner {
                                 break 'contacts;
                             }
                         }
+                    }
+                }
+                if let Some(edges) = references {
+                    // Only the chord adds copper. Compare both old trims
+                    // against it, omitting the two retained approaches.
+                    if clear {
+                        e.work.charge_each(8 + 3 * tracks.len() as u64)?;
+                        let link = &changed[2];
+                        clear = !tracks
+                            .iter()
+                            .any(|t| t.layer != u.layer && overlaid(link, t))
+                            && super::parallel::clear(e, self.layer, [u, v], link)?
+                            && edges.clear(e, self.layer, [x, b, y, y])?;
                     }
                 }
                 if clear
@@ -529,6 +564,19 @@ fn join_straight(
     Ok(())
 }
 
+fn incidence(engine: &Engine, source: &[&Track]) -> BTreeMap<(usize, Point), Vec<usize>> {
+    let mut touches = BTreeMap::<(usize, Point), Vec<usize>>::new();
+    for (i, t) in source.iter().enumerate() {
+        let layer = engine
+            .layer_index(&t.layer)
+            .expect("generated copper on board");
+        for p in [t.start, t.end] {
+            touches.entry((layer, p)).or_default().push(i);
+        }
+    }
+    touches
+}
+
 fn plan(
     engine: &Engine,
     net: u32,
@@ -563,17 +611,8 @@ fn plan(
     engine
         .work
         .charge_each((vias.len() + pins.len()) as u64 + n as u64 * (4 + 2 * n.ilog2() as u64))?;
-    let mut touches = BTreeMap::<(usize, Point), Vec<usize>>::new();
-    let mut proposed = Vec::with_capacity(n);
-    for (i, t) in source.iter().enumerate() {
-        let layer = engine
-            .layer_index(&t.layer)
-            .expect("generated copper on board");
-        for p in [t.start, t.end] {
-            touches.entry((layer, p)).or_default().push(i);
-        }
-        proposed.push(Some((*t).clone()));
-    }
+    let touches = incidence(engine, &source);
+    let mut proposed: Vec<_> = source.iter().map(|&t| Some(t.clone())).collect();
     let mut candidate = None;
     let mut used = vec![false; n];
     let mut old = Vec::new();
@@ -709,8 +748,7 @@ fn plan(
             used[j] = true;
             break;
         }
-        // After refill, replace two pieces by at most two. A partial bevel
-        // would add a third piece and require another opposite-face check.
+        // Only the later, separate pass can add a segment after refill.
         if !deferred
             && !used[i]
             && old.is_empty()
@@ -719,21 +757,19 @@ fn plan(
             && dot(a, b, c) == 0
         {
             engine.work.charge_each(4)?;
-            let span = |p: Point| (p[0] - b[0]).abs().max((p[1] - b[1]).abs());
-            let room = span(a).min(span(c)) - u.width_nm;
-            if room >= u.width_nm && candidate.as_ref().is_none_or(|v: &Corner| room > v.room) {
-                candidate = Some(Corner {
-                    indices: [i, j],
-                    layer,
-                    at: b,
-                    room,
-                });
+            if let Some(next) = Corner::new([i, j], layer, [a, b, c], u.width_nm) {
+                if candidate
+                    .as_ref()
+                    .is_none_or(|v: &Corner| next.room > v.room)
+                {
+                    candidate = Some(next);
+                }
             }
         }
     }
     if old.is_empty() {
         if let Some(corner) = candidate {
-            return corner.bevel(engine, &source, &vias, pins, stop);
+            return corner.bevel(engine, &source, &vias, pins, stop, None);
         }
         return Ok(None);
     }

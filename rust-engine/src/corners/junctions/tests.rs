@@ -1146,3 +1146,147 @@ fn return_leg_never_displaces_a_diagonal_on_a_shared_arm() {
             .unwrap();
     }
 }
+
+fn blocked_stack(spare: bool, crossing: bool) -> Engine {
+    let mut board = blocked_front();
+    let stack = interlayer_input();
+    board.layers = stack.layers;
+    board.zones = stack.zones;
+    if crossing {
+        // Both old legs run outside this reference island. Any bevel
+        // intersects it or touches its upper right corner.
+        board.zones[0].layer_fills[0].polygons[0].outer =
+            vec![[5, 11], [49, 11], [49, 95], [5, 95]];
+    }
+    let end = [45, 85];
+    board.pads[2].at = end;
+    let mut e = Engine::new(board).unwrap();
+    e.operation(|tx| {
+        let e = &mut *tx.engine;
+        route(e)?;
+        e.copper.insert_via(
+            Via {
+                id: String::new(),
+                locked: false,
+                net: 1,
+                at: D,
+                diameter_nm: 6,
+                drill_nm: 2,
+                start_layer: "F.Cu".into(),
+                end_layer: "B.Cu".into(),
+                kind: ViaKind::Through,
+            },
+            &e.work,
+        )?;
+        let back = |start, end| PathEdge::Track {
+            start,
+            end,
+            layer: 3,
+        };
+        let legs = if spare {
+            vec![back(D, RETURN_PAD), back(RETURN_PAD, end)]
+        } else {
+            vec![back(D, end)]
+        };
+        e.insert_edges(1, legs)?;
+        assert_eq!(e.components(1)?.len(), 1);
+        Ok(())
+    })
+    .unwrap();
+    e
+}
+
+#[test]
+fn late_bevel_uses_a_segment_freed_on_the_same_net() {
+    for (spare, crossing) in [(false, false), (true, true), (true, false)] {
+        let mut e = blocked_stack(spare, crossing);
+        e.operation(|tx| {
+            let e = &mut *tx.engine;
+            let before = tracks(e);
+            let via = e.copper.generated_vias().next().unwrap().clone();
+            super::super::after_refill(e, BTreeSet::new())?;
+            let after = tracks(e);
+            let bevel = spare && !crossing;
+            let line = |a, b| after.iter().any(|t| far(t, a) == Some(b));
+            assert_eq!(after.len(), 4 + usize::from(bevel));
+            assert!(after.len() <= before.len());
+            assert!(line(D, [45, 85]) && line(C, D));
+            assert_eq!(line(A, B), !bevel);
+            assert_eq!(line(B, C), !bevel);
+            if bevel {
+                // The full diagonal is blocked by the pad at (30,30).
+                assert!(line(A, [31, 10]) && line([31, 10], [50, 29]) && line([50, 29], C));
+            }
+            assert_eq!(e.copper.generated_vias().collect::<Vec<_>>(), vec![&via]);
+            assert!(e.copper.index_consistent());
+            assert_eq!(e.components(1)?.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn late_bevel_respects_taps_and_keeps_an_unchanged_net_out_of_the_budget() {
+    for tap in [false, true] {
+        let mut e = blocked_stack(true, false);
+        e.operation(|tx| {
+            let e = &mut *tx.engine;
+            let branch = [[49, 10], [49, 4]];
+            if tap {
+                e.insert_edges(1, vec![track(branch[0], branch[1])])?;
+            }
+            let before = tracks(e);
+            super::super::after_refill(e, [1].into())?;
+            assert_eq!(before, tracks(e));
+            super::super::after_refill(e, BTreeSet::new())?;
+            let after = tracks(e);
+            let line = |a, b| after.iter().any(|t| far(t, a) == Some(b));
+            assert!(line(D, [45, 85]));
+            assert_eq!(line(A, B), tap);
+            assert_eq!(line(B, C), tap);
+            if tap {
+                assert!(line(branch[0], branch[1]));
+                assert_eq!(before.len(), after.len() + 1);
+            }
+            assert_eq!(e.components(1)?.len(), 1);
+            assert!(e.copper.index_consistent());
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn late_bevel_uses_only_the_net_that_freed_space_and_rolls_back_on_exhaustion() {
+    let mut e = blocked_stack(false, false);
+    e.operation(|tx| {
+        let e = &mut *tx.engine;
+        let pads = BTreeMap::from([(1, vec![0, 1, 2])]);
+        let edges = Boundaries::build(e)?;
+        let count = e.copper.generated_item_count();
+        let n = e.copper.generated_counts(1).0;
+        let first = tracks(e);
+        // A release on some other net gives this board room, but this
+        // net has exactly as many tracks as it started with.
+        late::finish(e, &pads, &edges, vec![(1, n)], count + 1)?;
+        assert_eq!(tracks(e), first);
+        let prior = vec![(1, n + 1)];
+        let start = e.work_used();
+        let full = e.limits().max_work;
+        let limit = start + 256;
+        e.work.set_max_work(limit);
+        late::finish(e, &pads, &edges, prior.clone(), count + 1)?;
+        assert!(e.work_used() > start && e.work_used() <= start + 32);
+        assert_eq!(e.limits().max_work, limit);
+        assert_eq!(tracks(e), first);
+        assert!(e.copper.index_consistent());
+        e.work.set_max_work(full);
+        late::finish(e, &pads, &edges, prior, count + 1)?;
+        assert_eq!(tracks(e).len(), n + 1);
+        assert_eq!(e.components(1)?.len(), 1);
+        assert!(e.copper.index_consistent());
+        Ok(())
+    })
+    .unwrap();
+}

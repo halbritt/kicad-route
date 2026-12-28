@@ -70,6 +70,17 @@ second sweep can spend at most one eighth of the remaining work. Running
 out of that allowance, journal space or transaction depth rolls back the
 second sweep. The first edits still need to pass native validation.
 
+After the multilayer sweeps, a signal with vias can use one segment
+freed by an earlier shortcut on that same net. The router trims equal
+distances from two perpendicular legs and joins the new ends. It takes
+the longest legal chord it found, keeping at least a trace width on
+both approaches. It checks nearby parallel tracks, the adjacent
+reference pour and contacts on both old and new copper. Insertion must
+add exactly one segment and stay within the original board and net
+counts. This step uses at most one eighth of the remaining work and
+reserves enough to copy the tracks back. The entire result still needs
+a fresh KiCad refill and DRC with identical inner pour polygons.
+
 If a full shortcut fails everywhere on a net with generated vias, the router
 can trim one right angle while keeping both approaches. It starts at the
 corner with the most room and halves the cut if needed. The new link and
