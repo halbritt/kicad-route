@@ -37,6 +37,7 @@ mod zones;
 use clearance::ViaPlan;
 use components::{span_mask, Copper};
 use model::*;
+use net_scope::RoutePass;
 use rayon::prelude::*;
 use rules::{DruItemKind, EffectiveRules};
 use spatial::{
@@ -247,7 +248,7 @@ impl InputCopper {
 
 pub struct BoardModel {
     input_copper: InputCopper,
-    measured_draft: bool,
+    pass: RoutePass,
     single_face_refill: bool,
     has_multilayer_refill: bool,
     input: Input,
@@ -699,13 +700,13 @@ impl BoardModel {
         control: Option<budget::RouteControl>,
         parallel: bool,
     ) -> Result<Self, Failure> {
-        Self::build(input, control, parallel, false)
+        Self::build(input, control, parallel, RoutePass::Ordinary)
     }
     fn build(
         mut input: Input,
         control: Option<budget::RouteControl>,
         parallel: bool,
-        measured_draft: bool,
+        pass: RoutePass,
     ) -> Result<Self, Failure> {
         input.limits.validate()?;
         if input.version != INPUT_VERSION {
@@ -720,7 +721,7 @@ impl BoardModel {
             jumper_groups,
             net_ties,
         } = input.validate_and_index_components(&work)?;
-        length_rules::admit(&input, &effective_rules, &work)?;
+        length_rules::admit(&input, &effective_rules, &work, pass)?;
         // Older requests omit pad layers to select the request's routing layer.
         // Resolve it once for indexing, contact, clearance, and routing.
         for pad in &mut input.pads {
@@ -760,7 +761,7 @@ impl BoardModel {
         // Static multi-net repair and interlayer stitching target fixed copper
         // or a plane with occupied regions on more than one copper face.
         let single_face_refill = any_refilled_face && !has_multilayer_refill;
-        let compact_fill_geometry = measured_draft || single_face_refill;
+        let compact_fill_geometry = pass.measured() || single_face_refill;
         let layer_names = input.active_layers();
         let layer_policy = layer_policy::ResolvedLayerPolicy::resolve(&input, &layer_names, &work)?;
         // All lower bounds and shortcuts use the same fixed-point via cost.
@@ -1383,7 +1384,7 @@ impl BoardModel {
         let setup_work = work.used();
         Ok(Self {
             input_copper: InputCopper::Board,
-            measured_draft,
+            pass,
             single_face_refill,
             has_multilayer_refill,
             input,
@@ -1481,15 +1482,15 @@ impl Engine {
         input: Input,
         control: Option<budget::RouteControl>,
     ) -> Result<Self, Failure> {
-        Self::with_geometry(input, control, false)
+        Self::with_geometry(input, control, RoutePass::Ordinary)
     }
 
     fn with_geometry(
         input: Input,
         control: Option<budget::RouteControl>,
-        measured_draft: bool,
+        pass: RoutePass,
     ) -> Result<Self, Failure> {
-        let model = Arc::new(BoardModel::build(input, control, false, measured_draft)?);
+        let model = Arc::new(BoardModel::build(input, control, false, pass)?);
         Ok(Self::from_model(
             model,
             control,
@@ -4151,7 +4152,9 @@ impl Engine {
                     "routing needs a known nonzero net and budget 1..=1000000",
                 ));
             }
-            if net_scope::active_nets(&engine.input, &engine.work)?
+            if engine
+                .pass
+                .active_nets(&engine.input, &engine.work)?
                 .is_some_and(|active| !active.contains(&net))
             {
                 return Err(Failure::new(

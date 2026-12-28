@@ -1,7 +1,48 @@
-//! Case-sensitive shell patterns used by the native board's --nets filter.
+//! Explicit repair targets and the native board's case-sensitive --nets filter.
 use crate::budget::WorkBudget;
 use crate::model::{Failure, Input, Status};
 use std::collections::BTreeSet;
+
+// A measured repair already has the physical net ID. Feeding its name back
+// to --nets could expand a wildcard, exclude a net, or match another sheet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoutePass {
+    Ordinary,
+    Measured,
+    PlaneRepair(u32),
+}
+
+impl RoutePass {
+    pub(crate) fn measured(self) -> bool {
+        self != Self::Ordinary
+    }
+
+    pub(crate) fn active_nets(
+        self,
+        input: &Input,
+        work: &WorkBudget,
+    ) -> Result<Option<BTreeSet<u32>>, Failure> {
+        let Self::PlaneRepair(id) = self else {
+            return active_nets(input, work);
+        };
+        if input
+            .routing_options
+            .as_ref()
+            .is_some_and(|o| !o.net_filters.is_empty())
+        {
+            return Err(Failure::new(
+                Status::Invalid,
+                "cannot override --nets for plane repair",
+            ));
+        }
+        work.charge(input.nets.len() as u64)?;
+        if id == 0 || !input.nets.iter().any(|n| n.id == id) {
+            return Err(Failure::new(Status::Invalid, "unknown plane repair net"));
+        }
+        work.search_storage(1)?;
+        Ok(Some(BTreeSet::from([id])))
+    }
+}
 
 #[derive(Debug)]
 enum Token {

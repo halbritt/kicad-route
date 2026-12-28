@@ -2969,7 +2969,7 @@ fn supports_shared_search(e: &Engine) -> bool {
 }
 
 fn initial_batch(e: &Engine) -> bool {
-    !e.single_face_refill && !e.measured_draft && !e.measure_initial && e.measured_repair.is_none()
+    !e.single_face_refill && !e.pass.measured() && !e.measure_initial && e.measured_repair.is_none()
 }
 
 fn two_layer_seed(e: &Engine) -> bool {

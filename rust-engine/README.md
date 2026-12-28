@@ -318,6 +318,14 @@ measurement without a portfolio winner. It gets the same cleanup as
 names fixed, even when the request did not specify differential routing.
 This preserves their accepted paths without certifying impedance or skew.
 
+Both measurement paths identify each open connection by the UUIDs of
+its two endpoints in KiCad's report. Both endpoints must resolve to the
+same assigned net. Two islands of one zone can have the same UUID.
+The lookup counts against the work and storage limits. Plane repairs
+target the net by ID, so brackets, wildcards and sheet names in a net
+label cannot select a different net. User-supplied `--nets` patterns
+keep their usual meaning.
+
 On a measured two-layer route, removing a whole dangling segment can
 disconnect a branch along it. When KiCad finds no opens or new errors,
 Rust can trim the loose end back to an interior junction. It requires two

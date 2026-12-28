@@ -6620,6 +6620,30 @@ def _plane_lanes(*, dual=False):
     return b
 
 
+def test_measured_open_belongs_to_its_pad_net_even_with_a_bracketed_plane_name(
+        guarded_cli, tmp_path):
+    run, _ = guarded_cli
+    b = _plane_lanes()
+    for i, at in enumerate(((4_000_000, 9_250_000), (25_000_000, 10_750_000))):
+        fp = b.add_footprint(f'P{i + 1}', at)
+        b.add_pad(fp, '1', 'DATA[GND]', at)
+    source = b.save(tmp_path / 'source').pcb_path
+    original = source.read_bytes()
+    destination = tmp_path / source.name
+    # Stop after the first draft so KiCad observes the unconnected signal.
+    result = run([str(_built_rust_engine(run)), 'route-native', str(source), str(destination),
+                  '--threads', '1', '--max-expansions', '1'], check=False)
+    op = json.loads(result.stdout)
+    assert result.returncode == 4 and op['status'] == 'budget_exhausted'
+    assert not op['publication']['published'] and not destination.exists()
+    assert source.read_bytes() == original
+    request = json.loads(op['request']['request_json'])
+    signal, = [net['id'] for net in request['nets'] if net['name'] == 'DATA[GND]']
+    measured, = [p for p in op['phases'] if p['phase'] == 'measure_refilled_copper']
+    assert measured['detail'].startswith('1 open connections,')
+    assert measured['detail'].endswith(f'residuals {{{signal}: 1}}')
+
+
 @pytest.mark.parametrize('dual', [False, True])
 def test_join_cleanup_uses_the_completed_measured_route(guarded_cli, tmp_path, dual):
     run, _ = guarded_cli

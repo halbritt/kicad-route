@@ -1259,7 +1259,7 @@ fn component_starts(
             }
             let c_mask = c.layer_mask(stackup);
             let mut anchors = match c {
-                Copper::Track(t) if engine.measured_draft || engine.single_face_refill => {
+                Copper::Track(t) if engine.pass.measured() || engine.single_face_refill => {
                     vec![t.start, t.end]
                 }
                 _ => c.anchors(engine.input.bounds.min, engine.input.rules.grid_nm),

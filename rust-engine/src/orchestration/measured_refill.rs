@@ -285,8 +285,9 @@ pub(super) fn initial(
                 ),
             )
         } else {
+            let pass = selected.map_or(crate::RoutePass::Measured, crate::RoutePass::PlaneRepair);
             let mut engine =
-                crate::Engine::with_geometry(request, Some(route_control(deadline)), true)
+                crate::Engine::with_geometry(request, Some(route_control(deadline)), pass)
                     .map_err(|e| (map_routing_status(e.status), e.reason))?;
             engine.measure_initial = round == 0;
             engine.measured_repair = repair;
@@ -356,33 +357,10 @@ pub(super) fn initial(
             .filter_map(|key| introduced.get(key))
             .sum();
         let opens = report.unconnected_items.len();
-        let mut counts = BTreeMap::<u32, usize>::new();
-        if survey.is_none() {
-            for n in &original.nets {
-                let marker = format!("[{}]", n.name);
-                let count = report
-                    .unconnected_items
-                    .iter()
-                    .filter(|v| {
-                        v["items"].as_array().is_some_and(|items| {
-                            items.iter().any(|i| {
-                                i["description"]
-                                    .as_str()
-                                    .is_some_and(|d| d.contains(&marker))
-                            })
-                        })
-                    })
-                    .count();
-                if count > 0 {
-                    counts.insert(n.id, count);
-                }
-            }
-        } else {
-            let measured = gap_counts(&original, &output, &report, &mut work);
-            output.work_used = work;
-            result.routing = Some(summarize_routing(&output));
-            counts = measured?;
-        }
+        let measured = gap_counts(&original, &output, &report, &mut work);
+        output.work_used = work;
+        result.routing = Some(summarize_routing(&output));
+        let mut counts = measured?;
         summary=format!("{opens} open connections, {errors} new DRC errors, {states} expansions, {work} work, repaired {selected:?}, residuals {counts:?}");
         result.phases.push(PhaseRecord {
             phase: "measure_refilled_copper".into(),
@@ -861,7 +839,6 @@ pub(super) fn initial(
         let Some(chosen) = choices.first() else { break };
         let net = chosen.id;
         let layers = faces[&net].len();
-        let name = chosen.name.clone();
         selected = Some(net);
         previous = counts;
         let attempt = plane_attempts.entry(net).or_default();
@@ -869,10 +846,6 @@ pub(super) fn initial(
         request.limits.max_work = original.limits.max_work - work;
         request.max_expansions =
             (original.max_expansions - states).min(if layers == 2 { 1600 } else { 3850 });
-        request
-            .routing_options
-            .get_or_insert_with(Default::default)
-            .net_filters = vec![name];
         repair = Some(if layers == 2 && *attempt >= 3 {
             "dense-plane"
         } else if layers == 2 {
@@ -906,6 +879,50 @@ mod tests {
         assert_eq!(RefillMode::Islands.plan(7, true), Ordinary);
         assert_eq!(RefillMode::Islands.plan(8, false), Ordinary);
         assert_eq!(RefillMode::Islands.plan(8, true), ReserveIslands);
+    }
+
+    #[test]
+    fn plane_repairs_select_the_measured_net_id_without_interpreting_its_name() {
+        use crate::RoutePass::PlaneRepair;
+        let fixture = include_bytes!("../../tests/fixtures/multiterminal-native-two-nets.json");
+        for (plane, other) in [
+            ("A[0]", "A0"),
+            ("!RESET", "RESET"),
+            ("V*", "VDD"),
+            ("CLK", "/other/CLK"),
+            ("D?", "D1"),
+        ] {
+            let mut q: Input = serde_json::from_slice(fixture).unwrap();
+            q.nets[1].name = plane.into();
+            q.nets[2].name = other.into();
+            let mut engine = crate::Engine::with_geometry(q, None, PlaneRepair(1)).unwrap();
+            let plan = crate::diff_pair::plan_diff_pairs(&engine).unwrap();
+            assert_eq!(plan.active_single_ended_nets, Some(BTreeSet::from([1])));
+            assert_eq!(engine.route(2, 1).unwrap_err().status, Status::Invalid);
+        }
+    }
+
+    #[test]
+    fn plane_repair_rejects_unknown_or_filtered_targets_and_obeys_limits() {
+        use crate::budget::WorkBudget;
+        use crate::RoutePass::PlaneRepair;
+        let fixture = include_bytes!("../../tests/fixtures/multiterminal-native-two-nets.json");
+        let mut q: Input = serde_json::from_slice(fixture).unwrap();
+        let select = |q: &Input, id| PlaneRepair(id).active_nets(q, &WorkBudget::new(q.limits));
+        for id in [0, 4] {
+            assert_eq!(select(&q, id).unwrap_err().status, Status::Invalid);
+        }
+        q.limits.max_work = q.nets.len() as u64 - 1;
+        assert_eq!(select(&q, 1).unwrap_err().status, Status::WorkExhausted);
+        q.limits.max_work += 1;
+        assert_eq!(select(&q, 1).unwrap(), Some(BTreeSet::from([1])));
+        q.limits.max_search_entries = 0;
+        assert_eq!(select(&q, 1).unwrap_err().status, Status::AdmissionExceeded);
+        q.limits = Limits::default();
+        q.routing_options
+            .get_or_insert_with(Default::default)
+            .net_filters = vec!["SECOND_SIGNAL".into()];
+        assert_eq!(select(&q, 1).unwrap_err().status, Status::Invalid);
     }
 
     #[test]

@@ -15,11 +15,12 @@ pub(super) fn admit(
     input: &Input,
     rules: &EffectiveRules,
     work: &WorkBudget,
+    pass: crate::RoutePass,
 ) -> Result<(), Failure> {
     if !active(rules) {
         return Ok(());
     }
-    let selected = crate::net_scope::active_nets(input, work)?;
+    let selected = pass.active_nets(input, work)?;
     for g in &input.graphics {
         work.charge(1)?;
         if matches!(g.shape, GraphicShape::Arc { .. })

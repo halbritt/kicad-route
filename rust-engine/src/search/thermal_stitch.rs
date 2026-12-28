@@ -5,7 +5,7 @@ use crate::zones::{resolve_pad_zone_connection, ResolvedPadZoneConnection};
 use crate::{
     geometry,
     model::{Failure, OutlinePolygon, Pad, Status, ViaKind},
-    net_scope, ring_aabb, Engine,
+    ring_aabb, Engine,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +14,7 @@ pub(crate) fn stitch(
     contacts: &BTreeSet<(String, String)>,
     tried: &mut u64,
 ) -> Result<(), Failure> {
-    let active = net_scope::active_nets(&engine.input, &engine.work)?;
+    let active = engine.pass.active_nets(&engine.input, &engine.work)?;
     for zi in 0..engine.input.zones.len() {
         let zone = &engine.input.zones[zi];
         engine.work.charge(contacts.len() as u64)?;
