@@ -701,7 +701,7 @@ fn check_single_text_node(
 // KiCad resolves the board title block before project variables and
 // cached properties. Unset fields render as the empty string. The native
 // exporter still has to render the exact glyphs, including mirroring.
-fn fixed_title_fields(root: &SexprNode<'_>) -> BTreeSet<&'static str> {
+fn fixed_title_fields<'a>(root: &'a SexprNode<'_>) -> BTreeMap<&'static str, &'a str> {
     const FIELDS: [&str; 13] = [
         "${TITLE}",
         "${REVISION}",
@@ -717,13 +717,13 @@ fn fixed_title_fields(root: &SexprNode<'_>) -> BTreeSet<&'static str> {
         "${COMMENT8}",
         "${COMMENT9}",
     ];
-    let mut fixed = BTreeSet::from(FIELDS);
+    let mut fixed = BTreeMap::from(FIELDS.map(|key| (key, "")));
     let mut titles = root.find_children("title_block");
     let Some(title) = titles.next() else {
         return fixed;
     };
     if titles.next().is_some() {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
     let mut seen = [false; FIELDS.len()];
     for field in title.children() {
@@ -735,30 +735,34 @@ fn fixed_title_fields(root: &SexprNode<'_>) -> BTreeSet<&'static str> {
             Some("date") => 3,
             Some("comment") if args.len() == 2 => {
                 let Some([n @ b'1'..=b'9']) = args[0].as_str().map(str::as_bytes) else {
-                    return BTreeSet::new();
+                    return BTreeMap::new();
                 };
                 4 + usize::from(*n - b'1')
             }
-            _ => return BTreeSet::new(),
+            _ => return BTreeMap::new(),
         };
         if (key < 4 && args.len() != 1) || seen[key] {
-            return BTreeSet::new();
+            return BTreeMap::new();
         }
         seen[key] = true;
         let Some(value) = args.last().and_then(SexprNode::as_str) else {
-            return BTreeSet::new();
+            return BTreeMap::new();
         };
         if value == "CURRENT_DATE" || value.contains("${") || value.contains("@{") {
             fixed.remove(FIELDS[key]);
+        } else {
+            fixed.insert(FIELDS[key], value);
         }
     }
     fixed
 }
 
-pub(crate) fn check_pcb_text_variables(
-    root: &SexprNode<'_>,
+// Retain only fields proven independent of the project. A renderer can
+// use an empty value without loading a font, but must preserve the token.
+pub(crate) fn check_pcb_text_variables<'a>(
+    root: &'a SexprNode<'_>,
     pro_vars: Option<&BTreeMap<String, String>>,
-) -> Result<(), FormatError> {
+) -> Result<BTreeMap<&'static str, &'a str>, FormatError> {
     let has_variants = root
         .find_child("variants")
         .is_some_and(|v| v.find_child("variant").is_some())
@@ -780,7 +784,7 @@ pub(crate) fn check_pcb_text_variables(
                             text.starts_with("${")
                                 && titles
                                     .get_or_init(|| fixed_title_fields(root))
-                                    .contains(text)
+                                    .contains_key(text)
                         })
                     {
                         continue;
@@ -859,7 +863,7 @@ pub(crate) fn check_pcb_text_variables(
             _ => {}
         }
     }
-    Ok(())
+    Ok(titles.into_inner().unwrap_or_default())
 }
 
 fn has_edge_arcs(root: &SexprNode<'_>) -> bool {
@@ -873,7 +877,7 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
     if root.head() != Some("kicad_pcb") {
         return Err(FormatError::invalid("expected (kicad_pcb ...) root"));
     }
-    check_pcb_text_variables(root, None)?;
+    let titles = check_pcb_text_variables(root, None)?;
 
     let mut checked_outline = false;
     let mut remaining_strokes = strokes::MAX_STROKES;
@@ -901,7 +905,7 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                             ));
                         }
                         if board_labels {
-                            if let Some(remaining) = strokes::Label::parse(child)
+                            if let Some(remaining) = strokes::Label::parse_board(child, &titles)
                                 .and_then(|label| remaining_strokes.checked_sub(label.count))
                             {
                                 remaining_strokes = remaining;
@@ -4075,7 +4079,7 @@ pub(crate) fn export_with_original(
     let (mut bds, tent_front, tent_back, _allow_bridges_in_fp, setup_mask) =
         parse_setup_settings(root, &layers)?;
     let metadata = apply_pro_to_bds(&mut bds, pro_bytes, setup_mask)?;
-    check_pcb_text_variables(root, Some(&metadata.text_vars))?;
+    let titles = check_pcb_text_variables(root, Some(&metadata.text_vars))?;
 
     let (bounds, board_outline) = parse_board_bounds_and_outline(root, bds.max_error_nm)?;
     let mut net_table = NetTable::new(root)?;
@@ -5036,7 +5040,7 @@ pub(crate) fn export_with_original(
                         "board copper on disabled layer is not represented",
                     ));
                 }
-                strokes::Label::parse(gr)
+                strokes::Label::parse_board(gr, &titles)
                     .and_then(|label| label.append(&mut graphics, &mut mask_apertures, None))
                     .ok_or_else(|| {
                         FormatError::fallback(

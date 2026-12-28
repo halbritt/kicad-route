@@ -129,18 +129,22 @@ impl<'a> Label<'a> {
         Self::with_font(node, FONT.get_or_init(load).as_deref()?)
     }
 
-    fn with_font(node: &'a SexprNode<'_>, font: &'a [Glyph]) -> Option<Self> {
-        // Exact field counts plus all required lookups exclude duplicate
-        // properties as well as new effects whose semantics we do not know.
-        if node.find_child("layer")?.children().len() != 1
-            || node.find_child("uuid")?.children().len() != 1
+    pub(super) fn parse_board(
+        node: &'a SexprNode<'_>,
+        titles: &BTreeMap<&str, &str>,
+    ) -> Option<Self> {
+        // Only a whole, static board title token can render as empty.
+        // Still validate every field, including the layer and font style.
+        if node.head() == Some("gr_text")
+            && !titles.is_empty()
+            && titles.get(Self::content(node)?) == Some(&"")
         {
-            return None;
+            return Self::layout(node, "", &[]);
         }
-        let layer = node_layer_name(node)?;
-        if !is_copper_layer_name(layer) && !is_mask_layer_name(layer) {
-            return None;
-        }
+        Self::parse(node)
+    }
+
+    fn content(node: &'a SexprNode<'_>) -> Option<&'a str> {
         let fields = node.children();
         let text = match node.head()? {
             "gr_text" if fields.len() == 5 => fields[0].as_str()?,
@@ -157,6 +161,11 @@ impl<'a> Label<'a> {
             }
             _ => return None,
         };
+        Some(text)
+    }
+
+    fn with_font(node: &'a SexprNode<'_>, font: &'a [Glyph]) -> Option<Self> {
+        let text = Self::content(node)?;
         if text.len() > 128
             || text.is_empty()
             || text.split('\n').any(|s| s.is_empty() || s.trim() != s)
@@ -164,6 +173,21 @@ impl<'a> Label<'a> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b" +-./:>=\n".contains(&b))
         {
+            return None;
+        }
+        Self::layout(node, text, font)
+    }
+
+    fn layout(node: &'a SexprNode<'_>, text: &'a str, font: &'a [Glyph]) -> Option<Self> {
+        // Exact field counts plus all required lookups exclude duplicate
+        // properties as well as new effects whose semantics we do not know.
+        if node.find_child("layer")?.children().len() != 1
+            || node.find_child("uuid")?.children().len() != 1
+        {
+            return None;
+        }
+        let layer = node_layer_name(node)?;
+        if !is_copper_layer_name(layer) && !is_mask_layer_name(layer) {
             return None;
         }
         let id = parse_uuid_bytes(&parse_uuid_node(node)?)?;
@@ -313,6 +337,9 @@ impl<'a> Label<'a> {
     }
 
     fn render(self) -> Option<Vec<CopperGraphic>> {
+        if self.text.is_empty() {
+            return Some(Vec::new());
+        }
         let Self {
             font,
             text,

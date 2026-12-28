@@ -135,6 +135,58 @@ def test_native_export_and_apply_refuse_contextual_artwork(
     assert not destination.exists()
 
 
+def test_empty_title_fields_match_native_export_and_save(tmp_path, guarded_cli):
+    run, _ = guarded_cli
+    engine = _built_rust_engine(run)
+    source = _make_rect_board(tmp_path / 'original.kicad_pcb', 0, 0, 30_000_000, 20_000_000)
+    board = pcbnew.LoadBoard(str(source))
+    title = board.GetTitleBlock()
+    title.SetTitle('Nonempty')
+    board.SetTitleBlock(title)
+    copper = add_text(board, pcbnew.B_Cu, '${REVISION}', 3, 2)
+    mask = add_text(board, pcbnew.F_Mask, '${COMMENT9}', 15, 6)
+    next(d for d in board.GetDrawings() if d.m_Uuid.AsString() == copper).SetMirrored(True)
+    assert pcbnew.SaveBoard(str(source), board)
+    project = json.loads((ROOT / 'fixtures/route_demo/route_demo.kicad_pro').read_bytes())
+    project['text_variables'] = {'REVISION': '${PROJECTNAME}', 'COMMENT9': 'Conflicting'}
+    source.with_suffix('.kicad_pro').write_text(json.dumps(project))
+
+    def check_text(path):
+        saved = pcbnew.LoadBoard(str(path))
+        texts = {d.m_Uuid.AsString(): d for d in saved.GetDrawings()}
+        for key, token in ((copper, '${REVISION}'), (mask, '${COMMENT9}')):
+            item = texts[key]
+            assert item.GetText() == token and item.GetShownText(False) == ''
+            assert not bridge._extract_text_shapes(
+                item, layer=item.GetLayer(), base_id=key, context_label='title block')
+
+    original = source.read_bytes()
+    check_text(source)
+    requests = []
+    for mode in ('python', 'rust'):
+        output = tmp_path / f'{mode}.kicad_pcb'
+        request = tmp_path / f'{mode}.request'
+        report = tmp_path / f'{mode}.json'
+        run([str(engine), 'route-native', str(source), str(output), '--bridge-mode', mode,
+             '--operation-result', str(report), '--save-request', str(request)])
+        result = json.loads(report.read_bytes())
+        assert result['status'] == 'complete' and result['export_backend'] == mode
+        assert source.read_bytes() == original
+        assert output.with_suffix('.kicad_pro').read_bytes() == source.with_suffix('.kicad_pro').read_bytes()
+        # Rust omits false component flags. Compare the decoded inputs
+        # using the same defaults as the engine's Component model.
+        data = json.loads(request.read_bytes())
+        for part in data['components']:
+            for flag in ('dnp', 'exclude_from_bom', 'exclude_from_pos'):
+                part.setdefault(flag, False)
+                assert part[flag] is False
+        requests.append(data)
+        check_text(output)
+        drc = run_native_drc(output, sidecar_source=source, refill_zones=True)
+        assert not drc.unconnected_items and not drc.violations
+    assert requests[0] == requests[1]
+
+
 @pytest.mark.parametrize('mode', ['auto', 'python'])
 @pytest.mark.parametrize('revision', ['', 'RevB', '${FILENAME}', '${REVISION}', 'CURRENT_DATE'])
 def test_public_route_title_block_preserves_artwork(tmp_path, guarded_cli, revision, mode):

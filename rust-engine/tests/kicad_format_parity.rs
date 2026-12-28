@@ -2672,6 +2672,80 @@ fn gate2_centering_shift_curved_edge_cuts_and_bounds_mismatch() {
 }
 
 #[test]
+fn empty_title_fields_have_no_copper_or_mask_strokes() {
+    let label = r#"(gr_text "${REVISION}" (at 12 11 0) (layer "B.Cu")
+        (uuid "12000000-0000-4000-8000-000000000001")
+        (effects (font (size 0.8 0.8) (thickness 0.12)) (justify left bottom mirror)))"#;
+    let export = |version: &str, title: &str, drawing: &str| {
+        let header = minimal_board_header().replace("20260206", version);
+        let pro = br#"{"text_variables":{"REVISION":"shadow","COMMENT9":"project"}}"#;
+        let source = format!("{header}{title}{drawing})");
+        export_snapshot_from_bytes(source.as_bytes(), Some(pro), None, ExportOptions::default())
+    };
+    for version in ["20260206", "20241229"] {
+        for layer in ["F.Cu", "B.Cu", "F.Mask", "B.Mask"] {
+            for (title, field) in [
+                ("", "REVISION"),
+                (r#"(title_block (rev "") (comment 9 "B"))"#, "REVISION"),
+                (r#"(title_block (rev "A") (comment 9 ""))"#, "COMMENT9"),
+                (r#"(title_block (title "Board"))"#, "ISSUE_DATE"),
+            ] {
+                let drawing = label.replace("B.Cu", layer).replace("REVISION", field);
+                let board = export(version, title, &drawing).unwrap();
+                assert!(board.input.graphics.is_empty() && board.input.mask_apertures.is_empty());
+            }
+        }
+    }
+
+    for (version, title, drawing) in [
+        ("20251028", "", label.to_owned()),
+        ("20260206", r#"(title_block (rev "A"))"#, label.to_owned()),
+        (
+            "20260206",
+            "",
+            label.replace("(font", r#"(font (face "Other")"#),
+        ),
+        (
+            "20260206",
+            "",
+            label.replace("(at", r#"(render_cache "old" 0) (at"#),
+        ),
+        ("20260206", "", label.replace("(at", "(at 5 6) (at")),
+        (
+            "20260206",
+            "",
+            label.replace(r#""B.Cu""#, r#""B.Cu" knockout"#),
+        ),
+    ] {
+        assert!(
+            matches!(
+                export(version, title, &drawing),
+                Err(FormatError::Fallback(FallbackReason::CopperOrMaskText, _))
+            ),
+            "{drawing}"
+        );
+    }
+    for title in [
+        r#"(title_block (rev "${REVISION}"))"#,
+        r#"(title_block (rev "R@{1+1}"))"#,
+        r#"(title_block (rev "") (rev ""))"#,
+        r#"(variants (variant "Prototype"))"#,
+    ] {
+        assert!(
+            matches!(
+                export("20260206", title, label),
+                Err(FormatError::Unsupported(_))
+            ),
+            "{title}"
+        );
+    }
+    assert!(matches!(
+        export("20260206", "", &label.replace("B.Cu", "In1.Cu")),
+        Err(FormatError::Unsupported(_))
+    ));
+}
+
+#[test]
 fn board_title_block_text_requires_literal_fields_and_native_strokes() {
     use kicad_route_engine::kicad_format::export::precheck_board;
 
