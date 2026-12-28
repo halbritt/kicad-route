@@ -164,6 +164,11 @@ during search. This requires at least two threads. The source and candidate
 still pass through KiCad. Use the operation's total elapsed time when
 comparing runs because individual phases can overlap.
 
+While preparing edits, Rust records whether the original board contains
+copper pours or teardrop settings. Both the early check and final validation
+use these flags to request native refill. The flags are local to each source
+board. Every candidate still needs its own geometry and DRC verification.
+
 With multiple strategies, Rust queues a private KiCad check for a completed
 baseline route. The check starts when the baseline wins or after 100 ms,
 whichever comes first. If another strategy wins during the wait, the check

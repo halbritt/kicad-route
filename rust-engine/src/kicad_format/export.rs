@@ -3774,6 +3774,43 @@ pub(crate) fn is_teardrop_zone(zone: &SexprNode<'_>) -> bool {
         })
 }
 
+/// Native validation needs the original board settings, including teardrop
+/// markers that may be absent from the routing request or a saved refill.
+#[derive(Clone, Copy)]
+pub(crate) struct SourceRefill {
+    pub copper_zones: bool,
+    pub teardrops: bool,
+}
+
+impl SourceRefill {
+    pub(crate) fn from_root(root: &SexprNode<'_>) -> Self {
+        let enabled = |item: &SexprNode<'_>| {
+            item.find_child("teardrops").is_some_and(|t| {
+                parse_yes_no_flag(t.find_child("enabled").unwrap_or(t)) == Some(true)
+            })
+        };
+        let teardrops = root
+            .find_child("general")
+            .and_then(|g| g.find_child("legacy_teardrops"))
+            .and_then(parse_yes_no_flag)
+            == Some(true)
+            || root.find_children("zone").any(is_teardrop_zone)
+            || root.find_children("footprint").any(|fp| {
+                fp.find_children("pad").any(enabled)
+                    || fp.find_children("zone").any(is_teardrop_zone)
+            })
+            || root.find_children("via").any(enabled);
+        Self {
+            copper_zones: has_copper_zones(root),
+            teardrops,
+        }
+    }
+
+    pub(crate) fn needed(self) -> bool {
+        self.copper_zones || self.teardrops
+    }
+}
+
 pub fn detect_board_has_copper_zones(board_bytes: &[u8]) -> Result<bool, FormatError> {
     let text = std::str::from_utf8(board_bytes)
         .map_err(|e| FormatError::invalid(format!("board is not valid UTF-8: {e}")))?;

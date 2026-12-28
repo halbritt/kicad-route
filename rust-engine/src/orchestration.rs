@@ -2732,53 +2732,6 @@ fn format_error_to_op_status(err: FormatError) -> (OperationStatus, String) {
     }
 }
 
-fn detect_board_has_teardrops(board_bytes: &[u8]) -> Result<bool, (OperationStatus, String)> {
-    let text = std::str::from_utf8(board_bytes).map_err(|e| {
-        (
-            OperationStatus::Invalid,
-            format!("board is not valid UTF-8: {e}"),
-        )
-    })?;
-    let root = parse_single_root(text, false).map_err(format_error_to_op_status)?;
-    let is_enabled_yes = |node: &SexprNode<'_>| -> bool {
-        if let Some(en) = node.find_child("enabled") {
-            return parse_yes_no_flag(en) == Some(true);
-        }
-        parse_yes_no_flag(node).unwrap_or(false)
-    };
-    if root
-        .find_child("general")
-        .and_then(|g| g.find_child("legacy_teardrops"))
-        .and_then(parse_yes_no_flag)
-        == Some(true)
-    {
-        return Ok(true);
-    }
-    for z in root.find_children("zone") {
-        if export::is_teardrop_zone(z) {
-            return Ok(true);
-        }
-    }
-    for fp in root.find_children("footprint") {
-        for pad in fp.find_children("pad") {
-            if pad.find_child("teardrops").is_some_and(is_enabled_yes) {
-                return Ok(true);
-            }
-        }
-        for z in fp.find_children("zone") {
-            if export::is_teardrop_zone(z) {
-                return Ok(true);
-            }
-        }
-    }
-    for via in root.find_children("via") {
-        if via.find_child("teardrops").is_some_and(is_enabled_yes) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn detect_unselected_teardrop_nets(
     saved_board_bytes: &[u8],
     selected_names: &BTreeSet<String>,
@@ -2848,14 +2801,6 @@ fn detect_unselected_teardrop_nets(
         }
     }
     Ok(outside.into_iter().collect())
-}
-
-fn parse_yes_no_flag(node: &SexprNode<'_>) -> Option<bool> {
-    match node.children().first().and_then(|n| n.as_str()) {
-        Some("yes") => Some(true),
-        Some("no") => Some(false),
-        _ => None,
-    }
 }
 
 fn compute_published_fp_lib_table(
@@ -4354,18 +4299,6 @@ fn run_rust_apply_validate<'scope>(
             .filter_map(|c| net_names.get(c).cloned())
             .collect()
     });
-    let has_copper_zones = match export::detect_board_has_copper_zones(&admitted.source_bytes) {
-        Ok(b) => b,
-        Err(err) => {
-            let (st, msg) = format_error_to_op_status(err);
-            return fail(result, t_phase, st, msg, None);
-        }
-    };
-    let has_teardrops = match detect_board_has_teardrops(&admitted.source_bytes) {
-        Ok(b) => b,
-        Err((st, msg)) => return fail(result, t_phase, st, msg, None),
-    };
-    let needs_refill = has_copper_zones || has_teardrops;
     let drc_pro_bytes = match prepare_drc_pro_bytes(admitted.project_bytes.as_deref()) {
         Ok(b) => b,
         Err((st, msg)) => return fail(result, t_phase, st, msg, None),
@@ -4383,6 +4316,17 @@ fn run_rust_apply_validate<'scope>(
             return fail(result, t_phase, st, msg, None);
         }
     };
+
+    let refill = match writer.source_refill() {
+        Ok(flags) => flags,
+        Err(err) => {
+            let (st, msg) = format_error_to_op_status(err);
+            return fail(result, t_phase, st, msg, None);
+        }
+    };
+    let has_copper_zones = refill.copper_zones;
+    let has_teardrops = refill.teardrops;
+    let needs_refill = refill.needed();
 
     let stage_candidate = |dir: &Path, bytes: &[u8]| -> Result<(), (OperationStatus, String)> {
         fs::create_dir_all(dir).map_err(|e| {
@@ -8386,6 +8330,33 @@ elif cmd == "apply":
     }
 
     #[test]
+    fn source_refill_distinguishes_zones_from_teardrops() {
+        for (item, copper, drops) in [
+            ("", false, false),
+            ("(zone (keepout))", false, false),
+            ("(zone (polygon))", true, false),
+            ("(zone (attr teardrop))", false, true),
+            ("(zone (attr (teardrop (type padvia))))", false, true),
+            ("(zone (teardrop)) (zone (polygon))", true, true),
+            ("(general (legacy_teardrops yes))", false, true),
+            ("(footprint (zone (attr teardrop)))", false, true),
+            ("(footprint (pad (teardrops yes)))", false, true),
+            ("(footprint (pad (teardrops (enabled no))))", false, false),
+            ("(via (teardrops (enabled yes)))", false, true),
+            ("(via (teardrops no)) (zone (polygon))", true, false),
+            ("(via (teardrops yes (enabled no)))", false, false),
+            ("(gr_text \"(zone (attr teardrop))\")", false, false),
+        ] {
+            let text = format!("(kicad_pcb {item})");
+            let root = parse_single_root(&text, false).unwrap();
+            let refill = export::SourceRefill::from_root(&root);
+            assert_eq!(refill.copper_zones, copper, "{item}");
+            assert_eq!(refill.teardrops, drops, "{item}");
+            assert_eq!(refill.needed(), copper || drops, "{item}");
+        }
+    }
+
+    #[test]
     fn detects_attr_teardrop_atom_syntax_in_zones() {
         let board = br#"(kicad_pcb
             (version 20240108)
@@ -8396,7 +8367,8 @@ elif cmd == "apply":
             (net 2 "OBSTACLE")
             (zone (net 2) (net_name "OBSTACLE") (layer "F.Cu") (attr teardrop) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))
         )"#;
-        assert!(detect_board_has_teardrops(board).unwrap());
+        let root = parse_single_root(std::str::from_utf8(board).unwrap(), false).unwrap();
+        assert!(export::SourceRefill::from_root(&root).teardrops);
         let selected: BTreeSet<String> = ["SIGNAL".to_owned()].into_iter().collect();
         let outside = detect_unselected_teardrop_nets(board, &selected).unwrap();
         assert_eq!(outside, vec!["OBSTACLE".to_owned()]);

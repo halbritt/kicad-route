@@ -129,8 +129,7 @@ pub(super) fn prepare(
     let limit = config.max_child_output_bytes;
     let writer = apply::CopperWriter::new(&admitted.source_bytes, bytes);
     let staged = writer.apply(plan).ok()?;
-    let refill = export::detect_board_has_copper_zones(&admitted.source_bytes).ok()?
-        || detect_board_has_teardrops(&admitted.source_bytes).ok()?;
+    let refill = writer.source_refill().ok()?.needed();
     let inputs = Inputs {
         name: config.output.file_name()?.to_owned(),
         draft: staged.bytes,

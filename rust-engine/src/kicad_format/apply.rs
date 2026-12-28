@@ -4,7 +4,7 @@
 use super::{
     export::{
         check_pcb_text_variables, copper_snapshot_from_root, node_layer_name, parse_at_node,
-        parse_xy_pair, transform_pt, verify_added_copper_sizes,
+        parse_xy_pair, transform_pt, verify_added_copper_sizes, SourceRefill,
     },
     format_nm_as_mm,
     sexpr::{parse_single_root, SexprNode},
@@ -567,6 +567,7 @@ pub(crate) struct CopperWriter<'a> {
 }
 
 struct SourceLayout {
+    refill: SourceRefill,
     req_input: Input,
     eff_rules: crate::rules::EffectiveRules,
     req_net_names: BTreeMap<u32, String>,
@@ -658,6 +659,7 @@ impl<'a> CopperWriter<'a> {
             .ok_or_else(|| FormatError::invalid("malformed (kicad_pcb ...) closing span"))?;
 
         Ok(SourceLayout {
+            refill: SourceRefill::from_root(&root),
             req_input,
             eff_rules,
             req_net_names,
@@ -670,6 +672,17 @@ impl<'a> CopperWriter<'a> {
             shift,
             insert_pos,
         })
+    }
+
+    fn layout(&self) -> Result<&SourceLayout, FormatError> {
+        self.layout
+            .get_or_init(|| self.prepare())
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    pub(crate) fn source_refill(&self) -> Result<SourceRefill, FormatError> {
+        Ok(self.layout()?.refill)
     }
 
     /// Reuse the coordinate frame of a board already written by this operation.
@@ -710,12 +723,7 @@ impl<'a> CopperWriter<'a> {
             ));
         }
 
-        let layout = self
-            .layout
-            .get_or_init(|| self.prepare())
-            .as_ref()
-            .map_err(Clone::clone)?;
-        write_copper(self.source_bytes, layout, plan)
+        write_copper(self.source_bytes, self.layout()?, plan)
     }
 }
 
@@ -1016,6 +1024,16 @@ mod writer_tests {
             }],
         };
         let reference = writer.apply(&plan).unwrap().bytes;
+        assert!(!writer.source_refill().unwrap().needed());
+        // Teardrop settings belong to the source, even if the same request
+        // is reused. A different writer must read its own board.
+        let legacy = std::str::from_utf8(board)
+            .unwrap()
+            .replace("(general", "(general (legacy_teardrops yes)");
+        let other_board = CopperWriter::new(legacy.as_bytes(), &bytes);
+        let refill = other_board.source_refill().unwrap();
+        assert!(refill.teardrops && !refill.copper_zones);
+        assert!(!writer.source_refill().unwrap().needed());
         let mut other = plan.clone();
         other.added_tracks[0].end[0] += 1024;
         std::thread::scope(|s| {
