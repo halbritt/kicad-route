@@ -227,6 +227,106 @@ fn apart(a: &Bounds, b: &Bounds, gap: i64) -> bool {
     (0..2).any(|k| a.min[k] > b.max[k] + gap || b.min[k] > a.max[k] + gap)
 }
 
+fn window_error() -> FormatError {
+    FormatError::fallback(
+        FallbackReason::FootprintEdgeCuts,
+        "ambiguous footprint opening on Edge.Cuts requires pcbnew",
+    )
+}
+
+pub(super) fn add_window(
+    footprint: &SexprNode<'_>,
+    shape: &SexprNode<'_>,
+    windows: &mut Vec<Bounds>,
+) -> Result<(), FormatError> {
+    if windows.len() >= MAX_EDGES
+        || footprint.find_children("layer").count() != 1
+        || !matches!(node_layer_name(footprint), Some("F.Cu" | "B.Cu"))
+    {
+        return Err(window_error());
+    }
+    let (origin, angle) = orthogonal_placement(footprint).ok_or_else(window_error)?;
+    let (a, b) = primitive_points(shape, "start", window_error)?;
+    // The saved local coordinates already reflect the footprint side.
+    // A quarter turn can reverse either pair of opposite corners.
+    let a = transform_pt(a, origin, angle);
+    let b = transform_pt(b, origin, angle);
+    let bounds = Bounds {
+        min: [a[0].min(b[0]), a[1].min(b[1])],
+        max: [a[0].max(b[0]), a[1].max(b[1])],
+    };
+    if (0..2).any(|k| bounds.max[k] - bounds.min[k] <= CHAIN_NM)
+        || windows.iter().any(|prev| !apart(prev, &bounds, CHAIN_NM))
+    {
+        return Err(window_error());
+    }
+    windows.push(bounds);
+    Ok(())
+}
+
+// The preliminary check does not know the project's arc tolerance yet.
+// Keep the validated perimeter until we can generate its actual chords.
+pub(super) enum WindowFrame {
+    Straight(Primitives),
+    Curved(Rounded, Vec<Bounds>),
+}
+
+impl WindowFrame {
+    pub(super) fn outline(
+        self,
+        max_error: Option<i64>,
+    ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
+        match self {
+            Self::Straight(rect) => rect.outline(max_error),
+            Self::Curved(rounded, windows) => rounded.with_cutouts(max_error, windows),
+        }
+    }
+}
+
+// Closed footprint rectangles are holes only when there is one independently
+// recognized perimeter. Keep the entire window beyond every corner radius,
+// with room for KiCad's endpoint chaining tolerance.
+pub(super) fn window_frame(
+    root: &SexprNode<'_>,
+    windows: Vec<Bounds>,
+) -> Result<WindowFrame, FormatError> {
+    let version = root.find_child("version").map(|v| v.children());
+    if root.find_children("version").count() != 1
+        || !matches!(version, Some([v]) if v.is_atom("20241229") || v.is_atom("20260206"))
+    {
+        return Err(window_error());
+    }
+    let inside = |bounds: Bounds, inset: i64| {
+        let gap = CHAIN_NM + inset;
+        windows.iter().all(|hole| {
+            (0..2).all(|k| hole.min[k] > bounds.min[k] + gap && hole.max[k] < bounds.max[k] - gap)
+        })
+    };
+    if has_edge_arcs(root) {
+        let rounded = parse(root).map_err(|_| window_error())?;
+        let Perimeter::Aligned(outside, holes) = &rounded.geometry else {
+            return Err(window_error());
+        };
+        let inset = outside.corner_inset().map_err(|_| window_error())?;
+        if !holes.is_empty() || !rounded.circles.is_empty() || !inside(outside.bounds, inset) {
+            return Err(window_error());
+        }
+        Ok(WindowFrame::Curved(rounded, windows))
+    } else {
+        let Primitives::Rectangle(bounds, holes, circles) =
+            primitives(root).map_err(|_| window_error())?
+        else {
+            return Err(window_error());
+        };
+        if !holes.is_empty() || !circles.is_empty() || !inside(bounds, 0) {
+            return Err(window_error());
+        }
+        Ok(WindowFrame::Straight(Primitives::Rectangle(
+            bounds, windows, circles,
+        )))
+    }
+}
+
 fn rectangle_ring(bounds: Bounds) -> Vec<Point> {
     let (min, max) = (bounds.min, bounds.max);
     vec![max, [min[0], max[1]], min, [max[0], min[1]]]
@@ -753,6 +853,14 @@ impl Rounded {
         self,
         max_error: Option<i64>,
     ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
+        self.with_cutouts(max_error, Vec::new())
+    }
+
+    fn with_cutouts(
+        self,
+        max_error: Option<i64>,
+        rectangles: Vec<Bounds>,
+    ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
         let (bounds, outer, holes) = match self.geometry {
             Perimeter::Aligned(outside, windows) => {
                 let bounds = outside.bounds;
@@ -768,7 +876,7 @@ impl Rounded {
                 // Start just past the first connected run along the top.
                 let count = outer.iter().take_while(|p| p[1] == bounds.min[1]).count();
                 outer.rotate_left(count);
-                let mut holes = cutouts(bounds, Vec::new(), self.circles, max_error)?;
+                let mut holes = cutouts(bounds, rectangles, self.circles, max_error)?;
                 for hole in windows {
                     holes.push(hole_ring(hole.ring(max_error)?));
                 }

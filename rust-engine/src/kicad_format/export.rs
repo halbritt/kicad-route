@@ -866,6 +866,33 @@ pub(crate) fn check_pcb_text_variables<'a>(
     Ok(titles.into_inner().unwrap_or_default())
 }
 
+// Limit local-to-board transforms to exact quarter turns and nanometers.
+fn orthogonal_placement(fp: &SexprNode<'_>) -> Option<(Point, i64)> {
+    if fp.find_children("at").count() != 1 {
+        return None;
+    }
+    let at = fp.find_child("at")?.children();
+    let angle = match at {
+        [_, _] => 0,
+        [_, _, a] => match a.as_str()? {
+            "0" => 0,
+            "90" | "-270" => 90_000,
+            "180" | "-180" => 180_000,
+            "270" | "-90" => 270_000,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let origin = [
+        parse_mm_to_nm(at[0].as_str()?, true).ok()?,
+        parse_mm_to_nm(at[1].as_str()?, true).ok()?,
+    ];
+    if origin.iter().any(|n| n.unsigned_abs() > 500_000_000) {
+        return None;
+    }
+    Some((origin, angle))
+}
+
 fn has_edge_arcs(root: &SexprNode<'_>) -> bool {
     root.find_children("gr_arc")
         .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
@@ -874,6 +901,14 @@ fn has_edge_arcs(root: &SexprNode<'_>) -> bool {
 /// Pre-check a `.kicad_pcb` AST for C++-only features that require `pcbnew` fallback under
 /// `--bridge-mode auto` (or `Unsupported` under `--bridge-mode rust`).
 pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<(), FormatError> {
+    check_drawings(root, options).map(drop)
+}
+
+fn check_drawings(
+    root: &SexprNode<'_>,
+    options: ExportOptions,
+) -> Result<Option<rounded::WindowFrame>, FormatError> {
+    let mut windows = Vec::new();
     if root.head() != Some("kicad_pcb") {
         return Err(FormatError::invalid("expected (kicad_pcb ...) root"));
     }
@@ -1045,8 +1080,11 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
                                 }
                             }
                         }
-                        "fp_line" | "fp_rect" | "fp_arc" | "fp_circle" | "fp_poly"
-                        | "fp_bezier" | "fp_curve" => {
+                        "fp_rect" if node_layer_name(fp_child) == Some("Edge.Cuts") => {
+                            rounded::add_window(child, fp_child, &mut windows)?;
+                        }
+                        "fp_line" | "fp_arc" | "fp_circle" | "fp_poly" | "fp_bezier"
+                        | "fp_curve" => {
                             if node_layer_name(fp_child) == Some("Edge.Cuts") {
                                 return Err(FormatError::fallback(
                                     FallbackReason::FootprintEdgeCuts,
@@ -1075,8 +1113,13 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
             _ => {}
         }
     }
-    Ok(())
+    if windows.is_empty() {
+        Ok(None)
+    } else {
+        rounded::window_frame(root, windows).map(Some)
+    }
 }
+
 struct LayerInfo {
     cu_layers: Vec<String>,
     cu_set: HashSet<String>,
@@ -1615,8 +1658,11 @@ fn parse_board_bounds_and_outline(
         }),
     ))
 }
+
+// KiCad assigns consecutive positive net IDs in declaration order.
+// A legacy file can use different numbers for those same nets.
 struct NetTable {
-    legacy_explicit_nets: bool,
+    file_codes: Option<HashMap<u32, u32>>,
     by_code: BTreeMap<u32, String>,
     by_name: HashMap<String, u32>,
     next_code: u32,
@@ -1624,35 +1670,55 @@ struct NetTable {
 
 impl NetTable {
     fn new(root: &SexprNode<'_>) -> Result<Self, FormatError> {
-        let mut by_code = BTreeMap::new();
+        let mut by_code = BTreeMap::from([(0, String::new())]);
         let mut by_name = HashMap::new();
-        let mut legacy_explicit = false;
-        let mut max_code = 0u32;
+        let mut file_codes = None;
+        let mut next_code = 1u32;
 
         for net_node in root.find_children("net") {
-            let ch = net_node.children();
-            if ch.len() >= 2 {
-                if let Some(code_str) = ch[0].as_str() {
-                    if let Ok(code) = code_str.parse::<u32>() {
-                        let name = ch[1].as_str().unwrap_or("").to_owned();
-                        legacy_explicit = true;
-                        by_code.insert(code, name.clone());
-                        if !name.is_empty() {
-                            by_name.insert(name, code);
-                        }
-                        max_code = max_code.max(code);
-                    }
-                }
+            let [number, name] = net_node.children() else {
+                return Err(FormatError::invalid("invalid net declaration"));
+            };
+            let file_code = number
+                .as_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(|| FormatError::invalid("invalid declared net code"))?;
+            let name = name
+                .as_str()
+                .ok_or_else(|| FormatError::invalid("invalid declared net name"))?;
+            let codes = file_codes.get_or_insert_with(HashMap::new);
+            if file_code == 0 && name.is_empty() {
+                continue;
             }
+            if file_code == 0
+                || name.is_empty()
+                || codes.insert(file_code, next_code).is_some()
+                || by_name.insert(name.to_owned(), next_code).is_some()
+            {
+                return Err(FormatError::invalid("ambiguous legacy net declaration"));
+            }
+            by_code.insert(next_code, name.to_owned());
+            next_code = next_code
+                .checked_add(1)
+                .ok_or_else(|| FormatError::invalid("too many declared nets"))?;
         }
-        by_code.entry(0).or_insert_with(String::new);
 
         Ok(Self {
-            legacy_explicit_nets: legacy_explicit,
+            file_codes,
             by_code,
             by_name,
-            next_code: max_code + 1,
+            next_code,
         })
+    }
+
+    fn declared_id(codes: &HashMap<u32, u32>, file_code: u32) -> Result<u32, FormatError> {
+        if file_code == 0 {
+            return Ok(0);
+        }
+        codes
+            .get(&file_code)
+            .copied()
+            .ok_or_else(|| FormatError::invalid(format!("undeclared legacy net code {file_code}")))
     }
 
     fn resolve_net_node(&mut self, parent: &SexprNode<'_>) -> Result<u32, FormatError> {
@@ -1665,10 +1731,11 @@ impl NetTable {
         }
         if ch.len() == 1 {
             let tok = ch[0].as_str().unwrap_or("");
-            if self.legacy_explicit_nets {
-                if let Ok(code) = tok.parse::<u32>() {
-                    if self.by_code.contains_key(&code) {
-                        return Ok(code);
+            // Only a bare number is a file code. A quoted number is a net name.
+            if let Some(codes) = &self.file_codes {
+                if ch[0].is_atom(tok) {
+                    if let Ok(code) = tok.parse::<u32>() {
+                        return Self::declared_id(codes, code);
                     }
                 }
             }
@@ -1689,6 +1756,15 @@ impl NetTable {
                 .parse::<u32>()
                 .map_err(|_| FormatError::invalid(format!("invalid net code: {code_str:?}")))?;
             let name = ch[1].as_str().unwrap_or("");
+            if let Some(codes) = &self.file_codes {
+                let id = Self::declared_id(codes, code)?;
+                if self.by_code[&id] != name {
+                    return Err(FormatError::invalid(
+                        "legacy pad net code and name disagree",
+                    ));
+                }
+                return Ok(id);
+            }
             if code == 0 {
                 return Ok(0);
             }
@@ -4109,7 +4185,7 @@ pub(crate) fn export_with_original(
         parsed = parse_single_root(text, false)?;
         &parsed
     };
-    precheck_board(root, options)?;
+    let windows = check_drawings(root, options)?;
 
     let layers = parse_layers(root)?;
     let stackup = parse_stackup(original.unwrap_or(root))?;
@@ -4118,20 +4194,24 @@ pub(crate) fn export_with_original(
     let metadata = apply_pro_to_bds(&mut bds, pro_bytes, setup_mask)?;
     let titles = check_pcb_text_variables(root, Some(&metadata.text_vars))?;
 
-    let (bounds, board_outline) = parse_board_bounds_and_outline(root, bds.max_error_nm)?;
+    let has_windows = windows.is_some();
+    let (bounds, board_outline) = if let Some(frame) = windows {
+        frame.outline(bds.max_error_nm)?
+    } else {
+        parse_board_bounds_and_outline(root, bds.max_error_nm)?
+    };
     let mut net_table = NetTable::new(root)?;
-    // The native bridge kept source net codes for curved outlines,
-    // rectangles and visible copper or mask labels. A KiCad 10 refill
-    // saves name-only references on legacy boards. Reuse source codes
-    // while interpreting even numeric references as literal names.
+    // Keep the IDs that KiCad assigned on reading the original board.
+    // After a KiCad 10 refill, the saved references are names. Retain
+    // the name-to-ID mapping and discard the old file codes.
     if let Some(source) = original.filter(|s| {
         options.zones_refilled
-            && !net_table.legacy_explicit_nets
-            && (s
-                .find_children("gr_rect")
-                .chain(s.find_children("gr_arc"))
-                .chain(s.find_children("gr_circle"))
-                .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
+            && net_table.file_codes.is_none()
+            && (has_windows
+                || s.find_children("gr_rect")
+                    .chain(s.find_children("gr_arc"))
+                    .chain(s.find_children("gr_circle"))
+                    .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
                 || s.find_children("gr_text").any(|n| {
                     !node_is_hidden_text(n)
                         && node_layer_name(n)
@@ -4139,7 +4219,7 @@ pub(crate) fn export_with_original(
                 }))
     }) {
         net_table = NetTable::new(source)?;
-        net_table.legacy_explicit_nets = false;
+        net_table.file_codes = None;
     }
 
     // KiCad treats an explicit zero as inheritance in pre-9 files.

@@ -247,6 +247,104 @@ fn export_convex_outline_starts_after_the_last_top_vertex() {
 }
 
 #[test]
+fn legacy_net_codes_use_kicad_declaration_order_and_keep_numeric_names() {
+    let header = minimal_board_header().replace("20260206", "20241229");
+    // "4" is the name of the first net. Bare 4 refers to the second.
+    let pcb = format!(
+        r#"{header}
+    (net 0 "") (net 19 "4") (net 4 "GND")
+    (footprint "T" (layer "F.Cu") (at 10 15) (uuid "a0000000-0100-4000-8000-000000000001")
+        (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")
+            (net 19 "4") (uuid "a1000000-0100-4000-8000-000000000001")))
+    (segment (start 10 15) (end 14 15) (width 0.3) (layer "F.Cu") (net 19)
+        (uuid "b0000000-0100-4000-8000-000000000001"))
+    (segment (start 16 21) (end 20 21) (width 0.3) (layer "F.Cu") (net 4)
+        (uuid "b0000000-0100-4000-8000-000000000002")))"#
+    );
+    let run = |s: &str| {
+        export_snapshot_from_bytes(s.as_bytes(), None, None, ExportOptions::default())
+            .unwrap()
+            .input
+    };
+    for s in [&pcb, &pcb.replace("(net 19)", r#"(net "4")"#)] {
+        let req = run(s);
+        assert_eq!(
+            req.nets
+                .iter()
+                .map(|n| (n.id, n.name.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, ""), (1, "4"), (2, "GND")]
+        );
+        assert_eq!(req.pads[0].net, 1);
+        assert_eq!(
+            req.tracks
+                .iter()
+                .map(|t| (t.start, t.net))
+                .collect::<Vec<_>>(),
+            [([10_000_000, 15_000_000], 1), ([16_000_000, 21_000_000], 2)]
+        );
+        let copper = parse_board_copper_snapshot(s.as_bytes()).unwrap();
+        assert_eq!(copper.pads[0].net, 1);
+        assert_eq!(copper.tracks[0].net, 1);
+        assert_eq!(copper.tracks[1].net, 2);
+    }
+}
+
+#[test]
+fn legacy_net_codes_reject_ambiguous_references() {
+    let header = minimal_board_header().replace("20260206", "20241229");
+    let body = r#"(segment (start 10 15) (end 14 15) (width 0.3) (layer "F.Cu")
+        (net 1) (uuid "b0000000-0100-4000-8000-000000000001"))"#;
+    for defs in [
+        r#"(net 1 "A") (net 1 "B")"#,
+        r#"(net 1 "A") (net 2 "A")"#,
+        r#"(net 19 "A")"#, // file code 1 is absent even though 1 is the internal code
+    ] {
+        let s = format!("{header}{defs}{body})");
+        assert!(
+            export_snapshot_from_bytes(s.as_bytes(), None, None, ExportOptions::default()).is_err()
+        );
+        assert!(parse_board_copper_snapshot(s.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn legacy_net_codes_round_trip_new_copper() {
+    let header = minimal_board_header().replace("20260206", "20241229");
+    let pcb = format!(
+        r#"{header}
+        (net 0 "") (net 19 "4") (net 4 "GND")
+        (footprint "J1" (layer "F.Cu") (at 10 15) (uuid "a0000000-0100-4000-8000-000000000001")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")
+                (net 19 "4") (uuid "a1000000-0100-4000-8000-000000000001")))
+        (footprint "J2" (layer "F.Cu") (at 25 15) (uuid "a0000000-0100-4000-8000-000000000002")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")
+                (net 19 "4") (uuid "a1000000-0100-4000-8000-000000000002"))))"#
+    );
+    let req = export_snapshot_from_bytes(pcb.as_bytes(), None, None, ExportOptions::default())
+        .unwrap()
+        .input;
+    let bytes = serde_json::to_vec(&req).unwrap();
+    let result = kicad_route_engine::run_with_threads(req, 1);
+    assert_eq!(result.status, Status::Complete);
+    assert!(!result.added_tracks.is_empty());
+    assert!(result.added_tracks.iter().all(|t| t.net == 1));
+    let applied = apply_edits_to_pcb_bytes(pcb.as_bytes(), &result, &bytes).unwrap();
+    let saved = String::from_utf8(applied.bytes).unwrap();
+    let inserted = saved.strip_prefix(pcb.strip_suffix(')').unwrap()).unwrap();
+    assert_eq!(
+        inserted.matches("(net 19)").count(),
+        result.added_tracks.len()
+    );
+    let copper = parse_board_copper_snapshot(saved.as_bytes()).unwrap();
+    assert!(copper.tracks.iter().all(|t| t.net == 1));
+
+    let wrong = pcb.replace(r#"(net 19 "4") (uuid"#, r#"(net 4 "4") (uuid"#);
+    assert_ne!(wrong, pcb);
+    assert!(parse_board_copper_snapshot(wrong.as_bytes()).is_err());
+}
+
+#[test]
 fn legacy_class_net_lists_do_not_label_unmatched_nets() {
     let board = format!(r#"{} (net 1 "VDD") (net 2 "SIG"))"#, minimal_board_header());
     let pro = br#"{"meta":{"version":3},"net_settings":{
@@ -1146,6 +1244,98 @@ fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
             _
         ))
     ));
+}
+
+#[test]
+fn footprint_windows_keep_the_transformed_corners_and_winding() {
+    let window = r#"(footprint "opening" (layer "B.Cu") (at 29 24 90)
+        (fp_rect (start -3 -1) (end 5 2) (fill no) (layer "Edge.Cuts")))"#;
+    let top = "gr_line (start 11 10) (end 49 10)";
+    let rounded = rounded_board_with_top(&[top]);
+    let rect = minimal_board_header();
+    for outer in [rect, rounded.strip_suffix(')').unwrap()] {
+        for version in ["20241229", "20260206"] {
+            // List the right opening first. Both finish on the same scan line.
+            let left = window
+                .replace("29 24 90", "19 24 -270")
+                .replace("B.Cu", "F.Cu");
+            let board = format!("{outer}{window}{left})").replace("20260206", version);
+            let root = parse_single_root(&board, false).unwrap();
+            kicad_route_engine::kicad_format::export::precheck_board(
+                &root,
+                ExportOptions::default(),
+            )
+            .unwrap();
+            let input =
+                export_snapshot_from_bytes(board.as_bytes(), None, None, ExportOptions::default())
+                    .expect("orthogonal footprint opening inside a simple perimeter")
+                    .input;
+            let shape = input.board_outline.unwrap();
+            assert_eq!(shape.polygons.len(), 1);
+            assert_eq!(
+                shape.polygons[0].holes,
+                [
+                    vec![
+                        [18_000_000, 27_000_000],
+                        [21_000_000, 27_000_000],
+                        [21_000_000, 19_000_000],
+                        [18_000_000, 19_000_000],
+                    ],
+                    vec![
+                        [28_000_000, 27_000_000],
+                        [31_000_000, 27_000_000],
+                        [31_000_000, 19_000_000],
+                        [28_000_000, 19_000_000],
+                    ]
+                ]
+            );
+            assert_eq!(shape.curves.len(), if outer == rect { 0 } else { 4 });
+        }
+    }
+}
+
+#[test]
+fn ambiguous_footprint_windows_require_the_native_reader() {
+    let window = r#"(footprint "opening" (layer "F.Cu") (at 20 15 0)
+        (fp_rect (start -3 -1) (end 5 2) (fill no) (layer "Edge.Cuts")))"#;
+    let reject = |board: &str| {
+        assert!(
+            matches!(
+                export_snapshot_from_bytes(board.as_bytes(), None, None, ExportOptions::default()),
+                Err(FormatError::Fallback(FallbackReason::FootprintEdgeCuts, _))
+            ),
+            "{board}"
+        );
+    };
+    let rounded = rounded_board_with_top(&["gr_line (start 11 10) (end 49 10)"]);
+    let inset = window.replace("20 15 0", "14.01 24 0");
+    reject(&format!("{}{inset})", rounded.strip_suffix(')').unwrap()));
+    reject(&format!(
+        "{}{window})",
+        minimal_board_header().replace("20260206", "20240108")
+    ));
+    reject(&format!(
+        r#"{}{window}(gr_circle (center 33 20) (end 34 20) (fill no) (layer "Edge.Cuts")))"#,
+        minimal_board_header()
+    ));
+    for content in [
+        window.replace("20 15 0", "20 15 45"),
+        window.replace("20 15 0", "20 15 90.000001"),
+        window.replace("20 15 0", "3 15"),
+        window.replace("20 15 0", "3.001 15"),
+        window.replace("20 15 0", "0 0"),
+        window.replace("20 15 0", "50 50"),
+        window.replace("20 15 0", "20.0000005 15 0"),
+        window.replace("(at 20 15 0)", ""),
+        window.replace("fill no", "fill yes"),
+        window.replace("end 5 2", "end -3 2"),
+        window.replace("end 5 2", "end 5 2) (radius 0.2"),
+        window.replace("end 5 2", "end 5 2) (end 6 2"),
+        format!("{window}{window}"),
+        format!("{window}{}", window.replace("20 15 0", "28 15 0")),
+    ] {
+        reject(&format!("{}{content})", minimal_board_header()));
+    }
 }
 
 #[test]

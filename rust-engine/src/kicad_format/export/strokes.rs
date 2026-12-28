@@ -283,28 +283,7 @@ impl<'a> Label<'a> {
     // The label's anchor is local to the footprint. The stored text angle
     // and mirror flag already describe how KiCad draws it on the board.
     pub(super) fn on_footprint(mut self, fp: &SexprNode<'_>) -> Option<Self> {
-        if fp.find_children("at").count() != 1 {
-            return None;
-        }
-        let at = fp.find_child("at")?.children();
-        let angle = match at {
-            [_, _] => 0,
-            [_, _, a] => match a.as_str()? {
-                "0" => 0,
-                "90" => 90_000,
-                "180" | "-180" => 180_000,
-                "270" | "-90" => 270_000,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        let origin = [
-            parse_mm_to_nm(at[0].as_str()?, true).ok()?,
-            parse_mm_to_nm(at[1].as_str()?, true).ok()?,
-        ];
-        if origin.iter().any(|n| n.unsigned_abs() > 500_000_000) {
-            return None;
-        }
+        let (origin, angle) = orthogonal_placement(fp)?;
         self.pos = transform_pt(self.pos, origin, angle);
         Some(self)
     }
@@ -437,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn refilled_label_board_keeps_legacy_net_ids_and_numeric_names() {
+    fn refilled_label_board_keeps_assigned_ids_and_numeric_net_names() {
         // Only the original table and the type of drawing are needed
         // from the legacy source. Exercise the normalized copper without
         // requiring the external font in this test.
@@ -451,7 +430,6 @@ mod tests {
         let saved = br#"(kicad_pcb (version 20260206) (generator "pcbnew")
             (general (thickness 1.6))
             (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
-            (net "GND") (net "1")
             (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type solid))
                 (fill no) (layer "Edge.Cuts") (uuid "12000000-0000-4000-8000-000000000001"))
             (segment (start 4 4) (end 6 4) (width 0.25) (layer "F.Cu") (net "1")
@@ -467,8 +445,18 @@ mod tests {
             Some(&source),
         )
         .unwrap();
-        assert_eq!(result.input.tracks[0].net, 7);
-        assert!(result.input.nets.iter().any(|n| n.id == 7 && n.name == "1"));
+        // KiCad assigns IDs 1 and 2 to file codes 1 and 7. The refill
+        // writes only name references. "1" must still select the second net.
+        assert_eq!(result.input.tracks[0].net, 2);
+        assert_eq!(
+            result
+                .input
+                .nets
+                .iter()
+                .map(|n| (n.id, n.name.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, ""), (1, "GND"), (2, "1")]
+        );
     }
 
     #[test]
@@ -512,6 +500,7 @@ mod tests {
         for (rotation, expected) in [
             (0, [11_000_000, 22_000_000]),
             (90, [12_000_000, 19_000_000]),
+            (-270, [12_000_000, 19_000_000]),
             (180, [9_000_000, 18_000_000]),
             (-90, [8_000_000, 21_000_000]),
         ] {

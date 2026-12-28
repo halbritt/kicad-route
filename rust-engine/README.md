@@ -118,6 +118,15 @@ the perimeter, may instead consist of four axis-aligned `gr_line` segments.
 Rust uses the board or project maximum error for circles and preserves
 KiCad's vertex order, winding, cutout order and polygon bounds.
 
+For boards in formats `20241229` and `20260206`, footprints on either
+side can supply up to 512 isolated openings using unfilled `fp_rect`
+shapes on Edge.Cuts. Use quarter turns and a single rectangular perimeter
+with square or four tangent rounded corners. Each dimension and the gap
+between opening boxes must exceed 0.01 mm. The boxes must clear each
+side of the perimeter box by more than the largest corner radius plus
+0.01 mm. Mixed cutout types and openings that meet the perimeter use
+`pcbnew`.
+
 Separate islands can use 2 to 512 unfilled `gr_rect` drawings. Their
 widths, heights and pairwise gaps must exceed 16 nm. Rust orders these
 polygons by descending maximum y, then left to right. Mixed islands
@@ -204,6 +213,12 @@ unlocked generated segment with one end at a junction of two other generated
 segments on the same net and layer. The bridge leaves existing copper and
 coupled routes alone. It reapplies the edits and repeats the native checks.
 Any refill repair uses the remaining work and expansion budgets.
+
+For legacy boards, the reader assigns consecutive positive net IDs in
+declaration order, as KiCad does. Bare numeric references use the file's
+code table. Quoted numbers are net names. The writer uses each net's
+original file code when inserting copper into a numbered board. Ambiguous
+declarations and mismatched pad codes and names stop the operation.
 
 When KiCad upgrades legacy footprint text during refill, it can assign
 random identifiers to new hidden fields. For a full-board route the Rust
