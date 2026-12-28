@@ -267,6 +267,7 @@ pub struct BoardModel {
     hole_spatial: StaticSpatialIndex<DrillGeom>,
     outline_spatial: spatial::OutlineIndex,
     outline_rows: Vec<geometry::PolygonRows>,
+    outline_interior: Option<(CopperAabb, u64)>,
     artwork_spatial: Vec<StaticSpatialIndex<ArtworkGeom>>,
     artwork_graphic_idx: Vec<Vec<usize>>,
     keepout_spatial: Vec<StaticSpatialIndex<KeepoutGeom>>,
@@ -936,12 +937,21 @@ impl BoardModel {
         let hole_spatial = StaticSpatialIndex::new(hole_items);
 
         let outline_spatial = outline_index(input.board_outline.as_ref());
-        let outline_rows = input
+        let outline_rows: Vec<_> = input
             .board_outline
             .iter()
             .flat_map(|outline| &outline.polygons)
             .map(geometry::PolygonRows::new)
             .collect();
+
+        let outline_interior = input.board_outline.as_ref().and_then(|outline| {
+            outline_spatial.interior(|p| {
+                outline_rows
+                    .iter()
+                    .zip(&outline.polygons)
+                    .any(|(rows, poly)| rows.contains(p, poly))
+            })
+        });
 
         let mut per_layer_art: Vec<Vec<(u32, u32, CopperAabb, ArtworkGeom)>> =
             vec![Vec::new(); layer_count];
@@ -1393,6 +1403,7 @@ impl BoardModel {
             hole_spatial,
             outline_spatial,
             outline_rows,
+            outline_interior,
             artwork_spatial,
             artwork_graphic_idx,
             keepout_spatial,
@@ -1729,6 +1740,20 @@ impl Engine {
         &self.layer_names
     }
 
+    #[inline]
+    fn certified_inside(&self, region: CopperAabb, radius: i64) -> bool {
+        let Some((clear, units)) = self.outline_interior else {
+            return false;
+        };
+        let fits = (region.min[0] - radius >= clear.min[0])
+            & (region.max[0] + radius <= clear.max[0])
+            & (region.min[1] - radius >= clear.min[1])
+            & (region.max[1] + radius <= clear.max[1]);
+        // These callers already charged containment. A partial charge or
+        // a control poll must see the original visit sequence.
+        fits && self.work.try_replay(units)
+    }
+
     fn inside_outline(&self, p: Point, outline: &BoardOutline) -> bool {
         self.outline_rows
             .iter()
@@ -1840,11 +1865,13 @@ impl Engine {
         let swept_box = |radius| seg_aabb(region.min, region.max, radius);
         if let Some(outline) = &self.input.board_outline {
             self.work.charge(1)?;
-            if !self.inside_outline(a, outline) || !self.inside_outline(b, outline) {
-                return Ok(false);
-            }
-            if self.near_outline(a, b, width_nm, edge_clr)? {
-                return Ok(false);
+            if !self.certified_inside(region, (width_nm + 1) / 2 + edge_clr) {
+                if !self.inside_outline(a, outline) || !self.inside_outline(b, outline) {
+                    return Ok(false);
+                }
+                if self.near_outline(a, b, width_nm, edge_clr)? {
+                    return Ok(false);
+                }
             }
         }
         if plan.has_areas {
@@ -2697,11 +2724,13 @@ impl Engine {
         }
         if let Some(outline) = &self.input.board_outline {
             self.work.charge(1)?;
-            if !self.inside_outline(at, outline) {
-                return Ok(None);
-            }
-            if self.near_outline(at, at, diam, edge_clr)? {
-                return Ok(None);
+            if !self.certified_inside(CopperAabb { min: at, max: at }, (diam + 1) / 2 + edge_clr) {
+                if !self.inside_outline(at, outline) {
+                    return Ok(None);
+                }
+                if self.near_outline(at, at, diam, edge_clr)? {
+                    return Ok(None);
+                }
             }
         }
         let my_mask = span_mask(start_idx, end_idx);
