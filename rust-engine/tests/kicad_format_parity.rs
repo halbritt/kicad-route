@@ -911,8 +911,7 @@ fn ambiguous_signed_joins_defer_to_the_native_reader() {
     }
 }
 
-#[test]
-fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
+fn rounded_board_with_top(top: &[&str]) -> String {
     let header = minimal_board_header().split("(gr_line").next().unwrap();
     // The bottom-right and top-left arcs and two sides run in reverse.
     let drawings = [
@@ -922,14 +921,88 @@ fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
         "gr_line (start 11 40) (end 49 40)",
         "gr_arc (start 11 10) (mid 10.292893 10.292893) (end 10 11)",
         "gr_line (start 10 39) (end 10 11)",
-        "gr_line (start 49 10) (end 11 10)",
         "gr_arc (start 11 40) (mid 10.292893 39.707107) (end 10 39)",
     ];
     let mut board = header.to_owned();
-    for (i, shape) in drawings.iter().enumerate() {
+    for (i, shape) in drawings.iter().chain(top).enumerate() {
         board.push_str(&format!(r#"({shape} (stroke (width 0.1) (type solid)) (layer "Edge.Cuts") (uuid "10000000-0000-4000-8000-{i:012}"))"#));
     }
     board.push(')');
+    board
+}
+
+#[test]
+fn rounded_split_edges_and_circular_holes_match_kicad() {
+    let read = |extra: &[&str]| {
+        export_snapshot_from_bytes(
+            rounded_board_with_top(extra).as_bytes(),
+            Some(br#"{"board":{"design_settings":{"rules":{"max_error":0.005}}}}"#),
+            None,
+            ExportOptions::default(),
+        )
+        .map(|result| result.input.board_outline.unwrap())
+    };
+    // KiCad 10.0.9 GetBoardPolygonOutlines, including the starting
+    // vertex and every collinear point in the closed contour.
+    let split = read(&[
+        "gr_line (start 25.25 10) (end 11 10)",
+        "gr_line (start 25.25 10) (end 49 10)",
+    ])
+    .unwrap();
+    assert_eq!(
+        sha256_hex(&serde_json::to_vec(&split.polygons[0].outer).unwrap()),
+        "bea7261e4bee9c77096fc31d22e001089164504c45d98c6376abb786f69718d9"
+    );
+    let notch = [
+        "gr_line (start 11 10) (end 20 10)",
+        "gr_line (start 20 10) (end 20 14)",
+        "gr_line (start 20 14) (end 25 14)",
+        "gr_line (start 25 14) (end 25 10)",
+        "gr_line (start 25 10) (end 49 10)",
+    ];
+    let with_holes = |extra: &[&str]| read(&[&notch[..], extra].concat());
+    let outline = with_holes(&[
+        "gr_circle (center 31 32) (end 31.55 32) (fill no)",
+        "gr_circle (center 18.7 32) (end 19.25 32) (fill no)",
+        "gr_circle (center 36 20) (end 36.65 20) (fill no)",
+    ])
+    .unwrap();
+    assert_eq!(outline.curves.len(), 7);
+    assert_eq!(
+        sha256_hex(&serde_json::to_vec(&outline.polygons[0].outer).unwrap()),
+        "405da9531db40ee458d02a621d7dd040c8584594bc4326f9517538bfd4834d39"
+    );
+    assert_eq!(
+        sha256_hex(&serde_json::to_vec(&outline.polygons[0].holes).unwrap()),
+        "09efb5348abe5d4b9a4e72cc787a56bd912376ec7cf1d80b8ba56083eb215c2d"
+    );
+    // The first circle lies wholly inside the notch. The remaining ones
+    // touch the notch, cross a rounded corner or touch the outer side.
+    for hole in [
+        "gr_circle (center 22 12) (end 22.5 12) (fill no)",
+        "gr_circle (center 19 12) (end 20 12) (fill no)",
+        "gr_circle (center 10.6 10.6) (end 11.15 10.6) (fill no)",
+        "gr_circle (center 11 22) (end 12 22) (fill no)",
+    ] {
+        assert!(matches!(
+            with_holes(&[hole]),
+            Err(FormatError::Fallback(..))
+        ));
+    }
+    assert!(matches!(
+        read(&[
+            "gr_line (start 11 10) (end 30 10)",
+            "gr_line (start 30 10) (end 23 10)",
+            "gr_line (start 23 10) (end 49 10)",
+        ]),
+        Err(FormatError::Fallback(..))
+    ));
+}
+
+#[test]
+fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
+    let header = minimal_board_header().split("(gr_line").next().unwrap();
+    let board = rounded_board_with_top(&["gr_line (start 49 10) (end 11 10)"]);
     let export = |source: &str, error: &str| {
         let pro =
             format!(r#"{{"board":{{"design_settings":{{"rules":{{"max_error":{error}}}}}}}}}"#);

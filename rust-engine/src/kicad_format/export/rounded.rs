@@ -89,6 +89,13 @@ fn circle(node: &SexprNode<'_>) -> Result<Circle, FormatError> {
 }
 
 impl Circle {
+    fn curve(&self) -> OutlineCurve {
+        OutlineCurve::Circle {
+            center: self.center,
+            radius_nm: self.r,
+        }
+    }
+
     fn ring(&self, max_error: Option<i64>) -> Result<(Bounds, Vec<Point>), FormatError> {
         let mut ring = arc_points(self.r, max_error, PI, self.center, [1, 0], [0, 1])?;
         // KiCad starts the full turn on the positive x-axis, regardless
@@ -230,10 +237,6 @@ impl Primitives {
         self,
         max_error: Option<i64>,
     ) -> Result<(Bounds, Option<BoardOutline>), FormatError> {
-        let curve = |c: &Circle| OutlineCurve::Circle {
-            center: c.center,
-            radius_nm: c.r,
-        };
         let single = |outer, holes| vec![OutlinePolygon { outer, holes }];
         let (bounds, polygons, mut curves) = match self {
             Self::Separate(mut parts) => {
@@ -259,10 +262,10 @@ impl Primitives {
                 // at minimum y. The extra vertex is on the positive x-axis.
                 let n = ring.len() - 1;
                 ring.rotate_left(3 * n / 4 + 2);
-                (bounds, single(ring, Vec::new()), vec![curve(&c)])
+                (bounds, single(ring, Vec::new()), vec![c.curve()])
             }
             Self::Rectangle(bounds, rectangles, circles) => {
-                let curves = circles.iter().map(curve).collect();
+                let curves = circles.iter().map(Circle::curve).collect();
                 let holes = cutouts(bounds, rectangles, circles, max_error)?;
                 (bounds, single(rectangle_ring(bounds), holes), curves)
             }
@@ -330,6 +333,7 @@ mod joined;
 
 pub(super) struct Rounded {
     geometry: Perimeter,
+    circles: Vec<Circle>,
     curves: Vec<OutlineCurve>,
 }
 
@@ -366,14 +370,22 @@ fn ordered(a: Point, b: Point) -> (Point, Point) {
 // midpoint distinguishes a circular arc from a straight line.
 type Edges = BTreeMap<(Point, Point), Option<Point>>;
 
-fn read_edges(root: &SexprNode<'_>) -> Result<Vec<Piece>, FormatError> {
+fn read_edges(root: &SexprNode<'_>) -> Result<(Vec<Piece>, Vec<Circle>), FormatError> {
     let mut pieces = Vec::new();
+    let mut circles = Vec::new();
     for n in root
         .children()
         .iter()
         .filter(|n| node_layer_name(n) == Some("Edge.Cuts"))
     {
+        if circles.len() + pieces.len() >= MAX_EDGES {
+            return Err(fallback());
+        }
         let is_arc = match n.head() {
+            Some("gr_circle") => {
+                circles.push(circle(n)?);
+                continue;
+            }
             Some("gr_arc") => true,
             Some("gr_line") => false,
             _ => return Err(fallback()),
@@ -403,7 +415,6 @@ fn read_edges(root: &SexprNode<'_>) -> Result<Vec<Piece>, FormatError> {
         let start = point("start")?;
         let end = point("end")?;
         if start == end
-            || pieces.len() == MAX_EDGES
             || start
                 .into_iter()
                 .chain(end)
@@ -423,7 +434,7 @@ fn read_edges(root: &SexprNode<'_>) -> Result<Vec<Piece>, FormatError> {
     if pieces.iter().all(|p| p.mid.is_none()) {
         return Err(fallback());
     }
-    Ok(pieces)
+    Ok((pieces, circles))
 }
 
 struct Midpoints {
@@ -539,8 +550,8 @@ fn trace_contour(
             Some(midpoints.turn(a, b, mid, enter, exit)?)
         } else {
             let dir = direction(a, b)?;
-            // Collinear edges can be simplified away by KiCad.
-            if edges[&ordered(b, next)].is_none() && direction(b, next)?[0].abs() == dir[0].abs() {
+            // Reject a reversal but retain intermediate points along a straight edge.
+            if edges[&ordered(b, next)].is_none() && direction(b, next)? == dir.map(|x| -x) {
                 return Err(fallback());
             }
             None
@@ -566,7 +577,7 @@ fn trace_contour(
 }
 
 pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
-    let pieces = read_edges(root)?;
+    let (pieces, circles) = read_edges(root)?;
     let mut edges = Edges::new();
     for p in &pieces {
         if edges.insert(ordered(p.start, p.end), p.mid).is_some() {
@@ -577,6 +588,7 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
         .iter()
         .filter_map(|(&(start, end), &mid)| mid.map(|mid| OutlineCurve::Arc { start, mid, end }))
         .collect();
+    curves.extend(circles.iter().map(Circle::curve));
     curves.sort_unstable();
     if pieces.iter().any(|p| {
         p.start
@@ -584,9 +596,13 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
             .chain(p.end)
             .any(|v| v < 0 || v % 100 != 0)
     }) {
+        if !circles.is_empty() {
+            return Err(fallback());
+        }
         let shape = joined::Joined::parse(&pieces)?;
         return Ok(Rounded {
             geometry: Perimeter::Joined(Box::new(shape)),
+            circles,
             curves,
         });
     }
@@ -620,6 +636,12 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
     let mut contours = contours.into_iter();
     let outer = contours.next().ok_or_else(fallback)?;
     let mut contours: Vec<_> = contours.collect();
+    if !circles.is_empty() {
+        if !contours.is_empty() {
+            return Err(fallback());
+        }
+        outer.check_circle_gaps(&circles)?;
+    }
     if !contours.is_empty() {
         let inset = outer.corner_inset()? + CHAIN_NM;
         for (i, hole) in contours.iter().enumerate() {
@@ -636,6 +658,7 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
     }
     Ok(Rounded {
         geometry: Perimeter::Aligned(outer, contours),
+        circles,
         curves,
     })
 }
@@ -649,6 +672,32 @@ fn direction(a: Point, b: Point) -> Result<Point, FormatError> {
 }
 
 impl Contour {
+    // Each straight section or tangent quarter turn lies in the box
+    // between its ends. Semicircular slots extend outside that box.
+    // Keep circular cutouts away from both the curve and its chords.
+    fn check_circle_gaps(&self, circles: &[Circle]) -> Result<(), FormatError> {
+        for (i, (start, turn)) in self.sections.iter().enumerate() {
+            if turn.as_ref().is_some_and(|t| t.half_angle != FRAC_PI_4) {
+                return Err(fallback());
+            }
+            let end = self.sections[(i + 1) % self.sections.len()].0;
+            let section = Bounds {
+                min: std::array::from_fn(|j| start[j].min(end[j])),
+                max: std::array::from_fn(|j| start[j].max(end[j])),
+            };
+            for c in circles {
+                let disk = Bounds {
+                    min: c.center.map(|v| v - c.r),
+                    max: c.center.map(|v| v + c.r),
+                };
+                if !apart(&section, &disk, CHAIN_NM) {
+                    return Err(fallback());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn corner_inset(&self) -> Result<i64, FormatError> {
         let mut inset = 0;
         if self.sections.len() != 8 {
@@ -708,9 +757,18 @@ impl Rounded {
             Perimeter::Aligned(outside, windows) => {
                 let bounds = outside.bounds;
                 let mut outer = outside.ring(max_error)?;
-                // KiCad starts after the first horizontal line.
-                outer.rotate_left(2);
-                let mut holes = Vec::with_capacity(windows.len());
+                // Disjoint disks can still be outside a concave perimeter.
+                if self
+                    .circles
+                    .iter()
+                    .any(|c| !geometry::point_in_simple_polygon(c.center, &outer))
+                {
+                    return Err(fallback());
+                }
+                // Start just past the first connected run along the top.
+                let count = outer.iter().take_while(|p| p[1] == bounds.min[1]).count();
+                outer.rotate_left(count);
+                let mut holes = cutouts(bounds, Vec::new(), self.circles, max_error)?;
                 for hole in windows {
                     holes.push(hole_ring(hole.ring(max_error)?));
                 }

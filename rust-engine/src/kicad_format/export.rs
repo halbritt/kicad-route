@@ -862,6 +862,11 @@ pub(crate) fn check_pcb_text_variables(
     Ok(())
 }
 
+fn has_edge_arcs(root: &SexprNode<'_>) -> bool {
+    root.find_children("gr_arc")
+        .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
+}
+
 /// Pre-check a `.kicad_pcb` AST for C++-only features that require `pcbnew` fallback under
 /// `--bridge-mode auto` (or `Unsupported` under `--bridge-mode rust`).
 pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<(), FormatError> {
@@ -934,7 +939,8 @@ pub fn precheck_board(root: &SexprNode<'_>, options: ExportOptions) -> Result<()
             "gr_rect" | "gr_circle" | "gr_arc"
                 if !checked_outline && node_layer_name(child) == Some("Edge.Cuts") =>
             {
-                if tag == "gr_arc" {
+                // A circle may precede the arcs of the outer boundary.
+                if tag == "gr_arc" || has_edge_arcs(root) {
                     rounded::parse(root)?;
                 } else {
                     rounded::primitives(root)?;
@@ -1426,16 +1432,13 @@ fn parse_board_bounds_and_outline(
         let (bounds, outline) = polygon_primitive(root, poly)?;
         return Ok((bounds, Some(outline)));
     }
+    if has_edge_arcs(root) {
+        return rounded::parse(root)?.outline(max_error);
+    }
     if root.children().iter().any(|n| {
         matches!(n.head(), Some("gr_rect" | "gr_circle")) && node_layer_name(n) == Some("Edge.Cuts")
     }) {
         return rounded::primitives(root)?.outline(max_error);
-    }
-    if root
-        .find_children("gr_arc")
-        .any(|n| node_layer_name(n) == Some("Edge.Cuts"))
-    {
-        return rounded::parse(root)?.outline(max_error);
     }
     let mut edges: Vec<(Point, Point)> = Vec::new();
     for gr in root.find_children("gr_line") {
