@@ -469,7 +469,7 @@ fn second_sweep_exhaustion_restores_the_limit_and_first_edits() {
         let empty = BTreeSet::new();
         let edges = Boundaries::build(e)?;
         let original = tracks(e);
-        assert!(sweep(e, &pads, &empty, &empty, Some(&edges))?);
+        assert!(sweep(e, &pads, &empty, &empty, Some(&edges))?.changed);
         let first = tracks(e);
         assert_ne!(first, original);
         let start = e.work_used();
@@ -903,6 +903,7 @@ fn diagonal_jog_checks_taps_terminals_and_clearance() {
                 &fixed,
                 &BTreeSet::new(),
                 &edges,
+                steps::Placement::Centered,
             )?;
             assert!(e.work_used() > cost);
             let after = tracks(e);
@@ -915,6 +916,100 @@ fn diagonal_jog_checks_taps_terminals_and_clearance() {
                 assert_eq!(e.components(1)?.len(), 1);
             } else {
                 assert_eq!(before, after, "{guard}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn diagonal_jog_can_shift_away_from_an_obstacle_with_both_approaches_intact() {
+    // The middle crossing at (50, 30) goes through a pad on a different
+    // net. Sliding the diagonal toward C leaves both original tangents.
+    for guard in ["clear", "tap", "reference"] {
+        let mut q = input();
+        q.layers = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+            .map(String::from)
+            .to_vec();
+        q.pads[1].at = [14, 10];
+        let mut obstacle = q.pads[1].clone();
+        obstacle.at = [40, 20];
+        obstacle.id = "20000000-0000-4000-8000-000000000005".into();
+        obstacle.net = 2;
+        q.pads.push(obstacle);
+        if guard == "reference" {
+            // The shifted diagonal crosses this island twice. Neither
+            // approach nor the original middle leg crossed its boundary.
+            let island = [[25, 15], [31, 15], [31, 19], [25, 19]];
+            q.zones.push(
+                serde_json::from_value(json!({
+                    "id":"30000000-0000-4000-8000-000000000001","net":2,
+                    "layers":["In1.Cu"],"connection":"solid","refillable":true,"filled":true,
+                    "outer":island,"layer_fills":[{"layer":"In1.Cu","polygons":[{"outer":island}]}]
+                }))
+                .unwrap(),
+            );
+        }
+        let mut e = Engine::new(q).unwrap();
+        e.operation(|tx| {
+            let e = &mut *tx.engine;
+            route(e)?;
+            if guard == "tap" {
+                e.insert_edges(1, vec![track([50, 24], [68, 24])])?;
+            }
+            assert!(!e.legal_edge_on(1, 0, [30, 10], [70, 50])?);
+            assert!(e.legal_edge_on(1, 0, [21, 10], [61, 50])?);
+            let before = tracks(e);
+            let edges = Boundaries::build(e)?;
+            let pads = BTreeMap::from([(1, vec![0, 1, 2])]);
+            let fixed = BTreeSet::new();
+            let vias = BTreeSet::new();
+            let run = |e: &mut Engine, placement| {
+                steps::shorten(e, &pads, &fixed, &vias, &edges, placement)
+            };
+            let first = run(e, steps::Placement::Centered)?;
+            assert!(!first.changed && first.blocked_jog);
+            assert_eq!(before, tracks(e));
+            if guard == "clear" {
+                let start = e.work_used();
+                let limit = e.limits().max_work;
+                let exhausted = optional(e, |e| {
+                    let step = run(e, steps::Placement::Shifted)?;
+                    assert!(step.changed);
+                    e.work.charge(e.work.remaining() + 1)?;
+                    Ok(step)
+                })?;
+                assert!(!exhausted.changed);
+                assert_eq!(tracks(e), before);
+                assert_eq!(e.limits().max_work, limit);
+                assert!(e.work_used() > start && e.work_used() <= start + (limit - start) / 8);
+                let cancel = optional(e, |e| {
+                    assert!(run(e, steps::Placement::Shifted)?.changed);
+                    Err(Failure::new(
+                        Status::Cancelled,
+                        "cancel after moving the diagonal",
+                    ))
+                });
+                assert!(matches!(cancel,Err(f) if f.status==Status::Cancelled));
+                assert_eq!(tracks(e), before);
+                assert_eq!(e.limits().max_work, limit);
+            }
+            let changed = optional(e, |e| run(e, steps::Placement::Shifted))?.changed;
+            let after = tracks(e);
+            if guard != "clear" {
+                assert!(!changed);
+                assert_eq!(before, after);
+            } else {
+                assert!(
+                    changed,
+                    "a clear offset exists beside the blocked middle diagonal"
+                );
+                assert_eq!(after.len(), 3);
+                assert!(after.iter().any(|t| far(t, A) == Some([21, 10])));
+                assert!(after.iter().any(|t| far(t, [21, 10]) == Some([61, 50])));
+                assert!(after.iter().any(|t| far(t, D) == Some([61, 50])));
+                assert_eq!(e.components(1)?.len(), 1);
             }
             Ok(())
         })

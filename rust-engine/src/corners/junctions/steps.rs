@@ -8,10 +8,30 @@ struct Cut {
     exit: Point,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Placement {
+    Centered,
+    Shifted,
+}
+
+// The closest balanced position can be blocked. Bisect the space
+// remaining on each side, then bisect toward the center once more.
+// For either side the distances are distinct unless rounded to zero.
+fn positions(lo: i64, center: i64, hi: i64) -> impl Iterator<Item = i64> {
+    [2, 4].into_iter().flat_map(move |divisor| {
+        [
+            center - (center - lo) / divisor,
+            center + (hi - center) / divisor,
+        ]
+        .into_iter()
+        .filter(move |&s| s != center)
+    })
+}
+
 // A-B and C-D point the same way, perpendicular to B-C. Crossing at
 // distance s along B-C removes s at B and h-s at C. The added diagonal
 // has length sqrt(2)*h and replaces exactly 2*h of axial copper.
-fn cut([a, b, c, d]: [Point; 4], width: i64) -> Option<Cut> {
+fn cuts([a, b, c, d]: [Point; 4], width: i64) -> Option<impl Iterator<Item = Cut>> {
     let along = match (b[0] == c[0], b[1] == c[1]) {
         (true, false) => 0,
         (false, true) => 1,
@@ -33,14 +53,20 @@ fn cut([a, b, c, d]: [Point; 4], width: i64) -> Option<Cut> {
     if lo > hi {
         return None;
     }
-    let s = (h / 2).clamp(lo, hi);
-    let mut enter = b;
-    let mut cross = b;
-    let mut exit = c;
-    enter[along] -= dir * s;
-    cross[across] += (c[across] - b[across]).signum() * s;
-    exit[along] += dir * (h - s);
-    Some(Cut { enter, cross, exit })
+    let center = (h / 2).clamp(lo, hi);
+    Some(
+        std::iter::once(center)
+            .chain(positions(lo, center, hi))
+            .map(move |s| {
+                let mut enter = b;
+                let mut cross = b;
+                let mut exit = c;
+                enter[along] -= dir * s;
+                cross[across] += (c[across] - b[across]).signum() * s;
+                exit[along] += dir * (h - s);
+                Cut { enter, cross, exit }
+            }),
+    )
 }
 
 pub(super) fn shorten(
@@ -49,8 +75,9 @@ pub(super) fn shorten(
     fixed: &BTreeSet<u32>,
     via_nets: &BTreeSet<u32>,
     faces: &Boundaries,
-) -> Result<bool, Failure> {
-    let mut changed = false;
+    placement: Placement,
+) -> Result<Sweep, Failure> {
+    let mut pass = Sweep::default();
     let stop = e.work.used() + e.work.remaining() / 4;
     for (&net, pins) in pads {
         if e.work.used() >= stop {
@@ -69,19 +96,19 @@ pub(super) fn shorten(
         {
             continue;
         }
-        let Some(edit) = plan(e, net, pins, faces, stop)? else {
+        let Some(edit) = plan(e, net, pins, faces, stop, placement, &mut pass.blocked_jog)? else {
             continue;
         };
         let result = e
             .transaction(|tx| apply(tx.engine, net, edit))
             .map_err(Failure::from);
         match result {
-            Ok(()) => changed = true,
+            Ok(()) => pass.changed = true,
             Err(err) if err.status == Status::Unroutable => (),
             Err(err) => return Err(err),
         }
     }
-    Ok(changed)
+    Ok(pass)
 }
 
 fn other(ids: &[usize], i: usize) -> Option<usize> {
@@ -98,6 +125,8 @@ fn plan(
     pins: &[usize],
     faces: &Boundaries,
     stop: u64,
+    placement: Placement,
+    blocked: &mut bool,
 ) -> Result<Option<Edit>, Failure> {
     let source = e.copper.net_generated_tracks(net);
     let n = source.len();
@@ -159,79 +188,98 @@ fn plan(
         if u.locked || v.locked || u.width_nm != w || v.width_nm != w {
             continue;
         }
-        let Some(Cut {
-            enter: x,
-            cross: p,
-            exit: y,
-        }) = cut([a, b, c, d], w)
-        else {
+        let Some(options) = cuts([a, b, c, d], w) else {
             continue;
         };
         if w != e.effective_rules.track_width_for(net, &mid.layer)? {
             continue;
         }
-        if !e.legal_edge_on(net, layer, x, y)?
-            || !e.legal_edge_on(net, layer, a, x)?
-            || !e.legal_edge_on(net, layer, y, d)?
-        {
-            continue;
-        }
-        let segment = |start, end| Track {
-            start,
-            end,
-            ..mid.clone()
-        };
-        let diagonal = segment(x, y);
-        if !crate::corners::parallel::clear(e, layer, [u, v], &diagonal)? {
-            continue;
-        }
-        // Split the diagonal where it crosses the old center leg.
-        // Check each removed corner against its original reference.
-        if !faces.clear(e, layer, [x, b, p, p])? || !faces.clear(e, layer, [p, c, y, y])? {
-            continue;
-        }
-        // The unchanged portions extend to the original ends in their
-        // original directions. The whole removed region and its replacement
-        // must be free of taps, including contacts away from track centers.
-        let changes = [segment(x, b), mid.clone(), segment(c, y), diagonal];
-        let units = 6 * n as u64 + 4 * (pins.len() + vias.len()) as u64;
-        if e.work.used().saturating_add(units) >= stop {
-            break;
-        }
-        e.work.charge_each(units)?;
-        for (idx, t) in proposed.iter().enumerate() {
-            if [i, j, k].contains(&idx) {
+        'position: for (index, cut) in options.enumerate() {
+            match (placement, index) {
+                (Placement::Centered, 0) => (),
+                (Placement::Centered, _) => {
+                    // Reaching a second position means the center failed
+                    // and there is a distinct way to place this diagonal.
+                    *blocked = true;
+                    break;
+                }
+                (Placement::Shifted, 0) => continue,
+                (Placement::Shifted, _) => {
+                    if e.work.used() >= stop {
+                        break 'step;
+                    }
+                    e.work.charge_each(16)?;
+                }
+            }
+            let Cut {
+                enter: x,
+                cross: p,
+                exit: y,
+            } = cut;
+            if !e.legal_edge_on(net, layer, x, y)?
+                || !e.legal_edge_on(net, layer, a, x)?
+                || !e.legal_edge_on(net, layer, y, d)?
+            {
                 continue;
             }
-            if t.layer != mid.layer {
-                if overlaid(&changes[3], t) {
-                    continue 'step;
-                }
-            } else if changes.iter().any(|leg| geometry::tracks_connect(t, leg)) {
-                continue 'step;
-            }
-        }
-        for item in pins
-            .iter()
-            .map(|&z| Copper::Pad(&e.input.pads[z]))
-            .chain(vias.iter().map(|&v| Copper::Via(v)))
-        {
-            for leg in &changes {
-                if item.native_contact(Copper::Track(leg), &e.layer_names, &e.work)? {
-                    continue 'step;
-                }
-            }
-        }
-        for (idx, start, end) in [(i, a, x), (j, x, y), (k, y, d)] {
-            used[idx] = true;
-            proposed[idx].start = start;
-            proposed[idx].end = end;
-            edit.old.push(source[idx].clone());
-            edit.new.push(PathEdge::Track {
+            let segment = |start, end| Track {
                 start,
                 end,
-                layer: layer as u8,
-            });
+                ..mid.clone()
+            };
+            let diagonal = segment(x, y);
+            if !crate::corners::parallel::clear(e, layer, [u, v], &diagonal)? {
+                continue;
+            }
+            // Split the diagonal where it crosses the old center leg.
+            // Check each removed corner against its original reference.
+            if !faces.clear(e, layer, [x, b, p, p])? || !faces.clear(e, layer, [p, c, y, y])? {
+                continue;
+            }
+            // The unchanged portions extend to the original ends in their
+            // original directions. The whole removed region and its replacement
+            // must be free of taps, including contacts away from track centers.
+            let changes = [segment(x, b), mid.clone(), segment(c, y), diagonal];
+            let units = 6 * n as u64 + 4 * (pins.len() + vias.len()) as u64;
+            if e.work.used().saturating_add(units) >= stop {
+                break 'step;
+            }
+            e.work.charge_each(units)?;
+            for (idx, t) in proposed.iter().enumerate() {
+                if [i, j, k].contains(&idx) {
+                    continue;
+                }
+                if t.layer != mid.layer {
+                    if overlaid(&changes[3], t) {
+                        continue 'position;
+                    }
+                } else if changes.iter().any(|leg| geometry::tracks_connect(t, leg)) {
+                    continue 'position;
+                }
+            }
+            for item in pins
+                .iter()
+                .map(|&z| Copper::Pad(&e.input.pads[z]))
+                .chain(vias.iter().map(|&v| Copper::Via(v)))
+            {
+                for leg in &changes {
+                    if item.native_contact(Copper::Track(leg), &e.layer_names, &e.work)? {
+                        continue 'position;
+                    }
+                }
+            }
+            for (idx, start, end) in [(i, a, x), (j, x, y), (k, y, d)] {
+                used[idx] = true;
+                proposed[idx].start = start;
+                proposed[idx].end = end;
+                edit.old.push(source[idx].clone());
+                edit.new.push(PathEdge::Track {
+                    start,
+                    end,
+                    layer: layer as u8,
+                });
+            }
+            continue 'step;
         }
     }
     Ok((!edit.old.is_empty()).then_some(edit))
@@ -240,6 +288,29 @@ fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cut(points: [Point; 4], width: i64) -> Option<Cut> {
+        cuts(points, width)?.next()
+    }
+
+    #[test]
+    fn shifted_positions_are_distinct_and_leave_an_approach_on_both_sides() {
+        assert_eq!(
+            positions(12, 20, 38).collect::<Vec<_>>(),
+            vec![16, 29, 18, 24]
+        );
+        assert_eq!(positions(1, 1, 2).count(), 0);
+        for lo in 1..=20 {
+            for mid in lo..=20 {
+                for hi in mid..=20 {
+                    let mut seen = BTreeSet::new();
+                    for s in positions(lo, mid, hi) {
+                        assert!(lo < s && s < hi && s != mid && seen.insert(s));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn diagonal_jog_preserves_both_tangents_in_all_orientations() {
@@ -253,6 +324,18 @@ mod tests {
                             [y * dy, x * dx]
                         }
                     };
+                    let jog = [p(0, 0), p(18, 0), p(18, 16), p(40, 16)];
+                    let options: Vec<_> = cuts(jog, 3).unwrap().collect();
+                    assert_eq!(options.len(), 5);
+                    for choice in options {
+                        let span =
+                            |a: Point, b: Point| (a[0] - b[0]).abs().max((a[1] - b[1]).abs());
+                        let dist = span(jog[1], choice.cross);
+                        assert_eq!(choice.enter, p(18 - dist, 0));
+                        assert_eq!(choice.cross, p(18, dist));
+                        assert_eq!(choice.exit, p(34 - dist, 16));
+                        assert!(span(jog[0], choice.enter) >= 3 && span(choice.exit, jog[3]) >= 3);
+                    }
                     let [a, b, c, d] = [p(0, 0), p(4, 0), p(4, 10), p(20, 10)];
                     let got = cut([a, b, c, d], 2).unwrap();
                     assert_eq!(

@@ -12,6 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod steps;
 
+#[derive(Default)]
+struct Sweep {
+    changed: bool,
+    blocked_jog: bool,
+}
+
 pub(super) fn shorten(
     engine: &mut Engine,
     pads: &BTreeMap<u32, Vec<usize>>,
@@ -31,9 +37,19 @@ pub(super) fn shorten(
     // Partial cuts are optional. Stop probing while most work is
     // still available for subsequent cleanup and verification.
     let boundaries = deferred.then(|| Boundaries::build(engine)).transpose()?;
-    let changed = sweep(engine, pads, fixed, via_nets, boundaries.as_ref())?;
-    if let Some(edges) = boundaries.as_ref().filter(|_| changed) {
-        revisit(engine, pads, fixed, via_nets, edges)?;
+    let pass = sweep(engine, pads, fixed, via_nets, boundaries.as_ref())?;
+    if let Some(edges) = &boundaries {
+        let mut blocked = pass.blocked_jog;
+        if pass.changed {
+            blocked |= revisit(engine, pads, fixed, via_nets, edges)?.blocked_jog;
+        }
+        // Try the cheaper centered cuts first, including the shared-leg
+        // sweep. An optional search must not undo any of those edits.
+        if blocked {
+            optional(engine, |e| {
+                steps::shorten(e, pads, fixed, via_nets, edges, steps::Placement::Shifted)
+            })?;
+        }
     }
     Ok(())
 }
@@ -47,27 +63,33 @@ fn revisit(
     fixed: &BTreeSet<u32>,
     via_nets: &BTreeSet<u32>,
     edges: &Boundaries,
-) -> Result<(), Failure> {
+) -> Result<Sweep, Failure> {
+    optional(engine, |e| sweep(e, pads, fixed, via_nets, Some(edges)))
+}
+
+fn optional(
+    engine: &mut Engine,
+    run: impl FnOnce(&mut Engine) -> Result<Sweep, Failure>,
+) -> Result<Sweep, Failure> {
     let limit = engine.limits().max_work;
     let allowance = engine.work.remaining() / 8;
     if allowance == 0 {
-        return Ok(());
+        return Ok(Sweep::default());
     }
     engine.work.set_max_work(engine.work.used() + allowance);
-    let result = engine.transaction(|tx| sweep(tx.engine, pads, fixed, via_nets, Some(edges)));
+    let result = engine.transaction(|tx| run(tx.engine));
     engine.work.set_max_work(limit);
     match result.map_err(Failure::from) {
-        Ok(_) => Ok(()),
-        // The second transaction has rolled back. It needs an extra
-        // frame and journal space beyond the first sweep. Neither is
-        // required to keep that sweep. Always propagate cancellation.
+        Ok(pass) => Ok(pass),
+        // Only this transaction has rolled back. It needs an extra
+        // frame and journal space. Always propagate cancellation.
         Err(err)
             if matches!(
                 err.status,
                 Status::WorkExhausted | Status::JournalExhausted | Status::NestingExhausted
             ) =>
         {
-            Ok(())
+            Ok(Sweep::default())
         }
         Err(err) => Err(err),
     }
@@ -79,7 +101,7 @@ fn sweep(
     fixed: &BTreeSet<u32>,
     via_nets: &BTreeSet<u32>,
     boundaries: Option<&Boundaries>,
-) -> Result<bool, Failure> {
+) -> Result<Sweep, Failure> {
     let mut changed = false;
     let stop = engine.work.used() + engine.work.remaining() / 8;
     for (&net, pins) in pads {
@@ -103,10 +125,20 @@ fn sweep(
     }
     // A diagonal across two bends can change an outer pour. Only try
     // this with the reference checks of the multilayer post-refill pass.
-    if let Some(edges) = boundaries {
-        changed |= steps::shorten(engine, pads, fixed, via_nets, edges)?;
-    }
-    Ok(changed)
+    let mut result = if let Some(edges) = boundaries {
+        steps::shorten(
+            engine,
+            pads,
+            fixed,
+            via_nets,
+            edges,
+            steps::Placement::Centered,
+        )?
+    } else {
+        Sweep::default()
+    };
+    result.changed |= changed;
+    Ok(result)
 }
 
 struct Edit {

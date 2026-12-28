@@ -45,6 +45,14 @@ the diagonal against the adjacent inner pour boundaries. Any tap, pad or
 via touching the changed region blocks the cut. KiCad refills and checks
 the candidate again before publication.
 
+For a jog of height *h*, a 45° line can replace the same amount of copper
+at several positions. The first pass uses the crossing closest to the
+middle of the jog. If it is blocked, a final pass tries halfway from that
+crossing toward either end of the usable interval, then a quarter of the
+way. Each distinct position has to pass the same checks. The final pass
+uses at most one eighth of the remaining work. Running out of work in
+that pass leaves the earlier edits in place.
+
 Two bends can share a segment, so a first cut can leave a second
 opportunity. After a successful multilayer edit the router checks the
 updated joins once more against the same inner plane boundaries. This
