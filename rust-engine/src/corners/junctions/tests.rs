@@ -1014,3 +1014,135 @@ fn diagonal_jog_can_shift_away_from_an_obstacle_with_both_approaches_intact() {
         .unwrap();
     }
 }
+
+#[test]
+fn return_leg_keeps_approaches_taps_and_reference_copper() {
+    // Both arms go left from B and C. The full inward shift would
+    // cut through the end pad. A smaller one clears all three pads.
+    for guard in [
+        "free",
+        "tap",
+        "landing",
+        "reference",
+        "clearance",
+        "fixed",
+        "storage",
+        "budget",
+    ] {
+        let mut board = input();
+        board.layers = ["F.Cu", "B.Cu"].map(String::from).to_vec();
+        let end = [26, 50];
+        board.pads[1].at = [14, 10];
+        board.pads[2].at = end;
+        if guard == "reference" {
+            let island = [[31, 20], [41, 20], [41, 40], [31, 40]];
+            board.zones.push(
+                serde_json::from_value(json!({
+                    "id":"30000000-0000-4000-8000-000000000001","net":2,
+                    "layers":["B.Cu"],"connection":"solid","refillable":true,"filled":true,
+                    "outer":island,"layer_fills":[{"layer":"B.Cu","polygons":[{"outer":island}]}]
+                }))
+                .unwrap(),
+            );
+        }
+        if guard == "clearance" {
+            let mut obstacle = board.pads[0].clone();
+            obstacle.at = [36, 30];
+            obstacle.net = 2;
+            obstacle.id = "20000000-0000-4000-8000-000000000005".into();
+            board.pads.push(obstacle);
+        }
+        let mut engine = Engine::new(board).unwrap();
+        engine
+            .operation(|tx| {
+                let e = &mut *tx.engine;
+                e.insert_edges(1, vec![track(B, A), track(B, C), track(end, C)])?;
+                if guard == "tap" {
+                    e.insert_edges(1, vec![track([50, 22], [73, 22])])?;
+                }
+                let before = tracks(e);
+                let pads = BTreeMap::from([(1, vec![0, 1, 2])]);
+                let fixed = if guard == "fixed" {
+                    BTreeSet::from([1])
+                } else {
+                    BTreeSet::new()
+                };
+                let attempted = std::cell::Cell::new(false);
+                let near = |e: &Engine, t: &Track| {
+                    attempted.set(true);
+                    match guard {
+                        "storage" => e.work.search_storage(usize::MAX)?,
+                        "budget" => e.work.charge(e.work.remaining() + 1)?,
+                        _ => (),
+                    }
+                    Ok(guard == "landing" && far(t, A).is_some())
+                };
+                let sweep = steps::shorten(
+                    e,
+                    &pads,
+                    &fixed,
+                    &BTreeSet::new(),
+                    steps::Placement::Landings(&near),
+                )?;
+                let after = tracks(e);
+                if matches!(guard, "storage" | "budget") {
+                    assert!(attempted.get());
+                }
+                if guard == "free" {
+                    assert!(sweep.changed, "the middle segment can move toward the pads");
+                    assert_eq!(after.len(), 3);
+                    assert!(after.iter().any(|t| far(t, A) == Some([39, 10])));
+                    assert!(after.iter().any(|t| far(t, [39, 10]) == Some([39, 50])));
+                    assert!(after.iter().any(|t| far(t, end) == Some([39, 50])));
+                } else {
+                    assert!(!sweep.changed, "{guard}");
+                    assert_eq!(after, before, "{guard}");
+                }
+                assert!(e.copper.index_consistent());
+                assert_eq!(e.components(1)?.len(), 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn return_leg_never_displaces_a_diagonal_on_a_shared_arm() {
+    let mut q = input();
+    q.layers = ["F.Cu", "B.Cu"].map(String::from).to_vec();
+    q.pads[1].at = [14, 10];
+    let d = [26, 50];
+    let end = [26, 90];
+    q.pads[2].at = end;
+    // A-B-C-D can move left, but B-C-D-end can lose both right angles.
+    // Reversing the insertion order must not change the choice.
+    for reverse in [false, true] {
+        let mut engine = Engine::new(q.clone()).unwrap();
+        engine
+            .operation(|tx| {
+                let e = &mut *tx.engine;
+                let mut path = vec![track(A, B), track(B, C), track(C, d), track(d, end)];
+                if reverse {
+                    path.reverse();
+                }
+                e.insert_edge_batch(1, path, false)?;
+                let pass = steps::shorten(
+                    e,
+                    &BTreeMap::from([(1, vec![0, 1, 2])]),
+                    &BTreeSet::new(),
+                    &BTreeSet::new(),
+                    steps::Placement::Landings(&|_, _| Ok(false)),
+                )?;
+                assert!(pass.changed);
+                let after = tracks(e);
+                assert_eq!(after.len(), 4);
+                let (x, y) = ([50, 38], [26, 62]);
+                for (a, b) in [(A, B), (B, x), (x, y), (y, end)] {
+                    assert!(after.iter().any(|t| far(t, a) == Some(b)));
+                }
+                assert_eq!(e.components(1)?.len(), 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+}

@@ -16,6 +16,7 @@ mod steps;
 struct Sweep {
     changed: bool,
     blocked_jog: bool,
+    has_u_turn: bool,
 }
 
 pub(super) fn shorten(
@@ -40,15 +41,31 @@ pub(super) fn shorten(
     let pass = sweep(engine, pads, fixed, via_nets, boundaries.as_ref())?;
     if let Some(edges) = &boundaries {
         let mut blocked = pass.blocked_jog;
+        let mut u_turns = pass.has_u_turn;
         if pass.changed {
-            blocked |= revisit(engine, pads, fixed, via_nets, edges)?.blocked_jog;
+            let again = revisit(engine, pads, fixed, via_nets, edges)?;
+            blocked |= again.blocked_jog;
+            u_turns |= again.has_u_turn;
         }
         // Try the cheaper centered cuts first, including the shared-leg
         // sweep. An optional search must not undo any of those edits.
         if blocked {
-            optional(engine, |e| {
+            u_turns |= optional(engine, |e| {
                 steps::shorten(e, pads, fixed, via_nets, steps::Placement::Shifted(edges))
-            })?;
+            })?
+            .has_u_turn;
+        }
+        if u_turns {
+            let allowance = engine.work.remaining() / 8;
+            steps::shorten_u_turns(
+                engine,
+                pads,
+                fixed,
+                via_nets,
+                steps::Placement::Centered(edges),
+                allowance,
+                None,
+            )?;
         }
     }
     Ok(())

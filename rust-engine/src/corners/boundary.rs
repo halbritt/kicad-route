@@ -65,6 +65,29 @@ impl Boundaries {
         layer: usize,
         [a, b, c, bend]: [Point; 4],
     ) -> Result<bool, Failure> {
+        let a = common_tip(a, b, bend);
+        let c = common_tip(c, b, bend);
+        self.compare(e, layer, &[a, b, c], &[a, bend, c])
+    }
+
+    // Between the retained arm tips, replace all three sides of
+    // a U-turn by one segment. Check the complete crossing order.
+    pub(super) fn shorter_u_turn(
+        &self,
+        e: &Engine,
+        layer: usize,
+        path: [Point; 4],
+    ) -> Result<bool, Failure> {
+        self.compare(e, layer, &path, &[path[0], path[3]])
+    }
+
+    fn compare(
+        &self,
+        e: &Engine,
+        layer: usize,
+        before: &[Point],
+        after: &[Point],
+    ) -> Result<bool, Failure> {
         let edges = if layer == 0 {
             &self.front
         } else if layer + 1 == e.layer_count() {
@@ -72,12 +95,10 @@ impl Boundaries {
         } else {
             return Ok(false);
         };
-        let a = common_tip(a, b, bend);
-        let c = common_tip(c, b, bend);
-        let Some(old) = crossings(e, edges, [a, b, c])? else {
+        let Some(old) = crossings(e, edges, before)? else {
             return Ok(false);
         };
-        let Some(new) = crossings(e, edges, [a, bend, c])? else {
+        let Some(new) = crossings(e, edges, after)? else {
             return Ok(false);
         };
         Ok(preserves(&old, &new))
@@ -109,18 +130,15 @@ struct Crossing {
 
 // Bound the path distance to each proper crossing. Reject contacts
 // at vertices, coincident edges and unresolved crossing order.
-fn crossings(
-    e: &Engine,
-    edges: &Edges,
-    path: [Point; 3],
-) -> Result<Option<Vec<Crossing>>, Failure> {
+fn crossings(e: &Engine, edges: &Edges, path: &[Point]) -> Result<Option<Vec<Crossing>>, Failure> {
     let mut hits = Vec::new();
     let mut before = Crossing {
         ring: usize::MAX,
         lo: 0,
         hi: 0,
     };
-    for [a, b] in [[path[0], path[1]], [path[1], path[2]]] {
+    for segment in path.windows(2) {
+        let (a, b) = (segment[0], segment[1]);
         if a == b {
             continue;
         }
