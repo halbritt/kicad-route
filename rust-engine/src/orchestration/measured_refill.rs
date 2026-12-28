@@ -11,6 +11,9 @@ fn io_error(e: std::io::Error) -> OpError {
 
 pub(super) enum Measured {
     Disconnected(String),
+    // A successful native check rejected speculative copper. Keep this
+    // distinct from a failure to obtain or verify the native evidence.
+    RejectedDraft(String),
     Connected(Output),
 }
 
@@ -376,7 +379,7 @@ pub(super) fn initial(
                         || !matches!(v["type"].as_str(), Some("track_dangling" | "via_dangling")))
             });
             if invalid || errors != 0 {
-                return Err((OperationStatus::NativeValidationFailed, summary));
+                return Ok(Some(Measured::RejectedDraft(summary)));
             }
         }
         if states >= original.max_expansions

@@ -300,7 +300,11 @@ object ID and net. It can move generated branches to restore signals and
 stitch isolated plane regions. A lost signal, an ambiguous endpoint or a
 new thermal finding can stop that strategy. The operation report records
 unsuccessful attempts under `measured_islands`. A search miss retains the
-baseline solver's stopping condition.
+baseline solver's stopping condition. When KiCad rejects a speculative
+island draft, the failed phase records its DRC result and search cost.
+The ordinary portfolio retains its original counters for checkpoint
+replay. The rejected draft is discarded. An error obtaining or verifying
+native evidence still fails the operation.
 
 A draft with no opens still needs connectivity, copper preservation,
 thermal, pour and DRC checks. The router can remove a chain of dangling

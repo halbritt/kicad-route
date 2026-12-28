@@ -2539,7 +2539,6 @@ impl NativeRouteStage<'_> {
         result: &mut OperationResult,
     ) -> Result<crate::PortfolioOutcome, (OperationStatus, String)> {
         use crate::PortfolioPlan::{Ordinary, ReserveIslands};
-        use measured_refill::Measured;
         let route = |plan| {
             crate::solve_observed(
                 request,
@@ -2576,18 +2575,42 @@ impl NativeRouteStage<'_> {
         let attempt = measured_refill::initial(
             request, self.dir, admitted, python, deadline, limit, lease, evidence, result,
         );
+        Self::finish_measurement(
+            attempt,
+            previous,
+            start.elapsed(),
+            threads,
+            evidence,
+            result,
+        )
+        .map(|chosen| chosen.unwrap_or_else(|| route(Ordinary)))
+    }
+
+    fn finish_measurement(
+        attempt: Result<Option<measured_refill::Measured>, (OperationStatus, String)>,
+        previous: Option<crate::PortfolioOutcome>,
+        elapsed: Duration,
+        threads: usize,
+        evidence: &mut ValidationEvidence,
+        result: &mut OperationResult,
+    ) -> Result<Option<crate::PortfolioOutcome>, (OperationStatus, String)> {
+        use measured_refill::Measured;
+        let rejected_draft = matches!(attempt, Ok(Some(Measured::RejectedDraft(_))));
         let failure = match attempt {
             Ok(Some(Measured::Connected(output))) => {
                 evidence.measured_route = true;
-                return Ok(crate::PortfolioOutcome {
+                return Ok(Some(crate::PortfolioOutcome {
                     output,
                     threads_used: if previous.is_some() { threads } else { 1 },
                     winning_arm: previous.is_some().then(|| "measured_islands".into()),
                     alternates: vec![],
-                });
+                }));
             }
             Ok(Some(Measured::Disconnected(why))) => (OperationStatus::BudgetExhausted, why),
-            Ok(None) => return Ok(previous.unwrap_or_else(|| route(Ordinary))),
+            Ok(Some(Measured::RejectedDraft(why))) => {
+                (OperationStatus::NativeValidationFailed, why)
+            }
+            Ok(None) => return Ok(previous),
             Err(failure) => failure,
         };
         // Keep the public portfolio's baseline stopping condition when
@@ -2600,20 +2623,24 @@ impl NativeRouteStage<'_> {
             push_failed_phase(
                 result,
                 "measured_islands",
-                start.elapsed(),
+                elapsed,
                 format!(
                     "{:?}, {states} expansions, {work} work, {}",
                     failure.0, failure.1
                 ),
                 None,
             );
-            if matches!(
-                failure.0,
-                OperationStatus::Unroutable
-                    | OperationStatus::BudgetExhausted
-                    | OperationStatus::WorkExhausted
-            ) {
-                return Ok(outcome);
+            // Only the speculative draft was rejected. Never fall back on
+            // missing evidence, altered copper, cancellation or tool failure.
+            if rejected_draft
+                || matches!(
+                    failure.0,
+                    OperationStatus::Unroutable
+                        | OperationStatus::BudgetExhausted
+                        | OperationStatus::WorkExhausted
+                )
+            {
+                return Ok(Some(outcome));
             }
         }
         Err(failure)
@@ -7827,6 +7854,99 @@ elif cmd == "apply":
         let after = unsafe { unix_sys::signal(unix_sys::SIGTERM, prev) };
         assert_eq!(after, unix_sys::SIG_IGN);
         CANCEL_SIGNAL.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn measured_draft_rejection_preserves_the_failed_baseline_and_reports_both_costs() {
+        use measured_refill::Measured;
+        let mut evidence = ValidationEvidence {
+            reference: None,
+            checked: None,
+            measured_route: false,
+            apply_started: None,
+        };
+        let mut result = usage_error_result("test".into());
+        let previous = || {
+            let mut output = crate::model::Output::failure(
+                "source".into(),
+                crate::Failure::new(Status::WorkExhausted, "baseline limit"),
+            );
+            output.work_used = 123;
+            output.expanded_states = 11;
+            crate::PortfolioOutcome {
+                output,
+                threads_used: 7,
+                winning_arm: None,
+                alternates: vec![],
+            }
+        };
+        let mut draft = summarize_routing(&previous().output);
+        draft.expanded_states = 5;
+        draft.work_used = 67;
+        result.routing = Some(draft);
+        let rejected = || Ok(Some(Measured::RejectedDraft("new clearance error".into())));
+        let kept = NativeRouteStage::finish_measurement(
+            rejected(),
+            Some(previous()),
+            Duration::from_millis(19),
+            8,
+            &mut evidence,
+            &mut result,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(kept.output.status, Status::WorkExhausted);
+        assert_eq!(
+            (kept.output.expanded_states, kept.output.work_used),
+            (11, 123)
+        );
+        assert_eq!(kept.output.reason.as_deref(), Some("baseline limit"));
+        assert!(kept.winning_arm.is_none() && kept.alternates.is_empty());
+        assert!(!evidence.measured_route);
+        let phase = result.phases.last().unwrap();
+        assert_eq!(phase.phase, "measured_islands");
+        assert_eq!(phase.status, "failed");
+        assert_eq!(phase.elapsed_ms, 19);
+        assert_eq!(
+            phase.detail.as_deref(),
+            Some("NativeValidationFailed, 5 expansions, 67 work, new clearance error")
+        );
+
+        // A single strategy has no separate baseline to retain.
+        assert_eq!(
+            NativeRouteStage::finish_measurement(
+                rejected(),
+                None,
+                Duration::ZERO,
+                1,
+                &mut evidence,
+                &mut result,
+            )
+            .unwrap_err()
+            .0,
+            OperationStatus::NativeValidationFailed
+        );
+        for status in [
+            OperationStatus::NativeValidationFailed,
+            OperationStatus::ChildProcessError,
+            OperationStatus::Cancelled,
+            OperationStatus::OperationTimeout,
+            OperationStatus::AdmissionExceeded,
+        ] {
+            let failure = (status, "operation failed".to_owned());
+            assert_eq!(
+                NativeRouteStage::finish_measurement(
+                    Err(failure.clone()),
+                    Some(previous()),
+                    Duration::ZERO,
+                    8,
+                    &mut evidence,
+                    &mut result,
+                )
+                .unwrap_err(),
+                failure
+            );
+        }
     }
 
     #[test]
