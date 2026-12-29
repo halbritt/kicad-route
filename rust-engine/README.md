@@ -473,9 +473,11 @@ when the request has no matching operation that uses it.
 During the first search, the router can switch to recovery early when
 fixed obstacles overflow their sample and generated copper blocks even
 more probes. The generated sample must still have room. This applies
-only when the search can keep finished branches, has no complete path
-yet, and would reach the recovery limit before or at its blocker trial.
-Recovery uses the remaining work and expansion budgets.
+only while the first branch is still open, the search has no complete
+path yet and the recovery limit comes before or at its blocker trial.
+A pad exit alone can leave the same number of disconnected components.
+Once a branch joins components, the net keeps its ordinary search share.
+Recovery still uses only the remaining work and expansion budgets.
 
 ### Two-layer through-hole routing
 

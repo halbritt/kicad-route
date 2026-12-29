@@ -328,6 +328,69 @@ fn a_partial_branch_on_an_unscheduled_net_can_wait_for_its_turn() {
 }
 
 #[test]
+fn a_joined_branch_keeps_its_normal_share_on_a_saturated_frontier() {
+    let mut input = tests::test_input();
+    input.layers = vec!["F.Cu".into(), "B.Cu".into()];
+    input.rules.same_net_hole_clearance_nm = 0;
+    for pad in &mut input.pads {
+        pad.layers = vec!["F.Cu".into()];
+    }
+    let mut middle = input.pads[0].clone();
+    middle.id = "10000000-0000-4000-8000-000000000003".into();
+    middle.at = [30, 50];
+    input.pads.push(middle);
+    input.nets.push(Net {
+        id: 2,
+        name: "WALL".into(),
+    });
+    let mut engine = Engine::new(input).unwrap();
+    for layer in [0, 1] {
+        engine
+            .insert_edges(
+                2,
+                vec![PathEdge::Track {
+                    start: [50, 1],
+                    end: [50, 99],
+                    layer,
+                }],
+            )
+            .unwrap();
+    }
+    let mut on_limit = |_: &Engine, _: &BlockedFrontier| panic!("recovery has priority");
+    let mut trial = TrialBudget::with_trial(5000, 10000, &mut on_limit);
+    trial.retain_completed_branches = true;
+    engine.recovery_budget = Some((5000, u64::MAX));
+    let mut expanded = 0;
+    let Err(UnitRouteError::Blocked(mut frontier)) = engine.route_net_negotiated_with_budget(
+        1,
+        &mut trial,
+        &mut expanded,
+        &CongestionHistory::new(),
+    ) else {
+        panic!("expected one joined branch and a blocked crossing");
+    };
+    assert_eq!(engine.components(1).unwrap().len(), 2);
+    assert!(expanded < 5000);
+    // Supply the larger mixed sample without building a large maze.
+    for i in 0..=MAX_STATIC_FRONTIER_PROBES as i64 {
+        frontier.push_edge_classified(0, [i, 0], [i + 1, 0], false);
+        frontier.push_edge_classified(0, [i, 1], [i + 1, 1], true);
+    }
+    assert!(frontier.is_truncated());
+    assert!(frontier.probes().len() > frontier.static_probes().len());
+    assert!(frontier.probes().len() < MAX_FRONTIER_PROBES);
+    trial
+        .check_interlayer_exchange(&engine, expanded, Some(&frontier), None, || 0)
+        .unwrap();
+    assert!(!engine.recovery_due.get());
+    let error = trial
+        .check_before_expand(&engine, 5000, Some(&frontier))
+        .unwrap_err();
+    assert_eq!(error.status, Status::WorkExhausted);
+    assert!(engine.recovery_due.get());
+}
+
+#[test]
 fn saturated_mixed_frontier_yields_only_when_recovery_can_preempt_the_trial() {
     let mut input = tests::test_input();
     input.layers = vec!["F.Cu".into(), "B.Cu".into()];

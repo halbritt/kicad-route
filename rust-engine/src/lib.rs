@@ -3577,6 +3577,7 @@ impl Engine {
         let mut groups = self
             .components(net)
             .map_err(negotiate::UnitRouteError::Fatal)?;
+        let initial_groups = groups.len();
         loop {
             let before = groups.len();
             if before <= 1 {
@@ -3614,6 +3615,8 @@ impl Engine {
                     continue;
                 }
             }
+            // A pad departure can add copper without joining anything.
+            budget.joined_branch = before < initial_groups;
             let mut frontier = negotiate::BlockedFrontier::new();
             #[cfg(feature = "route-trace")]
             self.work.enter(

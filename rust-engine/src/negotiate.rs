@@ -636,6 +636,7 @@ pub(crate) struct TrialBudget<'a> {
     pub(crate) batch_limit: u64,
     pub(crate) aborted: bool,
     pub(crate) retain_completed_branches: bool,
+    pub(crate) joined_branch: bool,
     on_trial_limit: Option<&'a mut dyn FnMut(&Engine, &BlockedFrontier) -> Result<bool, Failure>>,
     crossing: Option<CrossingCheck<'a>>,
 }
@@ -699,6 +700,7 @@ impl<'a> TrialBudget<'a> {
             batch_limit: limit,
             aborted: false,
             retain_completed_branches: false,
+            joined_branch: false,
             crossing: None,
             on_trial_limit: None,
         }
@@ -714,6 +716,7 @@ impl<'a> TrialBudget<'a> {
             batch_limit,
             aborted: false,
             retain_completed_branches: false,
+            joined_branch: false,
             crossing: None,
             on_trial_limit: Some(on_trial_limit),
         }
@@ -733,9 +736,11 @@ impl<'a> TrialBudget<'a> {
             // The ordinary blocker trial cannot fire before recovery in
             // this case. When fixed obstacles overflow the frontier and
             // generated copper dominates it, switch search while there is
-            // still room to sample alternative connections. Only the first
-            // branch-retaining attempt can request this handoff.
+            // still room to sample alternative connections. Once this net
+            // has joined components, keep its growing tree on the ordinary
+            // search until the shared work or expansion limit.
             if self.retain_completed_branches
+                && !self.joined_branch
                 && self.on_trial_limit.is_some()
                 && engine.layer_count() == 2
                 && engine
