@@ -466,9 +466,9 @@ fn ordered(a: Point, b: Point) -> (Point, Point) {
     (a.min(b), a.max(b))
 }
 
-// Each edge is identified by its unordered endpoints. A present
-// midpoint distinguishes a circular arc from a straight line.
-type Edges = BTreeMap<(Point, Point), Option<Point>>;
+// Connectivity ignores direction, but KiCad can replace the control point
+// of a reversed drawing. Keep its source order until the turn is known.
+type Edges<'a> = BTreeMap<(Point, Point), &'a Piece>;
 
 fn read_edges(root: &SexprNode<'_>) -> Result<(Vec<Piece>, Vec<Circle>), FormatError> {
     let mut pieces = Vec::new();
@@ -606,12 +606,30 @@ impl Midpoints {
     }
 }
 
+impl Turn {
+    fn loaded_midpoint(&self, start: Point, mid: Point, end: Point) -> Point {
+        use crate::geometry::{cross, sub};
+        // EDA_SHAPE::GetArcMid preserves the drawing's cached midpoint
+        // unless KiCad swapped the endpoints. For a backwards quarter
+        // turn it rotates the radius by 45 degrees around the snapped
+        // center. A slot's exact midpoint is unchanged in either direction.
+        if self.half_angle == FRAC_PI_4 && cross(sub(start, self.center), sub(end, self.center)) < 0
+        {
+            let d = (self.radius as f64 * FRAC_1_SQRT_2).round() as i64;
+            std::array::from_fn(|i| self.center[i] + (self.from[i] + self.to[i]) * d)
+        } else {
+            mid
+        }
+    }
+}
+
 fn trace_contour(
     start: Point,
     remaining: &mut BTreeSet<Point>,
     neighbors: &BTreeMap<Point, Vec<Point>>,
-    edges: &Edges,
+    edges: &Edges<'_>,
     midpoints: &mut Midpoints,
+    curves: &mut Vec<OutlineCurve>,
 ) -> Result<Contour, FormatError> {
     // Every vertex has exactly two incident edges.
     let other = |p, from| {
@@ -639,19 +657,26 @@ fn trace_contour(
             max[j] = max[j].max(a[j]);
         }
         let next = other(b, a);
-        let turn = if let Some(mid) = edges[&ordered(a, b)] {
+        let edge = edges[&ordered(a, b)];
+        let turn = if let Some(mid) = edge.mid {
             // Tangent unit vectors from the adjoining lines fix the
             // center and orientation, even for concave corners.
-            if edges[&ordered(other(a, b), a)].is_some() || edges[&ordered(b, next)].is_some() {
+            if edges[&ordered(other(a, b), a)].mid.is_some()
+                || edges[&ordered(b, next)].mid.is_some()
+            {
                 return Err(fallback());
             }
             let enter = direction(other(a, b), a)?;
             let exit = direction(b, next)?;
-            Some(midpoints.turn(a, b, mid, enter, exit)?)
+            let turn = midpoints.turn(a, b, mid, enter, exit)?;
+            let (start, end) = ordered(a, b);
+            let mid = turn.loaded_midpoint(edge.start, mid, edge.end);
+            curves.push(OutlineCurve::Arc { start, mid, end });
+            Some(turn)
         } else {
             let dir = direction(a, b)?;
             // Reject a reversal but retain intermediate points along a straight edge.
-            if edges[&ordered(b, next)].is_none() && direction(b, next)? == dir.map(|x| -x) {
+            if edges[&ordered(b, next)].mid.is_none() && direction(b, next)? == dir.map(|x| -x) {
                 return Err(fallback());
             }
             None
@@ -680,16 +705,10 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
     let (pieces, circles) = read_edges(root)?;
     let mut edges = Edges::new();
     for p in &pieces {
-        if edges.insert(ordered(p.start, p.end), p.mid).is_some() {
+        if edges.insert(ordered(p.start, p.end), p).is_some() {
             return Err(fallback());
         }
     }
-    let mut curves: Vec<_> = edges
-        .iter()
-        .filter_map(|(&(start, end), &mid)| mid.map(|mid| OutlineCurve::Arc { start, mid, end }))
-        .collect();
-    curves.extend(circles.iter().map(Circle::curve));
-    curves.sort_unstable();
     if pieces.iter().any(|p| {
         p.start
             .into_iter()
@@ -700,6 +719,12 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
             return Err(fallback());
         }
         let shape = joined::Joined::parse(&pieces)?;
+        // Joined rejects backwards drawings, so these controls are cached.
+        let mut curves: Vec<_> = edges
+            .iter()
+            .filter_map(|(&(start, end), p)| p.mid.map(|mid| OutlineCurve::Arc { start, mid, end }))
+            .collect();
+        curves.sort_unstable();
         return Ok(Rounded {
             geometry: Perimeter::Joined(Box::new(shape)),
             circles,
@@ -721,6 +746,7 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
         rounded: true,
         truncated: true,
     };
+    let mut curves: Vec<_> = circles.iter().map(Circle::curve).collect();
     let mut contours = Vec::new();
     while let Some(&start) = remaining.iter().min_by_key(|p| (p[1], p[0])) {
         contours.push(trace_contour(
@@ -729,8 +755,10 @@ pub(super) fn parse(root: &SexprNode<'_>) -> Result<Rounded, FormatError> {
             &neighbors,
             &edges,
             &mut midpoints,
+            &mut curves,
         )?);
     }
+    curves.sort_unstable();
     // Restrict multiple loops to rounded rectangles. Keep every window
     // inside the part of the perimeter clear of all four corner arcs.
     let mut contours = contours.into_iter();

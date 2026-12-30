@@ -1213,9 +1213,66 @@ fn rounded_rectangle_matches_kicad_at_multiple_project_tolerances() {
             .input
             .board_outline
             .unwrap();
+        // KiCad 10.0.9 GetArcMid keeps the upper-left control point as
+        // drawn. The other arcs run backwards, so KiCad swaps their ends
+        // and recalculates the midpoints used for edge clearance.
+        let arc = |start, mid, end| OutlineCurve::Arc { start, mid, end };
+        assert_eq!(
+            outline.curves,
+            [
+                arc(
+                    [10_000_000, 13_000_000],
+                    [10_878_679, 10_878_679],
+                    [13_000_000, 10_000_000]
+                ),
+                arc(
+                    [10_000_000, 37_000_000],
+                    [10_878_680, 39_121_320],
+                    [13_000_000, 40_000_000]
+                ),
+                arc(
+                    [47_000_000, 10_000_000],
+                    [49_121_320, 10_878_680],
+                    [50_000_000, 13_000_000]
+                ),
+                arc(
+                    [47_000_000, 40_000_000],
+                    [49_121_320, 39_121_320],
+                    [50_000_000, 37_000_000]
+                ),
+            ]
+        );
         let ring = &outline.polygons[0].outer;
         assert_eq!(sha256_hex(&serde_json::to_vec(ring).unwrap()), expected);
     }
+    // Reverse only the upper-left drawing. Both of its midpoint
+    // coordinates change even though the outline vertices are identical.
+    let flipped = truncated.replace(
+        "(start 10 13) (mid 10.878679 10.878679) (end 13 10)",
+        "(start 13 10) (mid 10.878679 10.878679) (end 10 13)",
+    );
+    let outline = export(&flipped, "0.005")
+        .unwrap()
+        .input
+        .board_outline
+        .unwrap();
+    assert_eq!(
+        outline.curves[0],
+        OutlineCurve::Arc {
+            start: [10_000_000, 13_000_000],
+            mid: [10_878_680, 10_878_680],
+            end: [13_000_000, 10_000_000],
+        }
+    );
+    assert_eq!(
+        outline.polygons,
+        export(&truncated, "0.005")
+            .unwrap()
+            .input
+            .board_outline
+            .unwrap()
+            .polygons
+    );
     for other in [
         // Mixing midpoint conventions or exceeding the snap tolerance
         // must leave the polygon construction to pcbnew.
