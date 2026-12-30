@@ -2136,7 +2136,7 @@ fn via_barrel_height_mm(
                     .and_then(|b| b.outer_solder_mask_thickness_nm)
             })
             .unwrap_or(0);
-        let cu_total = (bt - mask_nm).max(0) as f64;
+        let cu_total = (bt - mask_nm).max(0);
         let active = input.active_layers();
         let n = active.len();
         if n < 2 {
@@ -2153,24 +2153,25 @@ fn via_barrel_height_mm(
         } else {
             (idx_b, idx_a)
         };
-        if lo == 0 && hi == n - 1 {
-            return Ok(cu_total / 1_000_000.0);
-        }
-        let t_cu = 35_000.0_f64;
-        let cu_all = (n as f64) * t_cu;
-        let mut cu_sum = 0.0_f64;
-        for k in lo..=hi {
-            let endpoint = k == lo || k == hi;
-            let outer = k == 0 || k == n - 1;
-            cu_sum += if endpoint && !outer { 0.5 * t_cu } else { t_cu };
-        }
+        // BuildDefaultStackupList allocates equal, whole-nanometre
+        // dielectrics. Even a full traverse excludes the division remainder.
+        let t_cu = 35_000_i64;
+        let cu_all = n as i64 * t_cu;
+        let cu_span = (hi - lo) as i64 * t_cu
+            + if lo == 0 { t_cu / 2 } else { 0 }
+            + if hi == n - 1 { t_cu / 2 } else { 0 };
         if cu_total >= cu_all {
-            let t_diel = (cu_total - cu_all) / ((n - 1) as f64);
-            let total_nm = cu_sum + ((hi - lo) as f64) * t_diel;
-            return Ok(total_nm / 1_000_000.0);
+            let t_diel = (cu_total - cu_all) / (n as i64 - 1);
+            let height = cu_span + (hi - lo) as i64 * t_diel;
+            return Ok(height as f64 / 1_000_000.0);
         }
-        let scale = if cu_all > 0.0 { cu_total / cu_all } else { 0.0 };
-        return Ok((cu_sum * scale) / 1_000_000.0);
+        // Preserve proportional scaling for boards thinner than the
+        // nominal copper. There is no positive dielectric to allocate.
+        if lo == 0 && hi == n - 1 {
+            return Ok(cu_total as f64 / 1_000_000.0);
+        }
+        let scale = cu_total as f64 / cu_all as f64;
+        return Ok((cu_span as f64 * scale) / 1_000_000.0);
     }
     let Some(idx_a) = input
         .stackup
@@ -2203,13 +2204,15 @@ fn via_barrel_height_mm(
     let mut total_nm: f64 = 0.0;
     for idx in lo..=hi {
         let sl = &input.stackup[idx];
-        let t = sl.thickness_nm as f64;
-        if idx == lo || idx == hi {
-            let is_outer = Some(idx) == cu_first || Some(idx) == cu_last;
-            total_nm += if is_outer { t } else { 0.5 * t };
+        let endpoint = idx == lo || idx == hi;
+        let is_outer = Some(idx) == cu_first || Some(idx) == cu_last;
+        // BOARD_STACKUP::GetLayerDistance halves each inner endpoint
+        // in integer nanometres before summing the intervening layers.
+        total_nm += if endpoint && !is_outer {
+            (sl.thickness_nm / 2) as f64
         } else {
-            total_nm += t;
-        }
+            sl.thickness_nm as f64
+        };
     }
     Ok(total_nm / 1_000_000.0)
 }
@@ -9262,6 +9265,87 @@ mod tests {
                 validate_delay_member_profile(&q, &[], &rules, 1, "DPA_P", &q.layers).unwrap_err();
             assert_eq!(error.status, Status::Invalid);
             assert!(error.reason.contains("epsilon_r"), "{}", error.reason);
+        }
+    }
+
+    #[test]
+    fn used_via_height_truncates_each_inner_copper_endpoint() {
+        use crate::kicad_format::export::parse_stackup_from_bytes;
+        let mut q = ac_chain_base_input();
+        let mut rules = EffectiveRules::from_uniform_rules(q.rules.clone(), &q.nets);
+        rules.use_height_for_length_calcs = true;
+        let src = br#"(kicad_pcb (setup (stackup
+            (layer "F.Cu" (type "copper") (thickness 0.035))
+            (layer "dielectric 1" (type "prepreg") (thickness 0.2))
+            (layer "In1.Cu" (type "copper") (thickness 0.035001))
+            (layer "dielectric 2" (type "core") (thickness 1.059996))
+            (layer "In2.Cu" (type "copper") (thickness 0.035003))
+            (layer "dielectric 3" (type "prepreg") (thickness 0.2))
+            (layer "B.Cu" (type "copper") (thickness 0.035)))))"#;
+        q.stackup = parse_stackup_from_bytes(src).unwrap();
+        // Lengths from KiCad's stackup integer arithmetic. Intermediate
+        // copper is counted at full thickness, even when the value is odd.
+        for (a, b, nm) in [
+            ("F.Cu", "B.Cu", 1_600_000),
+            ("In1.Cu", "In1.Cu", 0),
+            ("In1.Cu", "In2.Cu", 1_094_997),
+            ("F.Cu", "In1.Cu", 252_500),
+            ("In2.Cu", "B.Cu", 252_501),
+            ("F.Cu", "In2.Cu", 1_347_498),
+            ("In1.Cu", "B.Cu", 1_347_499),
+        ] {
+            for (first, last) in [(a, b), (b, a)] {
+                let mm = via_barrel_height_mm(&q, &rules, first, last).unwrap();
+                assert_eq!(mm, f64::from(nm) / 1_000_000.0, "{first} to {last}");
+            }
+        }
+    }
+
+    #[test]
+    fn used_via_height_truncates_default_dielectrics_before_summing() {
+        let mut q = ac_chain_base_input();
+        let mut rules = EffectiveRules::from_uniform_rules(q.rules.clone(), &q.nets);
+        rules.use_height_for_length_calcs = true;
+        rules.outer_solder_mask_thickness_nm = Some(20_000);
+        assert!(q.stackup.is_empty());
+        // Copper reference depths from KiCad's length rules in nanometres,
+        // measured from the outer surface of F.Cu. The board has two masks.
+        let cases: &[(i64, &[i32])] = &[
+            (
+                1_600_000,
+                &[
+                    0, 238_214, 458_928, 679_642, 900_356, 1_121_070, 1_341_784, 1_579_998,
+                ],
+            ),
+            (
+                1_600_004,
+                &[0, 326_500, 635_500, 944_500, 1_253_500, 1_580_000],
+            ),
+            (1_600_002, &[0, 532_500, 1_047_500, 1_580_000]),
+            (1_600_001, &[0, 532_500, 1_047_500, 1_580_000]),
+            (1_600_000, &[0, 532_500, 1_047_500, 1_580_000]),
+            (1_600_001, &[0, 1_580_001]),
+        ];
+        for &(board, depths) in cases {
+            rules.board_thickness_nm = Some(board);
+            q.layers = (0..depths.len())
+                .map(|i| match i {
+                    0 => "F.Cu".to_owned(),
+                    k if k + 1 == depths.len() => "B.Cu".to_owned(),
+                    k => format!("In{k}.Cu"),
+                })
+                .collect();
+            for (a, first) in q.layers.iter().enumerate() {
+                for (b, last) in q.layers.iter().enumerate() {
+                    let mm = via_barrel_height_mm(&q, &rules, first, last).unwrap();
+                    let nm = (depths[b] - depths[a]).abs();
+                    assert_eq!(
+                        mm,
+                        f64::from(nm) / 1_000_000.0,
+                        "{board} nm, {first} to {last}"
+                    );
+                }
+            }
         }
     }
 

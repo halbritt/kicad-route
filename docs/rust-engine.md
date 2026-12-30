@@ -128,6 +128,17 @@ stackup reader, a default Er of 1 has no weight alongside higher ratings.
 If any sheet lacks a valid permittivity the combined value is unavailable.
 Delay matching and impedance calculations that need this value then stop.
 
+When via height is enabled for `fromTo` path lengths, the engine measures
+the span between the copper layers used by the signal. It counts both
+outer foils at full thickness when present in the span. For each inner
+endpoint it halves the foil thickness and rounds down to whole nanometres.
+Intermediate foils count in full. Without an explicit stackup, the engine
+subtracts the solder masks and nominal 35 µm foils from the board thickness,
+then divides the remaining thickness equally among the dielectrics. KiCad
+uses whole nanometres per dielectric and discards the division remainder.
+If nominal copper exceeds the available thickness, the engine keeps its
+proportional estimate. The conservative upper bound for a whole-net
+`length` maximum still counts a full stack height per via.
 
 Custom rules can compare `A.Pad_Type` or `B.Pad_Type` with the literal
 `'Through-hole'` or `'NPTH, mechanical'` using `==` or `!=` in either order.
