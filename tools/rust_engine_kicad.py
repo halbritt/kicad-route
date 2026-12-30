@@ -2121,6 +2121,75 @@ def _sexpr_root(text: str, *, through_child: str | None = None):
     return root
 
 
+def _dielectric_stackup_layer(name: str, fields: list) -> dict:
+    """Read each sheet separately, then return one physical dielectric layer."""
+    def one(nodes, key):
+        values = [v[1:] for v in nodes if isinstance(v, list) and v and v[0] == key]
+        if len(values) != 1:
+            return None
+        args = values[0]
+        if len(args) == 1 or (key == 'thickness' and len(args) == 2 and args[1] == 'locked'):
+            return args[0] if isinstance(args[0], str) else None
+        return None
+
+    def number(nodes, key):
+        value = one(nodes, key)
+        if value is None or '_' in value:
+            return None
+        try:
+            parsed = float(value)
+        except ValueError:
+            return None
+        return parsed if math.isfinite(parsed) else None
+
+    kind = (one(fields, 'type') or '').lower()
+    if kind not in ('prepreg', 'core'):
+        raise UnsupportedBoard('multiple stackup sheets require a core or prepreg layer')
+
+    height = 0
+    names = []
+    rated = []
+    complete = True
+    start = 0
+    for i in range(len(fields) + 1):
+        if i != len(fields) and fields[i] != 'addsublayer':
+            continue
+        sheet = fields[start:i]
+        start = i + 1
+        # The native reader rounds the thickness of each sheet separately.
+        nm = (number(sheet, 'thickness') or 0) * 1_000_000
+        if not math.isfinite(nm) or nm < 0.5:
+            raise UnsupportedBoard('each dielectric sheet requires one positive thickness')
+        t = math.floor(nm) + int(nm - math.floor(nm) >= 0.5)
+        height += t
+        if height > 2 * ENGINE_MAX_NM:
+            raise UnsupportedBoard('combined dielectric sheet thickness exceeds the engine limit')
+        material = one(sheet, 'material')
+        if material:
+            names.append(material)
+        er = number(sheet, 'epsilon_r')
+        if er is None or er < 1:
+            complete = False
+        elif er > 1:
+            rated.append((t, er))
+
+    entry = {'name': name, 'kind': kind, 'thickness_nm': height}
+    if names:
+        entry['material'] = names[0] if len(set(names)) == 1 else ' + '.join(names)
+    if complete:
+        # Same series model as the Rust exporter. KiCad writes 1.0 for an
+        # unrated additional sheet. Missing properties remain unknown.
+        er = rated[0][1] if rated else 1.0
+        if any(value != er for _, value in rated):
+            scale = 0.0
+            for thickness, value in rated:
+                scale += thickness / value
+            er = sum(t for t, _ in rated) / scale
+        if math.isfinite(er):
+            entry['epsilon_r'] = er
+    return entry
+
+
 def _parse_pcb_stackup(body: bytes) -> list[dict]:
     """Extract (setup (stackup (layer ...))) entries from a .kicad_pcb S-expression."""
     # Export already validated the source and loaded it in KiCad. Stop at the
@@ -2139,6 +2208,9 @@ def _parse_pcb_stackup(body: bytes) -> list[dict]:
         if not isinstance(child, list) or len(child) < 2 or child[0] != 'layer':
             continue
         name = str(child[1])
+        if 'addsublayer' in child[2:]:
+            out.append(_dielectric_stackup_layer(name, child[2:]))
+            continue
         kind = 'other'
         thickness_nm = 0
         epsilon_r = None

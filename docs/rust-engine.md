@@ -119,6 +119,16 @@ or removing comments. A multiline project variable in a comment can introduce
 a rule. The adapter therefore reports variables anywhere in this file as
 unsupported.
 
+KiCad can store several sheets of core or prepreg in one dielectric
+layer using `addsublayer`. Both exporters sum the individual thicknesses
+in nanometres before measuring the height between copper layers. Each
+sheet needs one positive thickness. For differing relative permittivities
+the nominal series model uses `sum(t) / sum(t / Er)`. As in the project
+stackup reader, a default Er of 1 has no weight alongside higher ratings.
+If any sheet lacks a valid permittivity the combined value is unavailable.
+Delay matching and impedance calculations that need this value then stop.
+
+
 Custom rules can compare `A.Pad_Type` or `B.Pad_Type` with the literal
 `'Through-hole'` or `'NPTH, mechanical'` using `==` or `!=` in either order.
 Both plated and non-plated holes in pads have `Type == 'Pad'`. Tracks and

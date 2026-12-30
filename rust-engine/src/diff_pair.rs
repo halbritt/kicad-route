@@ -9233,6 +9233,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stackup_sheets_contribute_to_via_height_and_gate_delay_matching() {
+        use crate::kicad_format::export::parse_stackup_from_bytes;
+        let mut q = ac_chain_base_input();
+        let mut rules = EffectiveRules::from_uniform_rules(q.rules.clone(), &q.nets);
+        rules.use_height_for_length_calcs = true;
+        for (first, second) in [
+            ("", "(epsilon_r 4)"),
+            ("(epsilon_r 4)", ""),
+            ("(epsilon_r 0)", "(epsilon_r 4)"),
+            ("(epsilon_r 4) (epsilon_r 5)", "(epsilon_r 4)"),
+        ] {
+            let src = format!(
+                r#"(kicad_pcb (setup (stackup
+                (layer "F.Cu" (type "copper") (thickness .035))
+                (layer "dielectric 1" (type "core")
+                  (thickness .510) {first}
+                  addsublayer (thickness 1.020) {second})
+                (layer "B.Cu" (type "copper") (thickness .035)))))"#
+            );
+            q.stackup = parse_stackup_from_bytes(src.as_bytes()).unwrap();
+            assert_eq!(
+                via_barrel_height_mm(&q, &rules, "B.Cu", "F.Cu").unwrap(),
+                1.6
+            );
+            assert_eq!(q.stackup[1].epsilon_r, None);
+            let error =
+                validate_delay_member_profile(&q, &[], &rules, 1, "DPA_P", &q.layers).unwrap_err();
+            assert_eq!(error.status, Status::Invalid);
+            assert!(error.reason.contains("epsilon_r"), "{}", error.reason);
+        }
+    }
+
+    #[test]
     fn outline_clearance_uses_the_solved_pair_width() {
         let engine = Engine::new(crate::outline_tests::notch()).unwrap();
         let a = [3_210_000, 4_280_000];

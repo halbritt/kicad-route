@@ -5693,6 +5693,48 @@ def test_tier5_symlinked_board_preserves_target_sidecars_and_fifo_fails_fast(tmp
         bridge.resolve_sidecars(fifo_pcb)
 
 
+
+def test_stackup_sheets_use_total_height_and_complete_electrical_values():
+    def layer(text):
+        board = f'(kicad_pcb (setup (stackup (layer "dielectric 1" (type "prepreg") {text}))))'
+        result, = bridge._parse_pcb_stackup(board.encode())
+        return result
+
+    mixed = layer('(thickness .060 locked) (material "µA") (epsilon_r 3) '
+                  r'addsublayer (material "B\"2") (thickness .140) (epsilon_r 5)')
+    assert mixed['thickness_nm'] == 200_000
+    assert mixed['material'] == 'µA + B"2'
+    assert mixed['epsilon_r'] == pytest.approx(25 / 6, rel=1e-14)
+    shared = layer('(material "2116") (thickness .030) (epsilon_r 1) '
+                   'addsublayer (material "2116") (thickness .140) (epsilon_r 4.5) '
+                   'addsublayer (material "2116") (thickness .030) (epsilon_r 1)')
+    assert shared['epsilon_r'] == 4.5
+    assert shared['material'] == '2116'
+    assert shared['thickness_nm'] == 200_000
+    assert layer('(thickness .2) (material "addsublayer")')['material'] == 'addsublayer'
+    for a, b in [('', '(epsilon_r 4)'), ('(epsilon_r 4)', ''), ('(epsilon_r 0)', '(epsilon_r 4)'),
+                 ('(epsilon_r 4) (epsilon_r 5)', '(epsilon_r 4)')]:
+        value = layer(f'(thickness .08) {a} addsublayer (thickness .12) {b}')
+        assert value['thickness_nm'] == 200_000
+        assert 'epsilon_r' not in value
+
+
+def test_stackup_sheets_reject_incomplete_or_ambiguous_thickness():
+    for body in (
+        '(type core) addsublayer (thickness .2)',
+        '(type core) (thickness .1) addsublayer',
+        '(type core) (thickness .1) addsublayer addsublayer (thickness .2)',
+        '(type core) (thickness .1) (thickness .2) addsublayer (thickness .3)',
+        '(type core) (thickness -.01) addsublayer (thickness .1)',
+        '(type core) (thickness 0) addsublayer (thickness .1)',
+        '(type prepreg) (thickness 200) addsublayer (thickness .1)',
+        '(type copper) (thickness .02) addsublayer (thickness .01)',
+    ):
+        board = f'(kicad_pcb (setup (stackup (layer X {body}))))'
+        with pytest.raises(bridge.UnsupportedBoard, match='sheet'):
+            bridge._parse_pcb_stackup(board.encode())
+
+
 def test_tier5_stackup_utf8_collinear_bowtie_and_parse_last_json_line():
     # GAP-04: UTF-8 layer names and escaped S-expression strings
     sexpr = b'(kicad_pcb (setup (stackup (layer "\xc2\xb5Cu" (type "copper") (thickness 0.035)) (layer "In\\"1\\\\Cu" (type "copper") (thickness 0.035)))))'

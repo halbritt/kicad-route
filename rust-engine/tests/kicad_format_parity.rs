@@ -3362,3 +3362,55 @@ fn net_tie_saved_copper_cannot_be_removed_reassigned_or_moved() {
         "source tie missing from both request and candidate"
     );
 }
+
+#[test]
+fn stackup_sheets_preserve_height_material_order_and_series_permittivity() {
+    use kicad_route_engine::{kicad_format::export::parse_stackup_from_bytes, model::StackupKind};
+    let text = r#"(kicad_pcb (setup (stackup
+      (layer "dielectric 1" (type "prepreg")
+        (thickness 0.060 locked) (material "A") (epsilon_r 3)
+        addsublayer (thickness 0.140) (material "B") (epsilon_r 5))
+      (layer "dielectric 2" (type "core")
+        (thickness 0.03) (material "2116") (epsilon_r 1)
+        addsublayer (thickness 0.14) (material "2116") (epsilon_r 4.5)
+        addsublayer (thickness 0.03) (material "2116") (epsilon_r 1))
+      (layer "dielectric 3" (type "core") (thickness 0.2)
+        (material "addsublayer") (epsilon_r 4.2))
+    )))"#;
+    let layers = parse_stackup_from_bytes(text.as_bytes()).unwrap();
+    assert_eq!(layers.len(), 3);
+    assert_eq!(layers[0].kind, StackupKind::Prepreg);
+    assert_eq!(layers[0].thickness_nm, 200_000);
+    assert!((layers[0].epsilon_r.unwrap() - 25.0 / 6.0).abs() < 1e-13);
+    assert_eq!(layers[0].material.as_deref(), Some("A + B"));
+    assert_eq!(layers[1].kind, StackupKind::Core);
+    assert_eq!(layers[1].thickness_nm, 200_000);
+    assert_eq!(layers[1].epsilon_r, Some(4.5));
+    assert_eq!(layers[1].material.as_deref(), Some("2116"));
+    assert_eq!(layers[2].material.as_deref(), Some("addsublayer"));
+    assert_eq!(layers[2].epsilon_r, Some(4.2));
+}
+
+#[test]
+fn stackup_sheets_reject_ambiguous_and_nonpositive_thickness() {
+    use kicad_route_engine::kicad_format::export::parse_stackup_from_bytes;
+    for body in [
+        "(type core) addsublayer (thickness .2)",
+        "(type core) (thickness .1) addsublayer",
+        "(type core) (thickness .1) addsublayer addsublayer (thickness .2)",
+        "(type core) (thickness .1) (thickness .2) addsublayer (thickness .3)",
+        "(type core) (thickness -.01) addsublayer (thickness .1)",
+        "(type core) (thickness 0) addsublayer (thickness .1)",
+        "(type prepreg) (thickness 200) addsublayer (thickness .1)",
+        "(type copper) (thickness .02) addsublayer (thickness .01)",
+    ] {
+        let board = format!("(kicad_pcb (setup (stackup (layer X {body}))))");
+        assert!(
+            matches!(
+                parse_stackup_from_bytes(board.as_bytes()),
+                Err(FormatError::Unsupported(s)) if s.contains("sheet")
+            ),
+            "{body}"
+        );
+    }
+}

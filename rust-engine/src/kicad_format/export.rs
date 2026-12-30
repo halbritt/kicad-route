@@ -1214,6 +1214,93 @@ pub fn parse_stackup_from_bytes(board_bytes: &[u8]) -> Result<Vec<StackupLayer>,
     parse_stackup(&root)
 }
 
+// KiCad emits one layer with a bare addsublayer between successive
+// dielectric sheets. Indexed fields in a sheet never carry over.
+fn dielectric_stackup_layer(
+    name: &str,
+    fields: &[SexprNode<'_>],
+) -> Result<StackupLayer, FormatError> {
+    fn one<'a>(fields: &'a [SexprNode<'_>], key: &str) -> Option<&'a str> {
+        let mut values = fields.iter().filter(|n| n.head() == Some(key));
+        let args = values.next()?.children();
+        if values.next().is_some() {
+            return None;
+        }
+        match args {
+            [value] => value.as_str(),
+            [value, flag] if key == "thickness" && flag.is_atom("locked") => value.as_str(),
+            _ => None,
+        }
+    }
+
+    let kind = match one(fields, "type") {
+        Some(t) if t.eq_ignore_ascii_case("core") => StackupKind::Core,
+        Some(t) if t.eq_ignore_ascii_case("prepreg") => StackupKind::Prepreg,
+        _ => {
+            return Err(FormatError::unsupported(
+                "multiple stackup sheets require a core or prepreg layer",
+            ))
+        }
+    };
+    let mut thickness_nm = 0_i64;
+    let mut materials = Vec::new();
+    let mut rated = Vec::new();
+    let mut complete = true;
+    for sheet in fields.split(|n| n.is_atom("addsublayer")) {
+        let thickness = one(sheet, "thickness")
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|v| (v * 1_000_000.0).round())
+            .filter(|&v| (1.0..=(2 * crate::model::MAX_NM) as f64).contains(&v))
+            .ok_or_else(|| {
+                FormatError::unsupported("each dielectric sheet requires one positive thickness")
+            })? as i64;
+        thickness_nm += thickness;
+        if thickness_nm > 2 * crate::model::MAX_NM {
+            return Err(FormatError::unsupported(
+                "combined dielectric sheet thickness exceeds the engine limit",
+            ));
+        }
+        if let Some(m) = one(sheet, "material").filter(|v| !v.is_empty()) {
+            materials.push(m);
+        }
+        match one(sheet, "epsilon_r").and_then(|s| s.parse::<f64>().ok()) {
+            Some(er) if er.is_finite() && er > 1.0 => rated.push((thickness, er)),
+            Some(1.0) => {}
+            _ => complete = false,
+        }
+    }
+    // As in the project's series dielectric model, KiCad's 1.0 default
+    // has no weight alongside rated sheets. Never infer a missing value.
+    let epsilon_r = if !complete {
+        None
+    } else if let Some(&(_, first)) = rated.first() {
+        if rated.iter().all(|&(_, er)| er == first) {
+            Some(first)
+        } else {
+            let height = rated.iter().map(|&(t, _)| t).sum::<i64>();
+            let scale = rated.iter().map(|&(t, er)| t as f64 / er).sum::<f64>();
+            let er = height as f64 / scale;
+            er.is_finite().then_some(er)
+        }
+    } else {
+        Some(1.0)
+    };
+    let material = materials.first().map(|&first| {
+        if materials.iter().all(|&v| v == first) {
+            first.to_owned()
+        } else {
+            materials.join(" + ")
+        }
+    });
+    Ok(StackupLayer {
+        name: name.to_owned(),
+        kind,
+        thickness_nm,
+        epsilon_r,
+        material,
+    })
+}
+
 fn parse_stackup(root: &SexprNode<'_>) -> Result<Vec<StackupLayer>, FormatError> {
     let Some(setup) = root.find_child("setup") else {
         return Ok(Vec::new());
@@ -1226,11 +1313,16 @@ fn parse_stackup(root: &SexprNode<'_>) -> Result<Vec<StackupLayer>, FormatError>
         let Some(name) = child.children().first().and_then(|n| n.as_str()) else {
             continue;
         };
+        let fields = &child.children()[1..];
+        if fields.iter().any(|n| n.is_atom("addsublayer")) {
+            out.push(dielectric_stackup_layer(name, fields)?);
+            continue;
+        }
         let mut kind = StackupKind::Other;
         let mut thickness_nm = 0i64;
         let mut epsilon_r = None;
         let mut material = None;
-        for sub in &child.children()[1..] {
+        for sub in fields {
             let Some(tag) = sub.head() else {
                 continue;
             };
