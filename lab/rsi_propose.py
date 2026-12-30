@@ -158,6 +158,18 @@ def _require_quota(data, account_id: str, now: float, auth_modified: float) -> N
         raise ProposalError(f"Usage dashboard has no general Codex quota window for {account_id}")
 
 
+def _checked_quota(account_id: str, account_home: Path) -> dict:
+    """Tie the dashboard observation to one unchanged subscription login."""
+    auth_file = account_home / "auth.json"
+    before = auth_file.stat()
+    data = _read_quota()
+    _require_quota(data, account_id, datetime.now(timezone.utc).timestamp(), before.st_mtime)
+    after = auth_file.stat()
+    if (before.st_ino, before.st_mtime_ns) != (after.st_ino, after.st_mtime_ns):
+        raise ProposalError(f"Codex login for {account_id} changed during the quota check")
+    return data
+
+
 def _codex_command(account_home: Path, work: Path) -> tuple[list[str], dict]:
     # On this host the PATH wrapper installs Cairn hooks. Use its actual CLI.
     installed = Path.home() / ".codex/packages/standalone/current/bin/codex"
@@ -734,12 +746,7 @@ def _propose(tree, development, history, out, account_id, account_home, timeout,
             "-c", "permissions.rsi-proposal.network.enabled=false", "-c", "mcp_servers={}",
             "--output-schema", str(schema), "--output-last-message", str(response), "-",
         ]
-        auth_file = account_home / "auth.json"
-        auth_before = auth_file.stat()
-        _require_quota(_read_quota(), account_id, datetime.now(timezone.utc).timestamp(), auth_before.st_mtime)
-        auth_after = auth_file.stat()
-        if (auth_before.st_ino, auth_before.st_mtime_ns) != (auth_after.st_ino, auth_after.st_mtime_ns):
-            raise ProposalError(f"Codex login for {account_id} changed during the quota check")
+        _checked_quota(account_id, account_home)
         code, _, stderr = _run_codex(command, env, work, timeout, prompt)
         if code:
             detail = stderr.lower()

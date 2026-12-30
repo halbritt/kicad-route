@@ -1,6 +1,7 @@
 """Causal Cairn results and selection of a single development-only patch."""
 import json
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +43,92 @@ def proposal(i):
             "edits": [{"path": PATH, "before": "{ 0 }", "after": "{ %d }" % i}] if i else []}
 
 
+@pytest.mark.parametrize("outcome", ["ok", "empty_at_start", "exhausted", "stale", "new_login"])
+def test_astra_quota_follows_the_configured_seat_in_each_round(tmp_path, monkeypatch, outcome):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (tmp_path / ".cache").mkdir()
+    auth = tmp_path / ".codex-3/auth.json"
+    auth.parent.mkdir()
+    auth.touch()
+    dispatches = []
+    observations = []
+
+    def quota():
+        now = datetime.now(timezone.utc).isoformat()
+        window = dict(window_id="general", identity_state="known", reset_state="unknown",
+                      applicability=dict(state="known", kind="provider_pool", ids=["codex:rate-limit"]),
+                      freshness="fresh", value_state="observed", remaining_percent=50)
+        account = dict(source_id="chatgpt-wham-usage", observed_at=now, freshness="fresh",
+                       collection_failed=False, windows=[window])
+        astra = dict(account, account_id="codex-3")
+        if outcome == "empty_at_start":
+            astra["windows"] = [dict(window, remaining_percent=0)]
+        elif observations:
+            if outcome == "exhausted":
+                astra["windows"] = [dict(window, remaining_percent=0)]
+            elif outcome == "stale":
+                astra["freshness"] = "stale"
+            elif outcome == "new_login":
+                auth.rename(auth.with_suffix(".old"))
+                auth.touch()
+        accounts = [
+            dict(account, account_id="codex"), astra,
+            dict(account, account_id="claude", source_id="anthropic-oauth-usage"),
+            dict(account, account_id="gemini", source_id="antigravity-quota-summary"),
+        ]
+        data = dict(schema="agent-usage-quota-observations/1", purpose="observational_only",
+                    generated_at=now, stale_after_seconds=600, accounts=accounts)
+        observations.append(data)
+        return data
+
+    def publish(repo, seat, resolution, stage, instructions, directory, deadline, until):
+        dispatches.append((stage, seat))
+        return stage, seat
+
+    def collect(event, agent, until):
+        reply = proposal(1) if event[0] == "propose" else {"ranking": ["A"]}
+        return {}, json.dumps(reply)
+
+    monkeypatch.setattr(committee.worker, "_rust_source", lambda _: SOURCE)
+    monkeypatch.setattr(committee.worker, "_read_quota", quota)
+    monkeypatch.setattr(committee, "resolve", lambda repo, seat, identity, until: (identity, "idle"))
+    monkeypatch.setattr(committee, "publish", publish)
+    monkeypatch.setattr(committee, "collect", collect)
+    config = dict(CONFIG, codex_profile="codex-3")
+    if outcome == "empty_at_start":
+        with pytest.raises(committee.Error, match="codex-3 is exhausted"):
+            committee.propose(None, config, {}, [], tmp_path)
+        assert not dispatches and len(observations) == 1
+        assert not (tmp_path / "vote").exists()
+        return
+    if outcome == "ok":
+        assert committee.propose(None, config, {}, [], tmp_path)
+    else:
+        with pytest.raises(committee.Error, match="changed" if outcome == "new_login" else outcome):
+            committee.propose(None, config, {}, [], tmp_path)
+    assert len(observations) == 2
+    stages = ["propose", "vote"] if outcome == "ok" else ["propose"]
+    assert dispatches == [(stage, seat) for stage in stages for seat in SEATS]
+    for stage, data in zip(stages, observations):
+        receipt = json.loads((tmp_path / stage / "capacity.json").read_text())
+        assert receipt == dict(codex_profile="codex-3",
+                               observation_sha256=committee.sha(json.dumps(data, sort_keys=True)))
+
+
+def test_committee_refuses_an_unknown_profile_before_preparing_the_packet(monkeypatch, tmp_path):
+    monkeypatch.setattr(committee.worker, "_rust_source", lambda _: pytest.fail("cannot prepare"))
+    with pytest.raises(committee.Error, match="codex_profile"):
+        committee.propose(None, dict(CONFIG, codex_profile="/another/account"), {}, [], tmp_path)
+
+
+def test_capacity_rechecks_profile_directory_before_reading_quota(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(committee.worker, "_read_quota", lambda: pytest.fail("wrong profile"))
+    (tmp_path / ".codex-3").symlink_to(tmp_path / ".codex")
+    with pytest.raises(committee.Error, match="account directory"):
+        committee.check_capacity("codex-3")
+
+
 @pytest.mark.parametrize("timeout", [90, 900])
 def test_round_deadlines_include_preparation_and_roll_unused_time_into_vote(monkeypatch, tmp_path, timeout):
     clock = [1000.0]
@@ -51,7 +138,8 @@ def test_round_deadlines_include_preparation_and_roll_unused_time_into_vote(monk
         clock[0] += 10
         return SOURCE
 
-    def exchange(roster, stage, packet, directory, until):
+    def exchange(roster, stage, packet, directory, until, *, codex_profile):
+        assert codex_profile == "codex"
         if stage == "propose":
             assert until == 1000 + timeout * 2 / 3
             clock[0] += 20
@@ -71,10 +159,10 @@ def test_busy_member_blocks_dispatch_and_is_recorded(monkeypatch, tmp_path):
         monotonic=lambda: clock[0], sleep=lambda secs: clock.__setitem__(0, clock[0] + secs)))
     monkeypatch.setattr(committee, "resolve", lambda repo, seat, identity, until:
                         (identity, "busy" if seat == "carbon" else "idle"))
-    monkeypatch.setattr(committee, "check_capacity", lambda: pytest.fail("cannot dispatch"))
+    monkeypatch.setattr(committee, "check_capacity", lambda profile: pytest.fail("cannot dispatch"))
     out = tmp_path / "vote"
     with pytest.raises(committee.Error, match="vote timed out.*carbon"):
-        committee.exchange(CONFIG["cairn_committee"], "vote", "packet", out, 5)
+        committee.exchange(CONFIG["cairn_committee"], "vote", "packet", out, 5, codex_profile="codex")
     assert clock[0] == 5
     assert json.loads((out / "idle.json").read_text())["waiting"] == {"carbon": "busy"}
     assert not list(out.glob("*.request.json"))
@@ -96,7 +184,7 @@ def test_proposal_deadline_leaves_collection_time_and_requires_every_reply(monke
         return {}, json.dumps(proposal(1))
 
     monkeypatch.setattr(committee, "resolve", lambda repo, seat, identity, until: (identity, "idle"))
-    monkeypatch.setattr(committee, "check_capacity", lambda: "quota")
+    monkeypatch.setattr(committee, "check_capacity", lambda profile: "quota")
     monkeypatch.setattr(committee, "publish", publish)
     monkeypatch.setattr(committee, "collect", collect)
     monkeypatch.setattr(committee, "time", SimpleNamespace(monotonic=lambda: 0))
@@ -118,7 +206,8 @@ def test_blind_ballot_returns_exact_diff_or_all_abstain(monkeypatch, tmp_path, n
     monkeypatch.setattr(committee.worker, "_rust_source", lambda _: SOURCE)
     stages = []
 
-    def exchange(roster, stage, packet, directory, until):
+    def exchange(roster, stage, packet, directory, until, *, codex_profile):
+        assert codex_profile == "codex"
         assert "development_case" in packet and str(tmp_path) not in packet and "/collection" not in packet
         stages.append(stage)
         if stage == "propose":

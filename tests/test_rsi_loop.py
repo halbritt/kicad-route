@@ -572,8 +572,9 @@ def test_committee_scored_once_without_private_inputs(lab, monkeypatch):
     config["cairn_committee"] = {"repo": "/collection", "members": roster}
     stages = []
 
-    def exchange(committee, stage, packet, directory, until):
+    def exchange(committee, stage, packet, directory, until, *, codex_profile):
         stages.append(stage)
+        assert codex_profile == "codex-3"
         assert "example" in packet and "private" not in packet and config["state_dir"] not in packet
         if stage == "propose":
             return {s: {"hypothesis": f"Use {i}", "edits": [
@@ -581,6 +582,7 @@ def test_committee_scored_once_without_private_inputs(lab, monkeypatch):
                 for i, s in enumerate(roster, 2)}
         return {s: {"ranking": ["B", "A", "C"]} for s in roster}
 
+    config["codex_profile"] = "codex-3"
     monkeypatch.setattr(rsi_committee, "exchange", exchange)
     tests = Mock(return_value=True)
     monkeypatch.setattr(rsi, "test_candidate", tests)

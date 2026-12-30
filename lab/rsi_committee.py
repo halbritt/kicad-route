@@ -25,10 +25,10 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def check_capacity():
-    data = worker._read_quota()
+def check_capacity(codex_profile="codex"):
+    account_id, account_home = worker._profile({"codex_profile": codex_profile})
+    data = worker._checked_quota(account_id, account_home)
     now = time.time()
-    worker._require_quota(data, "codex", now, (Path.home() / ".codex/auth.json").stat().st_mtime)
     # Claude and Gemini expose some unattributed windows. Do not assume
     # those are model-specific quotas or infer unlimited capacity.
     for name, source in (("claude", "anthropic-oauth-usage"), ("gemini", "antigravity-quota-summary")):
@@ -119,7 +119,7 @@ def collect(event, agent, until):
     return member, body
 
 
-def exchange(committee, stage, packet, directory, until):
+def exchange(committee, stage, packet, directory, until, *, codex_profile):
     repo, members = committee["repo"], committee["members"]
     directory.mkdir()
     # Resolve everyone before spending any turns. Native completion can
@@ -140,7 +140,8 @@ def exchange(committee, stage, packet, directory, until):
         if not busy:
             break
         time.sleep(min(2, max(0, until - time.monotonic())))
-    write(directory / "capacity.json", {"observation_sha256": check_capacity()})
+    write(directory / "capacity.json", {"codex_profile": codex_profile,
+                                        "observation_sha256": check_capacity(codex_profile)})
     remaining = until - time.monotonic()
     if remaining <= 0:
         raise Error(f"Cairn {stage} deadline exceeded before dispatch")
@@ -230,15 +231,16 @@ def propose(tree, config, development, history, out):
     # inherits all unused time, including the wait for proposers to go idle.
     propose_until = until - timeout / 3
     if (not isinstance(committee, dict) or set(committee.get("members", {})) != set(MODELS)
-            or not Path(committee["repo"]).is_absolute() or config.get("codex_profile", "codex") != "codex"):
-        raise Error("Expected the fixed Cairn committee on default subscription profiles")
+            or not Path(committee["repo"]).is_absolute()):
+        raise Error("Expected the fixed Cairn committee and an absolute collection path")
+    codex_profile, _ = worker._profile(config)
     source = worker._rust_source(tree)
     audit = dict(models=MODELS, selector_sha256=sha(Path(__file__).read_text()))
     brief = worker._prompt(source, development, history, config["iteration"], config.get("timed_development", ()),
                            plan=config, audit=audit)
     audit["prompt_sha256"] = sha(brief)
     write(out / "selection.json", audit)
-    replies = exchange(committee, "propose", brief, out / "propose", propose_until)
+    replies = exchange(committee, "propose", brief, out / "propose", propose_until, codex_profile=codex_profile)
     # The target has been served once all three replies arrive. Record it
     # before proposal validation, as the single-proposer path does. Missing
     # replies and provider failures raise in exchange and never reach here.
@@ -261,7 +263,7 @@ def propose(tree, config, development, history, out):
     # Do not disclose the author or any other member's ballot.
     packet = ("Rank these patches for the development task below. Ignore proposal output instructions.\n"
               + json.dumps(choices, indent=2) + "\n\n" + brief)
-    ballots = exchange(committee, "vote", packet, out / "vote", until)
+    ballots = exchange(committee, "vote", packet, out / "vote", until, codex_profile=codex_profile)
     winner = elect(choices, ballots)
     audit.update(winner=winner, ballot_sha256=sha(packet),
                  rankings={s: b["ranking"] for s, b in ballots.items()})

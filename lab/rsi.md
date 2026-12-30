@@ -89,12 +89,19 @@ and `--baseline-only` still bypass automatic proposals.
 The committee uses three dedicated, already signed-in subscription sessions
 on the same host. The timer needs the installed Cairn CLI and its local
 profile. Bind the sessions after verifying their observed models, subscription
-profiles, and causal readiness replies. Use the collection path from Cairn.
-Example configuration fields follow.
+profiles, and causal readiness replies. Set the top-level `codex_profile` to
+the verified Astra session's dashboard profile. It defaults to `codex`.
+Before each proposal and vote the controller checks that profile's current
+login and quota, then records the profile and observation digest in
+`capacity.json`. The setting does not switch or sign in a session. Change it
+with the Astra binding under the controller lock between cycles. A failed
+check stops dispatch without falling back to a different subscription.
+Use the collection path from Cairn.
 
 ```json
 {
   "proposal_timeout_seconds": 900,
+  "codex_profile": "codex-3",
   "cairn_committee": {
     "repo": "/home/operator/git/cairn",
     "members": {
